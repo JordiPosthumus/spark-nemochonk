@@ -175,6 +175,8 @@ def _run_case(
     case: dict,
     temperature: float,
     top_p: float,
+    min_p: float = 0.0,
+    reasoning_effort: str = "high",
 ) -> dict:
     prompt_tokens = int(case["prompt_tokens"])
     max_tokens = int(case["max_tokens"])
@@ -199,6 +201,8 @@ def _run_case(
             "max_tokens": max_tokens,
             "temperature": temperature,
             "top_p": top_p,
+            "min_p": min_p,
+            "reasoning_effort": reasoning_effort,
             "seed": req_seed,
             "stream": True,
             "stream_options": {"include_usage": True},
@@ -279,6 +283,8 @@ def _run_case(
         "concurrency": concurrency,
         "temperature": temperature,
         "top_p": top_p,
+        "min_p": min_p,
+        "reasoning_effort": reasoning_effort,
         "base_seed": base_seed,
         "target_prompt_tokens": prompt_tokens,
         "max_tokens": max_tokens,
@@ -307,9 +313,9 @@ def _run_case(
 
 def _load_suite_cases(
     suite_rel: str,
-) -> tuple[list[tuple[dict, float, float]], list[str]]:
+) -> tuple[list[tuple[dict, float, float, float, str]], list[str]]:
     suite = json.loads((ROOT / suite_rel).read_text(encoding="utf-8"))
-    cases: list[tuple[dict, float, float]] = []
+    cases: list[tuple[dict, float, float, float, str]] = []
     gates: list[str] = list(suite.get("gates", ()))
     for inc in suite.get("includes", ()):
         sub_cases, sub_gates = _load_suite_cases(inc)
@@ -317,8 +323,10 @@ def _load_suite_cases(
         gates.extend(sub_gates)
     temp = float(suite.get("temperature", 0.0))
     top_p = float(suite.get("top_p", 1.0))
+    min_p = float(suite.get("min_p", 0.0))
+    effort = str(suite.get("reasoning_effort", "high"))
     for c in suite.get("cases", ()):
-        cases.append((c, temp, top_p))
+        cases.append((c, temp, top_p, min_p, effort))
     return cases, gates
 
 
@@ -433,8 +441,8 @@ def command_bench(args: argparse.Namespace) -> int:
             )
 
     case_results: list[dict] = []
-    for case, temp, top_p in cases:
-        res = _run_case(base_url, model_name, case, temp, top_p)
+    for case, temp, top_p, min_p, effort in cases:
+        res = _run_case(base_url, model_name, case, temp, top_p, min_p, effort)
         print(
             f"  {res['id']}: c={res['concurrency']} temp={temp} "
             f"ttft={res['ttft_ms_median']}ms out={res['completion_tokens']} tok "

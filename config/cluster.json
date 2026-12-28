@@ -15,7 +15,8 @@
   },
   "generation_defaults": {
     "temperature": 1.0,
-    "top_p": 1.0
+    "top_p": 1.0,
+    "min_p": 0.005
   },
   "container": {
     "name": "spark-nemochonk",
@@ -163,6 +164,8 @@
     "${kv_cache_memory_bytes}",
     "--gpu-memory-utilization",
     "0.82",
+    "--override-generation-config",
+    "{\"temperature\":1.0,\"top_p\":1.0,\"min_p\":0.005}",
     "--max-cudagraph-capture-size",
     "${max_cudagraph_capture_size}",
     "--compilation-config",
