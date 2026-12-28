@@ -127,6 +127,7 @@
   "serve_args": [
     "/model",
     "--served-model-name",
+    "NemoChonkFlash",
     "mistral-5-flash",
     "mistralai/NemoChonk-Flash-422B-A24B-Preview",
     "--host",
