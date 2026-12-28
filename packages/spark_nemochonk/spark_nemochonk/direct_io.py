@@ -121,8 +121,71 @@ def install_fadvise_safetensors_hook() -> bool:
     return True
 
 
+_KV_PROFILE_HOOK_INSTALLED = False
+
+
+def install_kv_profile_empty_cache_hook() -> bool:
+    """Release temporary `profile_run` allocator segments when `kv_cache_memory_bytes` is set.
+
+    Upstream `vllm.v1.worker.gpu_worker.Worker.determine_available_memory` wraps
+    `profile_run()` in `_scoped_allocator_max_split(max_split_size_mb=21)` and
+    `memory_profiling` (`gc.collect()` + `torch.cuda.empty_cache()`) on the
+    `gpu_memory_utilization` path, but omits both on the `if kv_cache_memory_bytes:`
+    early-return path — leaving ~13.6 GiB of temporary prefill/MoE segments pinned
+    in PyTorch's default allocator pool when `initialize_from_config` allocates the
+    separate `tag="kv_cache"` CuMem pool on 128 GB unified-memory GB10 nodes.
+    """
+    global _KV_PROFILE_HOOK_INSTALLED
+    if _KV_PROFILE_HOOK_INSTALLED:
+        return True
+    try:
+        from contextlib import nullcontext
+        import gc
+        import torch
+        from vllm.v1.worker import gpu_worker as gw
+    except ImportError:
+        return False
+
+    worker_cls = getattr(gw, "Worker", None)
+    orig = getattr(worker_cls, "determine_available_memory", None) if worker_cls is not None else None
+    if orig is None or getattr(orig, "_spark_nemochonk_kv_empty_cache", False):
+        return False
+
+    max_split_mb = int(getattr(gw, "_MAX_SPLIT_SIZE_MB", 21))
+
+    def wrapped_determine_available_memory(self: Any, *args: Any, **kwargs: Any) -> Any:
+        has_manual_kv = bool(
+            getattr(getattr(self, "cache_config", None), "kv_cache_memory_bytes", None)
+        )
+        if not has_manual_kv:
+            return orig(self, *args, **kwargs)
+        split_fn = getattr(self, "_scoped_allocator_max_split", None)
+        ctx = (
+            split_fn(max_split_size_mb=max_split_mb)
+            if callable(split_fn)
+            else nullcontext()
+        )
+        with ctx:
+            res = orig(self, *args, **kwargs)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+        logger.info(
+            "Spark NemoChonk kv_cache_memory_bytes profile cleanup: released temporary profile_run CUDA segments (max_split=%d MiB).",
+            max_split_mb,
+        )
+        return res
+
+    wrapped_determine_available_memory._spark_nemochonk_kv_empty_cache = True  # type: ignore[attr-defined]
+    worker_cls.determine_available_memory = wrapped_determine_available_memory
+    _KV_PROFILE_HOOK_INSTALLED = True
+    return True
+
+
 __all__ = [
     "drop_file_page_cache",
     "install_fadvise_safetensors_hook",
+    "install_kv_profile_empty_cache_hook",
     "page_cache_safe_safetensors_iterator",
 ]

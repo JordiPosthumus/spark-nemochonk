@@ -23,6 +23,7 @@ from spark_nemochonk.bf12_lossless import (  # noqa: E402
 from spark_nemochonk.direct_io import (  # noqa: E402
     drop_file_page_cache,
     install_fadvise_safetensors_hook,
+    install_kv_profile_empty_cache_hook,
 )
 
 
@@ -110,3 +111,57 @@ def test_direct_io_fadvise_safe_and_idempotent() -> None:
     first = install_fadvise_safetensors_hook()
     second = install_fadvise_safetensors_hook()
     assert first == second
+
+
+def test_kv_profile_empty_cache_hook_wraps_worker_determine_available_memory(
+    monkeypatch,
+) -> None:
+    from contextlib import contextmanager
+    import types
+    import spark_nemochonk.direct_io as dio
+
+    events: list[str] = []
+
+    class FakeWorker:
+        def __init__(self, kv_bytes: int | None) -> None:
+            self.cache_config = SimpleNamespace(kv_cache_memory_bytes=kv_bytes)
+
+        @contextmanager
+        def _scoped_allocator_max_split(self, max_split_size_mb: int):
+            events.append(f"enter:{max_split_size_mb}")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+        def determine_available_memory(self) -> int:
+            events.append("orig")
+            return 9663676416
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        synchronize=lambda: events.append("sync"),
+        empty_cache=lambda: events.append("empty_cache"),
+    )
+    fake_gw = types.ModuleType("vllm.v1.worker.gpu_worker")
+    fake_gw._MAX_SPLIT_SIZE_MB = 21  # type: ignore[attr-defined]
+    fake_gw.Worker = FakeWorker  # type: ignore[attr-defined]
+    fake_worker_pkg = types.ModuleType("vllm.v1.worker")
+    fake_worker_pkg.gpu_worker = fake_gw  # type: ignore[attr-defined]
+    fake_v1 = types.ModuleType("vllm.v1")
+    fake_v1.worker = fake_worker_pkg  # type: ignore[attr-defined]
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm.v1 = fake_v1  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(dio, "_KV_PROFILE_HOOK_INSTALLED", False)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+    monkeypatch.setitem(sys.modules, "vllm.v1", fake_v1)
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker", fake_worker_pkg)
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", fake_gw)
+
+    assert install_kv_profile_empty_cache_hook() is True
+    assert FakeWorker(9663676416).determine_available_memory() == 9663676416
+    assert events == ["enter:21", "orig", "exit", "sync", "empty_cache"]
+
