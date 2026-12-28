@@ -140,7 +140,7 @@ for h in {hca_list}; do
   for idx_path in /sys/class/infiniband/$h/ports/1/gids/*; do
     idx=$(basename "$idx_path")
     gid=$(cat "$idx_path" 2>/dev/null || true)
-    gtype=$(cat "/sys/class/infiniband/$h/ports/1/gid_attrs/types/$idx" 2>/dev/null | awk '{{print $1}}')
+    gtype=$(cat "/sys/class/infiniband/$h/ports/1/gid_attrs/types/$idx" 2>/dev/null | tr -d ' \t\r\n')
     ndev=$(cat "/sys/class/infiniband/$h/ports/1/gid_attrs/ndevs/$idx" 2>/dev/null || true)
     if [ -n "$gid" ] && [ "$gid" != "0000:0000:0000:0000:0000:0000:0000:0000" ]; then
       echo "$h $idx ${{gtype:-unknown}} $gid ${{ndev:--}}"
