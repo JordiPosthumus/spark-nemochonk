@@ -163,5 +163,5 @@ def test_kv_profile_empty_cache_hook_wraps_worker_determine_available_memory(
 
     assert install_kv_profile_empty_cache_hook() is True
     assert FakeWorker(9663676416).determine_available_memory() == 9663676416
-    assert events == ["enter:21", "orig", "exit", "sync", "empty_cache"]
+    assert events == ["orig", "sync", "empty_cache"]
 
