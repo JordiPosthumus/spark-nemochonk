@@ -9,23 +9,23 @@ Every DGX Spark provides `128 GB` (`119.2 GiB`) of unified LPDDR5x memory shared
 | 36x Routed MoE (`512` experts) | MXFP4 + UE8M0 | `195.4 GiB` | Sharded (`7168 -> 7680`, `2560`/rank) | `~69.8 GiB` | `~69.8 GiB` |
 | 1x MTP Routed MoE (`512` experts) | MXFP4 + UE8M0 | `5.4 GiB` | Sharded (`7168 -> 7680`, `2560`/rank) | `~1.9 GiB` | `~1.9 GiB` |
 | 40x GDP + 12x DSA + 4x MLP + 36x Shared/Latent Trunk | BF16 | `25.7 GiB` | Sharded (padded to `128`-aligned) | `~8.8 GiB` | `~6.7 GiB` (`-24%` lossless) |
-| Token Embeddings + Target `lm_head` (`262144 x 5632`) | BF16 | `5.5 GiB` | Vocab/Column Sharded (`TP=3`) | `~1.8 GiB` | `~1.4 GiB` (`0013` lossless) |
+| Token Embeddings + Target `lm_head` (`262272 x 5632` padded) | BF16 (+ `BF12+CSR` decode table) | `5.5 GiB` | Vocab/Column Sharded (`87424`/rank, `TP=3`) | `~1.83 GiB` | `~2.52 GiB` (`+0.69 GiB` `0013` decode table) |
 | MTP Dense Layers + Quantized Draft `lm_head` | BF16 + NVFP4/2b | `0.7 GiB` | Sharded (`TP=3`) | `~0.4 GiB` | `~0.3 GiB` |
 | 30-Layer Pixtral Vision Encoder (`16` heads) | BF16 | `3.2 GiB` | Replicated (`mm_encoder_tp_mode="data"`) | `~3.2 GiB` | `~3.2 GiB` |
-| **Total Resident Weights** | **100% Target Lossless** | **`240.52 GiB`** | | **`~85.9 GiB`** | **`~83.3 GiB`** |
+| **Total Resident Weights** | **100% Target Lossless** | **`240.52 GiB`** | | **`~85.9 GiB`** | **`~84.4 GiB`** |
 
 ## Per-Shape Unified Memory Budget
 
 | Shape | Nodes | Kernel Page Size | Weights / Rank | Hybrid KV + GDP State Pool | Runtime + CUDA Graphs + `memguard` | Approx. Native FP8 Token Capacity |
 |---|---:|---:|---:|---:|---:|---:|
-| **`tp3-triangle`** *(default)* | 3 | `64 KiB` (+ Memory Saver) | `~83.3 GiB` | **`14.0 GiB`** | `~10–12 GiB` (`>=6 GiB` free headroom) | **`~1.71M` tokens (`~1.63x` 1M ctx)** |
-| **`tp3-triangle-4k`** | 3 | `4 KiB` (stock Ubuntu kernel) | `~83.3 GiB` | **`11.5 GiB`** | `~12–14 GiB` (`>=5 GiB` free headroom) | **`~1.40M` tokens (`~1.34x` 1M ctx)** |
-| **`tp3-switched`** | 3 | `64 KiB` (+ Memory Saver) | `~83.3 GiB` | **`14.0 GiB`** | `~10–12 GiB` | **`~1.71M` tokens (`~1.63x` 1M ctx)** |
-| **`tp4-ring`** / **`tp4-switched`** | 4 | `64 KiB` or `4 KiB` | `~60.5 GiB` | **`22.0 GiB`** | `~12 GiB` (`>18 GiB` free headroom) | **`~2.70M` tokens (`~2.58x` 1M ctx)** |
+| **`tp3-triangle`** *(default)* | 3 | `64 KiB` (+ Memory Saver) | `~84.4 GiB` | **`14.0 GiB`** | `~10–12 GiB` (`>=6 GiB` free headroom) | **`~1.67M` tokens (`1.60x` 1M ctx)** |
+| **`tp3-triangle-4k`** | 3 | `4 KiB` (stock Ubuntu kernel) | `~84.4 GiB` | **`11.5 GiB`** | `~12–14 GiB` (`>=5 GiB` free headroom) | **`~1.38M` tokens (`1.32x` 1M ctx)** |
+| **`tp3-switched`** | 3 | `64 KiB` (+ Memory Saver) | `~84.4 GiB` | **`14.0 GiB`** | `~10–12 GiB` | **`~1.67M` tokens (`1.60x` 1M ctx)** |
+| **`tp4-ring`** / **`tp4-switched`** | 4 | `64 KiB` or `4 KiB` | `~61.2 GiB` | **`22.0 GiB`** | `~12 GiB` (`>18 GiB` free headroom) | **`~2.67M` tokens (`2.55x` 1M ctx)** |
 
 ## Why 1M Context Takes Only `~8.2 GiB` on NemoChonk-Flash
 
-Unlike dense-attention models (or 40-layer MLA models), **40 of NemoChonk's 52 decoder blocks are Gated DeltaProduct (`GDP`) linear-attention layers** whose recurrent state is fixed $O(1)$ per active sequence (`~1.05 MiB/slot/rank` on `TP=3`, independent of sequence length).
+Unlike dense-attention models (or 40-layer MLA models), **40 of NemoChonk's 52 decoder blocks are Gated DeltaProduct (`GDP`) linear-attention layers** whose recurrent state is fixed $O(1)$ per active sequence (`~19.76 MiB/slot/rank` across all 40 GDP layers on `TP=3`, independent of sequence length).
 
 Only the **12 Sparse MQA blocks** (+ 1 MTP Sparse MQA block) allocate per-token KV cache, and Mistral trained NemoChonk natively with `"fp8_kv_cache": true` and `"fp8_indexer": true` (`kv_cache_dtype="fp8_ds_mla"`):
 

@@ -116,6 +116,7 @@ echo "KERNEL=$(uname -r)"
 echo "PAGESIZE=$(getconf PAGESIZE)"
 echo "MEMAVAIL_KB=$(awk '/MemAvailable/{{print $2}}' /proc/meminfo)"
 echo "GDM3=$(systemctl is-enabled gdm3 2>/dev/null || echo absent)"
+echo "DISPLAY_MGR_LINK=$([ -e /etc/systemd/system/display-manager.service ] && echo present || echo absent)"
 echo "MAXTEMP_MC=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -1)"
 if [ -d {shlex.quote(snap_host)} ]; then
   echo "MODEL_DIR=present"
@@ -179,10 +180,10 @@ done
         )
 
     gdm_state = kv.get("GDM3", "absent")
-    if gdm_state not in ("masked", "masked-runtime", "absent", "not-found"):
-        warnings.append(
-            f"{name}: gdm3 is {gdm_state!r} (recommended: `sudo systemctl mask gdm3 && sudo systemctl stop gdm3` "
-            "to reclaim ~1.5 GiB unified RAM)"
+    if gdm_state not in ("masked", "masked-runtime", "absent", "not-found") or kv.get("DISPLAY_MGR_LINK") == "present":
+        errors.append(
+            f"{name}: display manager active/unmasked (gdm3={gdm_state!r}, display-manager.service={kv.get('DISPLAY_MGR_LINK')!r}); "
+            "run `sudo systemctl mask gdm3 && sudo systemctl stop gdm3` to prevent hidden DRM/scanout unified-RAM allocations"
         )
 
     mem_gib = int(kv.get("MEMAVAIL_KB", "0") or 0) / (1024**2)

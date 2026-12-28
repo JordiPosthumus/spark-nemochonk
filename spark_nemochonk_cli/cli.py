@@ -118,10 +118,11 @@ def build_parser() -> argparse.ArgumentParser:
     # bin/spark bench
     bench = commands.add_parser("bench", help="run preflight-gated throughput & accuracy suites")
     bench.add_argument("--suite", default="tp3-triangle", help="suite name or path (default: tp3-triangle)")
+    bench.add_argument("--label", default=None, help="arm or candidate label recorded in the benchmark manifest")
+    bench.add_argument("--output", default=None, help="output directory for benchmark manifests (default: manifests/benchmarks)")
     bench.add_argument("--url", default=None, help="override base API URL (default: http://<head>:8000)")
     bench.add_argument("--model", default=None, help="override served model name")
-    bench.add_argument("--run-gates", action="store_true", help="also execute tools/gate/check.py & needle.py")
-    bench.add_argument("--skip-preflight", action="store_true")
+    bench.add_argument("--run-gates", action="store_true", help="also execute tools/gate/toolcalls.py & tools/needle.py")
     bench.set_defaults(func=command_bench)
 
     return root

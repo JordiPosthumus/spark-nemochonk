@@ -18,7 +18,8 @@ What the offline suite verifies:
 
 1. **Exact `TP=3` (`tp3-triangle`) & `TP=1..8` Padding Geometry (`test_tp3_padding_and_placement.py`):**
    - `40 -> 42` GDP heads (`14` heads/rank, `14 * 64 = 896 = 7 * 128`)
-   - `32 -> 33` Sparse MQA Q heads (`11` heads/rank, `11 * 256 = 2816 = 22 * 128`)
+   - `32 -> 33` Sparse MQA Q heads (`11` heads/rank, `11 * 256 = 2816 = 22 * 128`), including early `ModelConfig.verify_with_parallel_config` padding for `MistralLarge5MTP`
+   - `262144 -> 262272` Tekken v15 `VocabParallelEmbedding` / `ParallelLMHead` padding (`87424` rows/rank via `lcm(64, 3) = 192`, preserving both keyword and positional `super().__init__` calls)
    - `7168 -> 7680` Routed + Shared MoE intermediate (`2560 = 10 * 256` cols/rank)
    - `22528 -> 22656` Dense MLP intermediate (`7552 = 59 * 128` cols/rank)
    - `11264 -> 11520` MTP `eagle_linear` input (`3840 = 30 * 128` cols/rank)

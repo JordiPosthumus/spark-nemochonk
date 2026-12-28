@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Vendored from christopherowen/dgx-spark-networking v0.6.0 (Copyright 2026 Christopher Owen).
 """Node maps for switchless DGX Spark fabrics: schema, validation, rendering, discovery."""
 
 from .nodes import (

@@ -2,8 +2,8 @@
 
 **100% lossless, native-weight deployment of Mistral 5 Flash (`mistralai/NemoChonk-Flash-422B-A24B-Preview`) on three NVIDIA DGX Sparks cabled in a switchless ConnectX-7 triangle (`tp3-triangle`, default) or four Sparks in a switchless ring (`tp4-ring`).**
 
-- **Zero target-model weight re-quantization:** All BF16 trunk projections, norms, embeddings, target `lm_head`, and 30-layer Pixtral ViT execute at **exact native BF16 precision** (packed in place via bit-exact lossless `BF12+CSR` verified bitwise at startup), and all `512` routed MoE experts execute in their **native MXFP4 + UE8M0** checkpoint precision with exact BF16 clamped-`relu2` zero-skipping.
-- **Full `1,048,576`-token context on 3x DGX Spark (`384 GB` total unified RAM):** Fits `240.52 GiB` of native weights 100% resident in LPDDR5x (`~83.3 GiB/rank` after in-place lossless `BF12+CSR`) with a **`14.0 GiB/rank` native FP8 hybrid KV + recurrent state pool** (`~1.71M` tokens = `~1.63x` full 1M contexts simultaneously; `11.5 GiB` / `~1.40M` tokens even on a stock `4 KiB` kernel).
+- **Zero target-model weight re-quantization:** All BF16 trunk projections (`228` linears packed in place via bit-exact lossless `BF12+CSR` and verified bitwise at startup), norms, embeddings, target `lm_head` (lossless `BF12+CSR` decode companion table for `M <= 128` + native BF16 for `M > 128`), and 30-layer Pixtral ViT execute at **exact native BF16 precision**, and all `512` routed MoE experts execute in their **native MXFP4 + UE8M0** checkpoint precision with exact BF16 clamped-`relu2` zero-skipping.
+- **Full `1,048,576`-token context on 3x DGX Spark (`384 GB` total unified RAM):** Fits `240.52 GiB` of native weights 100% resident in LPDDR5x (`~84.4 GiB/rank` after in-place lossless `BF12+CSR` trunk packing) with a **`14.0 GiB/rank` native FP8 hybrid KV + recurrent state pool** (`~1.67M` tokens = `1.60x` full 1M contexts simultaneously; `11.5 GiB` / `~1.38M` tokens even on a stock `4 KiB` kernel).
 - **Zero-switch `sparknet` RDMA RoCE collectives:** Built on Christopher Owen's [`dgx-spark-networking`](https://github.com/christopherowen/dgx-spark-networking) (`sparknet` `v0.6.0`) `oneshot-direct` RDMA all-reduce/all-gather over dual ConnectX-7 cables per peer (`1` hop between every rank in the triangle).
 
 ---
@@ -30,10 +30,10 @@ Mistral 5 Flash (`dim = 5632`, `92` sublayers: `40` Gated DeltaProduct + `12` Sp
 
 | Mechanism | What It Solves on `TP=3` (`tp3-triangle`) | Target Precision Impact |
 |---|---|---|
-| **1. Hardware-Aligned Uneven-TP Padding** | Pads GDP heads `40 -> 42` (`14`/rank, `896 = 7*128`), Sparse MQA Q heads `32 -> 33` (`11`/rank, `2816 = 22*128`), Routed/Shared MoE `7168 -> 7680` (`2560 = 10*256`/rank, `UE8M0` pad `0x7F`), Dense MLP `22528 -> 22656` (`7552 = 59*128`/rank), MTP `eagle_linear` `11264 -> 11520` (`3840`/rank), and runs 16-head Pixtral ViT data-parallel (`mm_encoder_tp_mode="data"`). | **Bit-exact** (dummy channels multiply zero weights) |
+| **1. Hardware-Aligned Uneven-TP Padding** | Pads GDP heads `40 -> 42` (`14`/rank, `896 = 7*128`), Sparse MQA Q heads `32 -> 33` (`11`/rank, `2816 = 22*128`, hooked early in `ModelConfig.verify_with_parallel_config` so `SpeculativeConfig` validates `MistralLarge5MTP`), Tekken vocab / `ParallelLMHead` `262,144 -> 262,272` (`87,424`/rank via `lcm(64, 3) = 192`), Routed/Shared MoE `7168 -> 7680` (`2560 = 10*256`/rank, `UE8M0` pad `0x7F`), Dense MLP `22528 -> 22656` (`7552 = 59*128`/rank), MTP `eagle_linear` `11264 -> 11520` (`3840`/rank), and runs 16-head Pixtral ViT data-parallel (`mm_encoder_tp_mode="data"`). | **Bit-exact** (dummy channels multiply zero weights) |
 | **2. Water-Filling Shard Placement** | Rotates the lighter padded shard across physical ranks `0, 1, 2` over all 92 sublayers + MTP (with a `20 MiB` Rank-0 head offset), balancing memory & compute without adding collectives. | **Bit-exact** (`all_reduce` addition is commutative) |
-| **3. In-Place `BF12+CSR` Trunk & `lm_head`** | Packs eligible BF16 trunk & `lm_head` projections in place into 12-bit dense tiles + exact CSR outliers (verified bitwise at load); reclaims `~2.3 GiB/rank`, cuts decode trunk traffic ~25%, and unpacks 1 layer at a time into a shared GPU scratch buffer for cuBLAS `F.linear` prefills (`M > 128`). | **100% Bit-Exact BF16** (asserted on every tensor at startup) |
-| **4. Multi-TP Clamped-`relu2` Zero-Skipping** | Custom SM121 CUDA kernel (`csrc/zero_skip.cu`, templated across `N ∈ {7168, 3584, 2560, 1792, 1536, 1280, 1024}`) shares `w1` reads across tokens/drafts hitting the same expert and skips ~77% zero real columns + **100% of the 512 `TP=3` padded columns** in `w2`. | **Exact** (BF16 `bf2(c*c, 0.f)` matches reference arithmetic) |
+| **3. Lossless `BF12+CSR` Trunk & `lm_head`** | Packs all `228` eligible BF16 trunk projections in place into 12-bit dense tiles + exact CSR outliers (verified bitwise at load, freeing the BF16 source and reclaiming `~2.1 GiB/rank`), unpacks 1 layer at a time into a shared GPU scratch buffer for cuBLAS `F.linear` prefills (`M > 128`), and builds a companion `BF12+CSR` decode table (`M <= 128`) for target `lm_head`. | **100% Bit-Exact BF16** (asserted on every trunk tensor at startup) |
+| **4. Multi-TP Clamped-`relu2` Zero-Skipping** | Custom SM121 CUDA kernel (`csrc/zero_skip.cu`, templated across `N ∈ {7168, 3584, 2560, 1792, 1536, 1280, 1024}`) retains `b12x` `micro` dispatch up to `48` rows (`16 seqs * (1 + 2 drafts)`) on wide `TP=3` shards (`N = 2560 >= 2048`), shares `w1` reads across rows hitting the same expert, and skips ~77% zero real columns + **100% of the 512 `TP=3` padded columns** in `w2`. | **Exact** (BF16 `bf2(c*c, 0.f)` matches reference arithmetic) |
 | **5. Sharded Latent Up-Proj + `sparknet` RoCE** | `expert_latent_dim = 1536` divides evenly by `3` (`512`/rank) and `4` (`384`/rank), shrinking the pre-MoE all-reduce `3.67x` (`5632 -> 1536`), overlapping `shared_experts` on a side stream, and running ~96 small all-reduces/step over `sparknet` `oneshot-direct`. | **Exact** |
 | **6. `POSIX_FADV_DONTNEED` Streaming Loader** | Evicts safetensors Linux page cache per tensor during load so `240.52 GiB` checkpoint reads never pressure GB10 unified memory. | **Exact** |
 
@@ -45,10 +45,10 @@ Mistral 5 Flash (`dim = 5632`, `92` sublayers: `40` Gated DeltaProduct + `12` Sp
 
 | Shape | Nodes | Fabric Transport | Max Context | Hybrid KV Pool / Rank | Notes |
 |---|---:|---|---:|---:|---|
-| **`tp3-triangle`** *(default)* | 3 | `oneshot-direct` | `1,048,576` | `14.0 GiB` (`~1.71M` tok) | Switchless dual-CX7 triangle, 64 KiB kernel + Memory Saver |
-| **`tp3-triangle-4k`** | 3 | `oneshot-direct` | `1,048,576` | `11.5 GiB` (`~1.40M` tok) | Switchless triangle on stock 4 KiB Ubuntu/NVIDIA kernel |
-| **`tp3-switched`** | 3 | `oneshot-switched` | `1,048,576` | `14.0 GiB` (`~1.71M` tok) | 3 nodes cabled via RoCEv2 switch |
-| **`tp4-ring`** | 4 | `oneshot-ring4` | `1,048,576` | `22.0 GiB` (`~2.70M` tok) | 4-node switchless ConnectX-7 neighbour ring |
+| **`tp3-triangle`** *(default)* | 3 | `oneshot-direct` | `1,048,576` | `14.0 GiB` (`~1.67M` tok) | Switchless dual-CX7 triangle, 64 KiB kernel + Memory Saver |
+| **`tp3-triangle-4k`** | 3 | `oneshot-direct` | `1,048,576` | `11.5 GiB` (`~1.38M` tok) | Switchless triangle on stock 4 KiB Ubuntu/NVIDIA kernel |
+| **`tp3-switched`** | 3 | `oneshot-switched` | `1,048,576` | `14.0 GiB` (`~1.67M` tok) | 3 nodes cabled via RoCEv2 switch |
+| **`tp4-ring`** | 4 | `oneshot-ring4` | `1,048,576` | `22.0 GiB` (`~2.67M` tok) | 4-node switchless ConnectX-7 neighbour ring |
 | **`tp4-switched` .. `tp8-switched`** | 4–8 | `oneshot-switched` | `1,048,576` | `22.0–42.0 GiB` | Switched RoCEv2 deployments (`TP=4..8`) |
 
 ---

@@ -4,7 +4,7 @@
 
 Mistral 5 Flash (`mistralai/NemoChonk-Flash-422B-A24B-Preview`) has 52 decoder blocks:
 - 40 Gated DeltaProduct (`GDP`) blocks: fixed `O(1)` recurrent state + conv1d state per
-  active sequence/checkpoint slot (`~1.05 MiB/slot/rank` on `TP=3`, zero per-token growth);
+  active sequence/checkpoint slot (`~19.76 MiB/slot/rank` on `TP=3`, zero per-token growth);
 - 12 Sparse MQA (`fp8_ds_mla`, `n_kv_heads=1`, `head_dim=256`) + Lightning Indexer
   (`fp8_indexer`, `head_dim=128`) blocks, plus 1 MTP Sparse MQA drafter block:
   - Target `fp8_ds_mla` Sparse MQA row: `528` bytes/token/layer (`256` FP8 K + `256` FP8 V + `16` B scales)

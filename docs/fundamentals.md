@@ -20,12 +20,13 @@
 
 ### 1. Hardware-Aligned Uneven-TP Padding (`spark_nemochonk.tp_padding`)
 
-NemoChonk's head counts and FFN widths were authored for power-of-two TP (`TP=4` / `TP=8`). Naive divisibility fails on `TP=3`, and naive minimal padding breaks SM121 Tensor-Core kernel alignments (`K % 128 == 0` for `bf12_csr_gemv` and `N_local % 256 == 0` for `B12xExperts` / `zero_skip.cu`). `spark_nemochonk` pads every uneven dimension to hardware-aligned multiples of `TP`:
+NemoChonk's head counts, vocab padding, and FFN widths were authored for power-of-two TP (`TP=4` / `TP=8`). Naive divisibility fails on `TP=3` (including inside `SpeculativeConfig`'s early `MistralLarge5MTP` validation and `VocabParallelEmbedding`'s default `64`-row padding), and naive minimal padding breaks SM121 Tensor-Core kernel alignments (`K % 128 == 0` for `bf12_csr_gemv` and `N_local % 256 == 0` for `B12xExperts` / `zero_skip.cu`). `spark_nemochonk` hooks `ModelConfig.verify_with_parallel_config` and `VocabParallelEmbedding.__init__` via `vllm.general_plugins` and pads every uneven dimension to hardware-aligned multiples of `TP`:
 
 | Component | Native Width | `TP=3` Padded | Per-Rank Shard | Alignment Guarantee |
 |---|---:|---:|---:|---|
 | GDP `qk`/`v` heads | `40` | `42` | `14` heads | `o_proj` input `14 * 64 = 896 = 7 * 128` (`BF12+CSR` eligible) |
-| Sparse MQA Q heads | `32` | `33` | `11` Q heads | `o_proj` input `11 * 256 = 2816 = 22 * 128` (`1` KV head & `8` indexer heads replicated) |
+| Sparse MQA Q heads (target + MTP) | `32` | `33` | `11` Q heads | `o_proj` input `11 * 256 = 2816 = 22 * 128` (`1` KV head & `8` indexer heads replicated; padded early in `ModelConfig.verify_with_parallel_config`) |
+| Tekken v15 Vocab / `ParallelLMHead` | `262,144` | `262,272` | `87,424` rows | `padding_size = lcm(64, 3) = 192`; `87,424 % 16 == 0` (`BF12+CSR` eligible) |
 | Routed + Shared MoE `w1`/`w2` | `7,168` | `7,680` | `2,560` cols | `2560 = 10 * 256` (`b12x` 256-row tiles + `zero_skip.cu` skips all 512 padded zero columns) |
 | Dense MLP `w1`/`w2` | `22,528` | `22,656` | `7,552` cols | `7552 = 59 * 128` (`BF12+CSR` eligible) |
 | MTP `eagle_linear` input | `11,264` | `11,520` | `3,840` cols | `3840 = 30 * 128`; `shard_padded_eagle_inputs` zero-pads trailing columns |
@@ -40,15 +41,15 @@ Adapted from Christopher Owen's `spark-ds41f` uneven-TP water-filling design: be
 
 ### 3. Bit-Exact Lossless `BF12+CSR` Trunk & Target `lm_head` (`spark_nemochonk.bf12_lossless` + `0013`)
 
-While routed experts are 4-bit MXFP4 (`83%` of disk), the BF16 dense trunk and `262144 x 5632` `lm_head` account for **~79% of single-stream decode memory bandwidth**. Instead of lossy MXFP8 trunk quantization or 6-bit integer shadow copies:
+While routed experts are 4-bit MXFP4 (`83%` of disk), the BF16 dense trunk and `262,272 x 5,632` (`87,424 x 5,632`/rank on `TP=3`) `lm_head` account for **~79% of single-stream decode memory bandwidth**. Instead of lossy MXFP8 trunk quantization or 6-bit integer shadow copies:
 
-- Eligible BF16 projections (`N >= 256`, `K >= 512`, `N % 16 == 0`, `K % 128 == 0`) are packed **in place** into 12-bit dense tiles (`1` sign+mantissa byte + `4`-bit exponent LUT) plus an exact CSR outlier list, then verified **bitwise** (`torch.equal` on `int16` bit patterns) at load time (`VLLM_NEMOCHONK_BF12_VERIFY=1`) before freeing the 16-bit tensor.
-- Decode steps (`M <= 128`) run `bf12_csr_gemv` directly (~25% lower LPDDR5x traffic and `~2.3 GiB/rank` lower RAM).
-- Large prefill chunks (`M > 128`) unpack one projection at a time into a single shared GPU scratch buffer and execute cuBLAS Tensor-Core `F.linear`, preserving full BF16 prefill throughput with zero per-layer memory overhead.
+- All `228` eligible BF16 trunk projections (`N >= 256`, `K >= 512`, `N % 16 == 0`, `K % 128 == 0`) are packed **in place** into 12-bit dense tiles (`1` sign+mantissa byte + `4`-bit exponent LUT) plus an exact CSR outlier list, then verified **bitwise** (`torch.equal` on `int16` bit patterns) at load time (`VLLM_NEMOCHONK_BF12_VERIFY=1`) before freeing the 16-bit tensor (`~2.1 GiB/rank` reclaimed).
+- Decode steps (`M <= 128`) run `bf12_csr_gemv` across both the trunk and a lazily constructed `BF12+CSR` companion table on target `lm_head` (`0013-bf12-lm-head.patch`, saving ~25–27% LPDDR5x traffic).
+- Large prefill chunks (`M > 128`) unpack one trunk projection at a time into a single shared GPU scratch buffer and execute cuBLAS Tensor-Core `F.linear` (while `lm_head` uses its resident BF16 weight), preserving full BF16 prefill throughput.
 
 ### 4. Multi-TP Exact Clamped-`relu2` Zero-Skipping (`zero_skip.cu`)
 
-NemoChonk's routed experts use non-gated clamped squared ReLU ($\operatorname{clamp}(\max(x, 0), 7.0)^2$), producing **~77% exact zeros** on real columns — and **100% exact zeros** on the 512 uneven-TP padded columns on `TP=3`. Our `csrc/zero_skip.cu` generalizes `zero_skip` across `N ∈ {7168, 3584, 2560, 1792, 1536, 1280, 1024}` (with static-shared-memory-safe `K` splits on `SM121` and exact BF16 `bf2(c*c, 0.f)` rounding), sharing `w1` reads across tokens/drafts that hit the same expert and skipping zero-activated `w2` columns completely.
+NemoChonk's routed experts use non-gated clamped squared ReLU ($\operatorname{clamp}(\max(x, 0), 7.0)^2$), producing **~77% exact zeros** on real columns — and **100% exact zeros** on the 512 uneven-TP padded columns on `TP=3`. Our `csrc/zero_skip.cu` generalizes `zero_skip` across `N ∈ {7168, 3584, 2560, 1792, 1536, 1280, 1024}` (with static-shared-memory-safe `K` splits on `SM121` and exact BF16 `bf2(c*c, 0.f)` rounding), overrides `b12x`'s `_sm121_clamped_relu2_default_config` wide-shard (`N >= 2048`) cutover so `micro` dispatch stays active up to `48` rows (`16 seqs * (1 + 2 drafts)`, plus `m = 0` empty-step handling), shares `w1` reads across tokens/drafts that hit the same expert, and skips zero-activated `w2` columns completely.
 
 ### 5. `sparknet` One-Shot Switchless RoCE Collectives (`0018`)
 

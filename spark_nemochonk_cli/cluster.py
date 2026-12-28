@@ -229,7 +229,13 @@ def command_cluster_start(args: argparse.Namespace) -> int:
         name = node["name"]
         docker_cmd = shlex.join(rendered_docker_command(cluster, node))
         replace_snippet = (
-            f"docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true"
+            f"if docker inspect {shlex.quote(cname)} >/dev/null 2>&1; then "
+            f"mkdir -p /var/tmp/spark-logs && "
+            f"ts=$(date -u +%Y%m%dT%H%M%SZ) && "
+            f"docker logs --timestamps {shlex.quote(cname)} > "
+            f"\"/var/tmp/spark-logs/${{ts}}-{cname}-$(hostname).log\" 2>&1 || true; "
+            f"docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true; "
+            f"fi"
             if args.replace
             else f"if docker inspect {shlex.quote(cname)} >/dev/null 2>&1; then "
             f"echo 'container {cname} already exists (pass --replace)'; exit 1; fi"
@@ -242,11 +248,11 @@ mkdir -p {shlex.quote(cache_dir)}
 if [ -x {shlex.quote(repo_dir + '/scripts/memguard-start.sh')} ]; then
   {shlex.quote(repo_dir + '/scripts/memguard-start.sh')} \
     {shlex.quote(cname)} \
-    {int(host_cfg.get('memguard_gib', 3))} \
-    {host_cfg.get('memguard_interval_seconds', 2)} \
+    startup \
     {int(host_cfg.get('startup_memguard_gib', 5))} \
     {host_cfg.get('startup_memguard_interval_seconds', 0.25)} \
-    {int(host_cfg.get('startup_memguard_wait_seconds', 120))} >/dev/null 2>&1 || true
+    {int(host_cfg.get('startup_memguard_wait_seconds', 120))} \
+    running >/dev/null 2>&1 || echo "warning: startup memguard not armed on $(hostname) (requires passwordless sudo systemd-run)" >&2
 fi
 """
         print(f"[{name}] starting rank {node['rank']}")
@@ -267,6 +273,16 @@ fi
         try:
             with urllib.request.urlopen(ready_url, timeout=5.0) as resp:
                 if resp.status == 200:
+                    steady_script = (
+                        f"if [ -x {shlex.quote(repo_dir + '/scripts/memguard-start.sh')} ]; then "
+                        f"{shlex.quote(repo_dir + '/scripts/memguard-start.sh')} "
+                        f"{shlex.quote(cname)} steady "
+                        f"{int(host_cfg.get('memguard_gib', 3))} "
+                        f"{host_cfg.get('memguard_interval_seconds', 2)} 0 running "
+                        f"{int(host_cfg.get('memguard_warn_gib', 0))} >/dev/null 2>&1 || true; fi"
+                    )
+                    for n in ordered:
+                        remote_shell(nodes, n, steady_script)
                     print(f"cluster READY at {ready_url}")
                     return 0
         except (urllib.error.URLError, TimeoutError, OSError):
@@ -303,14 +319,30 @@ def command_cluster_stop(args: argparse.Namespace) -> int:
         return 0
 
     def stop_one(node: dict) -> tuple[str, int, str]:
-        rm_cmd = (
-            f"docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true"
-            if args.remove
-            else f"docker stop {shlex.quote(cname)} >/dev/null 2>&1 || true"
+        unit = f"{cname}-memguard.service"
+        log_capture = (
+            f"if docker inspect {shlex.quote(cname)} >/dev/null 2>&1; then "
+            f"mkdir -p /var/tmp/spark-logs && "
+            f"ts=$(date -u +%Y%m%dT%H%M%SZ) && "
+            f"docker logs --timestamps {shlex.quote(cname)} > "
+            f"\"/var/tmp/spark-logs/${{ts}}-{cname}-$(hostname).log\" 2>&1 || true; "
+            f"fi"
         )
+        rm_cmd = (
+            f"{log_capture}\ndocker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true"
+            if args.remove
+            else (
+                f"if [ \"$(docker inspect -f '{{{{.State.Running}}}}' {shlex.quote(cname)} 2>/dev/null || true)\" = \"true\" ]; then "
+                f"docker stop {shlex.quote(cname)} >/dev/null 2>&1 || true; "
+                f"fi"
+            )
+        )
+        # Bracket-escape [m]emguard so pkill -f never matches its own remote bash -lc command line.
         script = f"""
 set -u
-pkill -f "memguard.sh.*{cname}" >/dev/null 2>&1 || true
+sudo -n systemctl stop {shlex.quote(unit)} >/dev/null 2>&1 || true
+sudo -n systemctl reset-failed {shlex.quote(unit)} >/dev/null 2>&1 || true
+pkill -f "[m]emguard[.]sh" >/dev/null 2>&1 || true
 {rm_cmd}
 """
         res = remote_shell(nodes, node, script)

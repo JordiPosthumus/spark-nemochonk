@@ -6,75 +6,167 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import hashlib
 import json
 from pathlib import Path
+import shlex
+import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 
-from .config import ROOT, configuration, remote_shell, served_model_names
+from .config import (
+    ROOT,
+    configuration,
+    remote_shell,
+    rendered_docker_command,
+    served_model_names,
+    sha256_file,
+    source_labels,
+)
+from .doctor import offline_problems
 
 MAX_BENCH_THERMAL_C = 55.0
+BASE_SAMPLE_SEED = 20261228
 
 
-def _check_live_preflight(cluster: dict, nodes: dict, base_url: str) -> list[str]:
+def _check_live_preflight(
+    cluster: dict, nodes: dict, upstreams: dict, base_url: str
+) -> tuple[list[str], dict[str, dict]]:
     problems: list[str] = []
+    node_snapshots: dict[str, dict] = {}
 
-    def check_temp(node: dict) -> str | None:
-        res = remote_shell(
-            nodes,
-            node,
-            "cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -1",
-        )
-        if res.returncode != 0 or not res.stdout.strip().isdigit():
-            return f"{node['name']}: could not read thermal zones"
-        temp_c = int(res.stdout.strip()) / 1000.0
-        if temp_c >= MAX_BENCH_THERMAL_C:
-            return (
-                f"{node['name']}: hottest thermal zone is {temp_c:.1f} C "
-                f"(qualification preflight requires < {MAX_BENCH_THERMAL_C:.0f} C)"
+    off_errors, _ = offline_problems(cluster, nodes, upstreams)
+    problems.extend(off_errors)
+
+    cname = cluster["container"]["name"]
+    expected_labels = cluster.get("container", {}).get("expected_labels", {})
+
+    def probe_node(node: dict) -> tuple[str, list[str], dict]:
+        errs: list[str] = []
+        is_head = bool(node.get("head"))
+        script = f"""
+set -u
+echo "MAXTEMP_MC=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -1)"
+echo "MEMAVAIL_KB=$(awk '/MemAvailable/{{print $2}}' /proc/meminfo)"
+echo "GDM3=$(systemctl is-enabled gdm3 2>/dev/null || echo absent)"
+echo "DM_LINK=$([ -e /etc/systemd/system/display-manager.service ] && echo present || echo absent)"
+echo "RUNNING=$(docker inspect -f '{{{{.State.Running}}}}' {shlex.quote(cname)} 2>/dev/null || echo false)"
+echo "IMG_ID=$(docker inspect -f '{{{{.Image}}}}' {shlex.quote(cname)} 2>/dev/null || true)"
+echo "LABELS=$(docker inspect -f '{{{{json .Config.Labels}}}}' {shlex.quote(cname)} 2>/dev/null || echo '{{}}')"
+if [ "{1 if is_head else 0}" = "1" ]; then
+  ext=$(ss -Htn state established '( sport = :8000 )' 2>/dev/null | awk '$4 !~ /^127\\./ && $4 !~ /^\\[::1\\]/ {{count++}} END {{print count+0}}')
+  echo "EXT_CLIENTS=${{ext:-0}}"
+fi
+"""
+        res = remote_shell(nodes, node, script)
+        if res.returncode != 0:
+            return node["name"], [f"{node['name']}: SSH preflight probe failed"], {}
+
+        kv: dict[str, str] = {}
+        for line in res.stdout.splitlines():
+            if "=" in line:
+                k, _, v = line.partition("=")
+                kv[k.strip()] = v.strip()
+
+        raw_temp = kv.get("MAXTEMP_MC", "")
+        if not raw_temp.isdigit():
+            errs.append(f"{node['name']}: could not read thermal zones")
+            temp_c = 0.0
+        else:
+            temp_c = int(raw_temp) / 1000.0
+            if temp_c >= MAX_BENCH_THERMAL_C:
+                errs.append(
+                    f"{node['name']}: hottest thermal zone is {temp_c:.1f} C "
+                    f"(qualification preflight requires < {MAX_BENCH_THERMAL_C:.0f} C)"
+                )
+
+        gdm_state = kv.get("GDM3", "absent")
+        if (
+            gdm_state not in ("masked", "masked-runtime", "absent", "not-found")
+            or kv.get("DM_LINK") == "present"
+        ):
+            errs.append(
+                f"{node['name']}: display manager must be inactive and masked "
+                f"(gdm3={gdm_state!r}, display-manager.service={kv.get('DM_LINK')!r})"
             )
-        return None
 
+        if kv.get("RUNNING") != "true":
+            errs.append(f"{node['name']}: container {cname!r} is not running")
+        else:
+            try:
+                labels = json.loads(kv.get("LABELS") or "{}") or {}
+            except json.JSONDecodeError:
+                labels = {}
+            for label_key, expected_val in expected_labels.items():
+                actual_val = labels.get(label_key) or source_labels.get(
+                    labels, label_key.removeprefix(source_labels.PREFIX)
+                )
+                if actual_val != expected_val:
+                    errs.append(
+                        f"{node['name']}: running container label {label_key}={actual_val!r} "
+                        f"does not match expected {expected_val!r}"
+                    )
+
+        if is_head and int(kv.get("EXT_CLIENTS", "0") or 0) > 0:
+            errs.append(
+                f"{node['name']}: port 8000 has {kv['EXT_CLIENTS']} established external TCP connection(s); "
+                "drain the ring at the gateway before benchmarking"
+            )
+
+        mem_gib = round(int(kv.get("MEMAVAIL_KB", "0") or 0) / (1024**2), 2)
+        snap = {
+            "rank": node["rank"],
+            "temp_c": round(temp_c, 1),
+            "mem_available_gib": mem_gib,
+            "gdm3": gdm_state,
+            "image_id": kv.get("IMG_ID", ""),
+        }
+        return node["name"], errs, snap
+
+    ordered = sorted(nodes["nodes"], key=lambda n: int(n["rank"]))
     with concurrent.futures.ThreadPoolExecutor(
-        max_workers=max(1, len(nodes["nodes"]))
+        max_workers=max(1, len(ordered))
     ) as pool:
-        for err in pool.map(check_temp, nodes["nodes"]):
-            if err:
-                problems.append(err)
+        for name, n_errs, snap in pool.map(probe_node, ordered):
+            problems.extend(n_errs)
+            if snap:
+                node_snapshots[name] = snap
 
-    # Verify the cluster has 0 in-flight requests twice across a 1.5s gap.
+    # Prove the engine has 0 in-flight requests twice across a 1.5s gap.
     metrics_url = f"{base_url.rstrip('/')}/metrics"
     for check_idx in range(2):
         try:
             with urllib.request.urlopen(metrics_url, timeout=5.0) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
+            saw_running_metric = False
             for line in body.splitlines():
                 if line.startswith(
                     ("vllm:num_requests_running", "vllm:num_requests_waiting")
                 ):
+                    saw_running_metric = True
                     val = float(line.rsplit(" ", 1)[-1])
                     if val > 0:
                         problems.append(
                             f"engine is not drained ({line.strip()}); drain external traffic before benchmarking"
                         )
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
-            # If /metrics is disabled, require /v1/models to respond cleanly.
-            try:
-                with urllib.request.urlopen(
-                    f"{base_url.rstrip('/')}/v1/models", timeout=5.0
-                ) as resp:
-                    if resp.status != 200:
-                        problems.append(f"{base_url}/v1/models returned HTTP {resp.status}")
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                problems.append(f"API unreachable at {base_url}: {exc}")
+            if not saw_running_metric:
+                problems.append(
+                    f"{metrics_url} did not expose vllm:num_requests_running; refusing unverified drain state"
+                )
                 break
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+            problems.append(
+                f"could not verify drained engine via {metrics_url}: {exc}"
+            )
+            break
         if check_idx == 0:
             time.sleep(1.5)
 
-    return problems
+    return problems, node_snapshots
 
 
 def _run_case(
@@ -87,64 +179,135 @@ def _run_case(
     prompt_tokens = int(case["prompt_tokens"])
     max_tokens = int(case["max_tokens"])
     concurrency = int(case.get("concurrency", 1))
-    # ~4 chars/token synthetic deterministic passage so prefix caching does not short-circuit across distinct IDs.
+    base_seed = int(case.get("seed", BASE_SAMPLE_SEED))
     seed_phrase = f"Case {case['id']} technical systems verification passage. "
     prompt_text = (seed_phrase * ((prompt_tokens * 4) // len(seed_phrase) + 1))[
         : prompt_tokens * 4
     ]
+    prompt_sha256 = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
 
-    def one_req(slot: int) -> tuple[float, int, int]:
-        payload = json.dumps(
-            {
-                "model": model_name,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": f"[stream-{slot}] {prompt_text}\nSummarize key architectural invariants in detail.",
-                    }
-                ],
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "top_p": top_p,
-            }
-        ).encode("utf-8")
+    def one_req(slot: int) -> dict:
+        req_seed = base_seed + slot
+        body: dict[str, object] = {
+            "model": model_name,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": f"[stream-{slot}] {prompt_text}\nSummarize key architectural invariants in detail.",
+                }
+            ],
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "seed": req_seed,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
         req = urllib.request.Request(
             f"{base_url.rstrip('/')}/v1/chat/completions",
-            data=payload,
+            data=json.dumps(body).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
         t0 = time.perf_counter()
+        t_first: float | None = None
+        t_last: float | None = None
+        usage: dict = {}
+        content_chars = 0
+        reasoning_chars = 0
         with urllib.request.urlopen(req, timeout=900.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        elapsed = time.perf_counter() - t0
-        usage = data.get("usage", {})
-        return (
-            elapsed,
-            int(usage.get("prompt_tokens", 0)),
-            int(usage.get("completion_tokens", 0)),
+            for raw_line in resp:
+                if not raw_line.startswith(b"data: ") or b"[DONE]" in raw_line:
+                    continue
+                chunk = json.loads(raw_line[6:])
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+                choices = chunk.get("choices") or ()
+                if choices:
+                    delta = choices[0].get("delta") or {}
+                    c_piece = delta.get("content") or ""
+                    r_piece = (
+                        delta.get("reasoning_content")
+                        or delta.get("reasoning")
+                        or ""
+                    )
+                    if c_piece or r_piece:
+                        now = time.perf_counter()
+                        if t_first is None:
+                            t_first = now
+                        t_last = now
+                        content_chars += len(c_piece)
+                        reasoning_chars += len(r_piece)
+        t_end = time.perf_counter()
+        ttft_s = (t_first - t0) if t_first is not None else (t_end - t0)
+        decode_s = (
+            (t_last - t_first)
+            if (t_first is not None and t_last is not None and t_last > t_first)
+            else 0.0
         )
+        details = usage.get("completion_tokens_details") or {}
+        comp_toks = int(usage.get("completion_tokens", 0))
+        reas_toks = int(details.get("reasoning_tokens", 0) or 0)
+        return {
+            "elapsed_s": t_end - t0,
+            "ttft_ms": ttft_s * 1000.0,
+            "decode_s": decode_s,
+            "prompt_tokens": int(usage.get("prompt_tokens", 0)),
+            "completion_tokens": comp_toks,
+            "reasoning_tokens": reas_toks,
+            "content_chars": content_chars,
+            "reasoning_chars": reasoning_chars,
+        }
 
     t_start = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
         results = list(pool.map(one_req, range(concurrency)))
     wall_s = time.perf_counter() - t_start
-    total_prompt = sum(r[1] for r in results)
-    total_completion = sum(r[2] for r in results)
+
+    total_prompt = sum(r["prompt_tokens"] for r in results)
+    total_completion = sum(r["completion_tokens"] for r in results)
+    total_reasoning = sum(r["reasoning_tokens"] for r in results)
+    ttfts = sorted(r["ttft_ms"] for r in results)
+    p95_idx = min(len(ttfts) - 1, max(0, int(round(0.95 * (len(ttfts) - 1)))))
+    stream_decode_tps = [
+        (r["completion_tokens"] - 1) / r["decode_s"]
+        for r in results
+        if r["decode_s"] > 0 and r["completion_tokens"] > 1
+    ]
     return {
         "id": case["id"],
         "concurrency": concurrency,
+        "temperature": temperature,
+        "top_p": top_p,
+        "base_seed": base_seed,
+        "target_prompt_tokens": prompt_tokens,
+        "max_tokens": max_tokens,
+        "prompt_sha256": prompt_sha256,
         "wall_seconds": round(wall_s, 3),
+        "ttft_ms_median": round(statistics.median(ttfts), 2) if ttfts else 0.0,
+        "ttft_ms_p95": round(ttfts[p95_idx], 2) if ttfts else 0.0,
         "prompt_tokens": total_prompt,
         "completion_tokens": total_completion,
+        "reasoning_tokens": total_reasoning,
+        "content_chars": sum(r["content_chars"] for r in results),
+        "reasoning_chars": sum(r["reasoning_chars"] for r in results),
         "output_tok_per_s": round(total_completion / wall_s, 2) if wall_s > 0 else 0.0,
-        "per_stream_tok_per_s": round((total_completion / concurrency) / wall_s, 2)
+        "per_stream_wall_tok_per_s": round(
+            (total_completion / concurrency) / wall_s, 2
+        )
         if wall_s > 0
+        else 0.0,
+        "per_stream_decode_tok_per_s_median": round(
+            statistics.median(stream_decode_tps), 2
+        )
+        if stream_decode_tps
         else 0.0,
     }
 
 
-def _load_suite_cases(suite_rel: str) -> tuple[list[tuple[dict, float, float]], list[str]]:
+def _load_suite_cases(
+    suite_rel: str,
+) -> tuple[list[tuple[dict, float, float]], list[str]]:
     suite = json.loads((ROOT / suite_rel).read_text(encoding="utf-8"))
     cases: list[tuple[dict, float, float]] = []
     gates: list[str] = list(suite.get("gates", ()))
@@ -159,71 +322,158 @@ def _load_suite_cases(suite_rel: str) -> tuple[list[tuple[dict, float, float]], 
     return cases, gates
 
 
+def _run_gate_script(
+    gate_script: str, base_url: str, model_name: str, out_dir: Path, stamp: str
+) -> dict:
+    gate_path = ROOT / gate_script
+    if not gate_path.is_file():
+        raise SystemExit(
+            f"accuracy gate script missing: {gate_script} (refusing silent skip)"
+        )
+    print(f"[gate] running {gate_script}")
+    clean_base = base_url.rstrip("/")
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as kf:
+        kf.write("EMPTY\n")
+        key_file = kf.name
+    try:
+        if gate_path.name == "needle.py":
+            cmd = [
+                sys.executable,
+                str(gate_path),
+                clean_base,
+                key_file,
+                "32768",
+                model_name,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.stdout.strip():
+                print(proc.stdout.strip())
+            if proc.returncode != 0:
+                raise SystemExit(
+                    f"accuracy gate {gate_script} failed: {proc.stderr.strip()}"
+                )
+            summary = json.loads(proc.stdout.strip().splitlines()[-1])
+            if int(summary.get("found", 0)) < 5:
+                raise SystemExit(
+                    f"needle gate missed archives: {summary}"
+                )
+            return {"gate": gate_script, "returncode": 0, "summary": summary}
+
+        if gate_path.name == "toolcalls.py":
+            out_jsonl = out_dir / f"{stamp}-toolcalls.jsonl"
+            cmd = [
+                sys.executable,
+                str(gate_path),
+                clean_base,
+                key_file,
+                str(out_jsonl),
+                "--model",
+                model_name,
+            ]
+            proc = subprocess.run(cmd, check=False)
+            if proc.returncode != 0:
+                raise SystemExit(f"accuracy gate {gate_script} failed")
+            return {
+                "gate": gate_script,
+                "returncode": 0,
+                "artifact": str(out_jsonl),
+            }
+
+        cmd = [sys.executable, str(gate_path), f"{clean_base}/v1"]
+        proc = subprocess.run(cmd, check=False)
+        if proc.returncode != 0:
+            raise SystemExit(f"accuracy gate {gate_script} failed")
+        return {"gate": gate_script, "returncode": proc.returncode}
+    finally:
+        Path(key_file).unlink(missing_ok=True)
+
+
 def command_bench(args: argparse.Namespace) -> int:
-    cluster, nodes, _ = configuration(args)
+    cluster, nodes, upstreams = configuration(args)
     head = next((n for n in nodes["nodes"] if n.get("head")), nodes["nodes"][0])
     head_ip = head.get("control_ip") or head["management_ip"]
     base_url = args.url or f"http://{head_ip}:8000"
     models = served_model_names(cluster)
-    model_name = args.model or (models[0] if models else "mistral-5-flash")
+    model_name = args.model or (models[0] if models else "NemoChonkFlash")
 
     suite_rel = (
         args.suite
         if args.suite.endswith(".json")
         else f"config/suites/{args.suite}.json"
     )
-    if not (ROOT / suite_rel).is_file():
+    suite_path = ROOT / suite_rel
+    if not suite_path.is_file():
         raise SystemExit(f"benchmark suite not found: {suite_rel}")
 
-    if not args.skip_preflight:
-        problems = _check_live_preflight(cluster, nodes, base_url)
-        if problems:
-            for p in problems:
-                print(f"preflight error: {p}", file=sys.stderr)
-            return 1
+    problems, node_snapshots = _check_live_preflight(
+        cluster, nodes, upstreams, base_url
+    )
+    if problems:
+        for p in problems:
+            print(f"preflight refusal: {p}", file=sys.stderr)
+        return 1
 
     cases, gates = _load_suite_cases(suite_rel)
+    suite_hash = sha256_file(suite_path)
+    label = args.label or f"{cluster.get('shape', 'custom')}-{Path(suite_rel).stem}"
     print(
-        f"running suite {suite_rel} against {base_url} (model={model_name}, shape={cluster.get('shape')})"
+        f"running suite {suite_rel} (sha256={suite_hash[:12]}, label={label}) "
+        f"against {base_url} (model={model_name}, shape={cluster.get('shape')})"
     )
+
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+    out_dir = Path(args.output).resolve() if args.output else (ROOT / "manifests" / "benchmarks")
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     gate_results: list[dict] = []
     if args.run_gates:
-        for gate_script in gates:
-            gate_path = ROOT / gate_script
-            if gate_path.is_file():
-                print(f"[gate] running {gate_script}")
-                proc = subprocess.run(
-                    [sys.executable, str(gate_path), f"{base_url.rstrip('/')}/v1"],
-                    check=False,
-                )
-                gate_results.append({"gate": gate_script, "returncode": proc.returncode})
-                if proc.returncode != 0:
-                    raise SystemExit(f"accuracy gate {gate_script} failed")
+        for gate_script in dict.fromkeys(gates):
+            gate_results.append(
+                _run_gate_script(gate_script, base_url, model_name, out_dir, stamp)
+            )
 
     case_results: list[dict] = []
     for case, temp, top_p in cases:
         res = _run_case(base_url, model_name, case, temp, top_p)
         print(
-            f"  {res['id']}: c={res['concurrency']} out={res['completion_tokens']} tok "
-            f"in {res['wall_seconds']}s -> {res['output_tok_per_s']} tok/s "
-            f"({res['per_stream_tok_per_s']} tok/s/stream)"
+            f"  {res['id']}: c={res['concurrency']} temp={temp} "
+            f"ttft={res['ttft_ms_median']}ms out={res['completion_tokens']} tok "
+            f"(reas={res['reasoning_tokens']}) in {res['wall_seconds']}s -> "
+            f"{res['output_tok_per_s']} tok/s agg "
+            f"({res['per_stream_decode_tok_per_s_median']} tok/s/stream decode)"
         )
         case_results.append(res)
 
-    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
-    out_dir = ROOT / "manifests" / "benchmarks"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"{stamp}-{cluster.get('shape', 'custom')}-{Path(suite_rel).stem}.json"
+    git_head = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    out_path = (
+        out_dir
+        / f"{stamp}-{label.replace('/', '_')}-{Path(suite_rel).stem}.json"
+    )
     manifest = {
         "captured_at_utc": stamp,
+        "label": label,
+        "git_head": git_head,
         "shape": cluster.get("shape"),
         "image": cluster["container"]["image"],
+        "expected_labels": cluster.get("container", {}).get("expected_labels", {}),
+        "rendered_head_command": shlex.join(rendered_docker_command(cluster, head)),
         "model": model_name,
         "suite": suite_rel,
+        "suite_sha256": suite_hash,
+        "node_preflight": node_snapshots,
         "gates": gate_results,
         "results": case_results,
     }
     out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"wrote benchmark manifest: {out_path.relative_to(ROOT)}")
+    shown = (
+        out_path.relative_to(ROOT)
+        if out_path.is_relative_to(ROOT)
+        else out_path
+    )
+    print(f"wrote benchmark manifest: {shown}")
     return 0

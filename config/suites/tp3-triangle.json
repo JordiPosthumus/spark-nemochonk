@@ -7,7 +7,7 @@
     "config/suites/sampled.json"
   ],
   "gates": [
-    "tools/gate/check.py",
+    "tools/gate/toolcalls.py",
     "tools/needle.py"
   ]
 }

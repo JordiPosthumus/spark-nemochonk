@@ -12,7 +12,7 @@
    sudo ./scripts/configure-nvme-sleep
    sudo ./scripts/configure-time-sync
    ```
-3. **(Recommended for `tp3-triangle` 14 GiB KV profile) Install the 64 KiB kernel &Christopher Owen's `dgx-spark-memory-saver`:**
+3. **(Recommended for `tp3-triangle` 14 GiB KV profile) Install the 64 KiB kernel & Christopher Owen's `dgx-spark-memory-saver`:**
    ```bash
    sudo ./scripts/install-64k-kernel
    sudo ./scripts/install-memory-saver
