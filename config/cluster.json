@@ -40,8 +40,8 @@
       "--security-opt=seccomp=unconfined",
       "--security-opt=label=disable",
       "--shm-size=16g",
-      "--memory=112g",
-      "--memory-swap=112g",
+      "--memory=114g",
+      "--memory-swap=114g",
       "--cpuset-cpus=0-9,15-19"
     ],
     "mounts": [
@@ -194,7 +194,7 @@
   "default_shape": "tp3-triangle",
   "shapes": {
     "tp3-triangle": {
-      "notes": "Three DGX Sparks cabled in a switchless triangle (two ConnectX-7 paths per pair, oneshot-direct). Lossless native-weight TP=3 geometry (GDP 40->42, DSA Q 32->33, MoE 7168->7680, MLP 22528->22656, eagle_linear 11264->11520, ViT data-parallel), water-filling shard placement, in-place bit-exact BF12+CSR trunk & lm_head, multi-TP clamped-ReLU2 zero-skipping (N=2560), 1M context, 16 concurrent streams, and 14.0 GiB native FP8 hybrid KV pool.",
+      "notes": "Three DGX Sparks cabled in a switchless triangle (two ConnectX-7 paths per pair, oneshot-direct). Lossless native-weight TP=3 geometry (GDP 40->42, DSA Q 32->33, vocab 262144->262272, MoE 7168->7680, MLP 22528->22656, eagle_linear 11264->11520, ViT data-parallel), water-filling shard placement, in-place bit-exact BF12+CSR trunk & lm_head (90.84 GiB measured load), multi-TP clamped-ReLU2 zero-skipping (N=2560), 1M context, 16 concurrent streams, and 9.5 GiB native FP8 hybrid KV pool (~1.17M tokens, 1.12x 1M ctx).",
       "nodes": 3,
       "nodes_config": "config/nodes.json",
       "fabric": {
@@ -204,7 +204,7 @@
         "max_model_len": 1048576,
         "max_num_seqs": 16,
         "max_num_batched_tokens": 8192,
-        "kv_cache_memory_bytes": 15032385536
+        "kv_cache_memory_bytes": 10200547328
       },
       "environment": {
         "NCCL_ALGO": "Ring",
@@ -242,7 +242,7 @@
       }
     },
     "tp3-triangle-4k": {
-      "notes": "Three DGX Sparks in a switchless triangle on a stock 4 KiB-page kernel without Memory Saver: full 1M context, 12 concurrent streams, 6,144 batched tokens, and 11.5 GiB native FP8 hybrid KV pool.",
+      "notes": "Three DGX Sparks in a switchless triangle on a stock 4 KiB-page kernel without Memory Saver: 512K context, 12 concurrent streams, 6,144 batched tokens, and 8.0 GiB native FP8 hybrid KV pool (~987K tokens).",
       "extends": "tp3-triangle",
       "host": {
         "kernel": {
@@ -252,14 +252,14 @@
         }
       },
       "sizing": {
-        "max_model_len": 1048576,
+        "max_model_len": 524288,
         "max_num_seqs": 12,
         "max_num_batched_tokens": 6144,
-        "kv_cache_memory_bytes": 12348030976
+        "kv_cache_memory_bytes": 8589934592
       }
     },
     "tp3-switched": {
-      "notes": "Three DGX Sparks cabled through a RoCE switch (oneshot-switched) with identical lossless TP=3 geometry and 14.0 GiB KV pool.",
+      "notes": "Three DGX Sparks cabled through a RoCE switch (oneshot-switched) with identical lossless TP=3 geometry and 9.5 GiB KV pool (~1.17M tokens).",
       "extends": "tp3-triangle",
       "nodes_config": "config/nodes-switched3.local.json",
       "fabric": {

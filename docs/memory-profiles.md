@@ -16,12 +16,14 @@ Every DGX Spark provides `128 GB` (`119.2 GiB`) of unified LPDDR5x memory shared
 
 ## Per-Shape Unified Memory Budget
 
-| Shape | Nodes | Kernel Page Size | Weights / Rank | Hybrid KV + GDP State Pool | Runtime + CUDA Graphs + `memguard` | Approx. Native FP8 Token Capacity |
-|---|---:|---:|---:|---:|---:|---:|
-| **`tp3-triangle`** *(default)* | 3 | `64 KiB` (+ Memory Saver) | `~84.4 GiB` | **`14.0 GiB`** | `~10–12 GiB` (`>=6 GiB` free headroom) | **`~1.67M` tokens (`1.60x` 1M ctx)** |
-| **`tp3-triangle-4k`** | 3 | `4 KiB` (stock Ubuntu kernel) | `~84.4 GiB` | **`11.5 GiB`** | `~12–14 GiB` (`>=5 GiB` free headroom) | **`~1.38M` tokens (`1.32x` 1M ctx)** |
-| **`tp3-switched`** | 3 | `64 KiB` (+ Memory Saver) | `~84.4 GiB` | **`14.0 GiB`** | `~10–12 GiB` | **`~1.67M` tokens (`1.60x` 1M ctx)** |
-| **`tp4-ring`** / **`tp4-switched`** | 4 | `64 KiB` or `4 KiB` | `~61.2 GiB` | **`22.0 GiB`** | `~12 GiB` (`>18 GiB` free headroom) | **`~2.67M` tokens (`2.55x` 1M ctx)** |
+On live `tp3-triangle` GB10 hardware (`gdm3` masked, `112.76 GiB` head / `113.4–113.8 GiB` worker `Initial free memory`), vLLM reports `Model loading took 90.84 GiB` (including `b12x` repacked MXFP4 + blockscale buffers across all 37 MoE blocks and `228` in-place `BF12+CSR` trunk projections), plus `~0.69 GiB` for the `87,424 x 5,632` `BF12+CSR` target `lm_head` decode table and `~3.1 GiB` for `zero_skip.cu` column-scale + prompt-tile buffers (`~94.6 GiB` total model + kernel structures).
+
+| Shape | Nodes | Kernel Page Size | Measured Model + Kernel Structures / Rank | Hybrid KV + GDP State Pool | Runtime + CUDA Graphs + Free Headroom | Native FP8 Token Capacity (vLLM V1) |
+|---|---:|---|---:|---:|---:|---:|
+| **`tp3-triangle`** *(default)* | 3 | `64 KiB` (+ Memory Saver) | `~94.6 GiB` (`90.84 GiB` vLLM load) | **`9.5 GiB`** | `~9–10 GiB` (`>=4.5 GiB` free headroom) | **`~1.17M` tokens (`1.12x` 1M ctx)** |
+| **`tp3-triangle-4k`** | 3 | `4 KiB` (stock Ubuntu kernel) | `~94.6 GiB` | **`8.0 GiB`** | `~10–11 GiB` (`>=4.5 GiB` free headroom) | **`~987K` tokens (`1.88x` 512K ctx)** |
+| **`tp3-switched`** | 3 | `64 KiB` (+ Memory Saver) | `~94.6 GiB` | **`9.5 GiB`** | `~9–10 GiB` | **`~1.17M` tokens (`1.12x` 1M ctx)** |
+| **`tp4-ring`** / **`tp4-switched`** | 4 | `64 KiB` or `4 KiB` | `~68.5 GiB` | **`22.0 GiB`** | `~12 GiB` (`>15 GiB` free headroom) | **`~2.67M` tokens (`2.55x` 1M ctx)** |
 
 ## Why 1M Context Takes Only `~8.2 GiB` on NemoChonk-Flash
 
