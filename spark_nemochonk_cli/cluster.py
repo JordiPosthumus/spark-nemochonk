@@ -262,6 +262,7 @@ fi
     timeout_s = int(cluster.get("deployment", {}).get("ready_timeout_seconds", 3600))
     print(f"waiting up to {timeout_s}s for API readiness at {ready_url} ...")
     deadline = time.monotonic() + timeout_s
+    checks = 0
     while time.monotonic() < deadline:
         try:
             with urllib.request.urlopen(ready_url, timeout=5.0) as resp:
@@ -270,6 +271,20 @@ fi
                     return 0
         except (urllib.error.URLError, TimeoutError, OSError):
             pass
+        checks += 1
+        if checks % 3 == 0:
+            st = remote_shell(
+                nodes,
+                head,
+                f"docker inspect -f '{{{{.State.Status}}}}:{{{{.State.ExitCode}}}}' {shlex.quote(cname)} 2>/dev/null || echo absent",
+            ).stdout.strip()
+            if st.startswith("exited:") or st == "absent":
+                logs = remote_shell(
+                    nodes, head, f"docker logs --tail 40 {shlex.quote(cname)} 2>&1 || true"
+                ).stdout
+                raise SystemExit(
+                    f"head container {cname} terminated during startup ({st}):\n{logs}"
+                )
         time.sleep(5.0)
     raise SystemExit(f"timed out waiting for {ready_url} after {timeout_s}s")
 

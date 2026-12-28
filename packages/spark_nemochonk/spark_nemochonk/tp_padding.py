@@ -246,6 +246,85 @@ def apply_tp_padding_to_text_config(
     return geom
 
 
+def apply_tp_padding_to_model_config(
+    model_config: Any, tp_size: int, *, preserve_pattern: str | None = None
+) -> NemoChonkTPGeometry | None:
+    """Apply uneven-TP padding directly to a vLLM ``ModelConfig`` (target or MTP draft)."""
+    if model_config is None or tp_size <= 1:
+        return None
+    hf_cfg = getattr(model_config, "hf_config", None)
+    text_config = getattr(
+        model_config,
+        "hf_text_config",
+        getattr(hf_cfg, "text_config", hf_cfg) if hf_cfg is not None else None,
+    )
+    if text_config is None or getattr(text_config, "model_type", None) not in (
+        "mistral_large5",
+        "mistral_large5_mtp",
+    ):
+        return None
+
+    pattern = str(
+        preserve_pattern
+        or getattr(text_config, "hybrid_layer_pattern", "")
+        or ""
+    )
+    geom = apply_tp_padding_to_text_config(
+        text_config, tp_size, preserve_pattern=pattern
+    )
+    hf_text = getattr(hf_cfg, "text_config", None) if hf_cfg is not None else None
+    if hf_text is not None and hf_text is not text_config:
+        apply_tp_padding_to_text_config(hf_text, tp_size, preserve_pattern=pattern)
+
+    if hasattr(model_config, "get_model_arch_config"):
+        model_config.model_arch_config = model_config.get_model_arch_config()
+
+    vision_cfg = getattr(hf_cfg, "vision_config", None) if hf_cfg is not None else None
+    mm_cfg = getattr(model_config, "multimodal_config", None)
+    if vision_cfg is not None and mm_cfg is not None:
+        vit_heads = int(getattr(vision_cfg, "num_attention_heads", 16) or 16)
+        if (
+            vit_heads % tp_size != 0
+            and getattr(mm_cfg, "mm_encoder_tp_mode", "weights") == "weights"
+        ):
+            mm_cfg.mm_encoder_tp_mode = "data"
+            logger.info(
+                "Spark NemoChonk TP%d: switched Pixtral ViT (%d heads) to "
+                "mm_encoder_tp_mode='data' (zero ViT collectives, native heads).",
+                tp_size,
+                vit_heads,
+            )
+    return geom
+
+
+_MODEL_CONFIG_HOOK_INSTALLED = False
+
+
+def install_tp_padding_model_config_hook() -> bool:
+    """Hook ``ModelConfig.verify_with_parallel_config`` so target & MTP draft pad before head-divisibility checks."""
+    global _MODEL_CONFIG_HOOK_INSTALLED
+    if _MODEL_CONFIG_HOOK_INSTALLED:
+        return True
+    try:
+        from vllm.config.model import ModelConfig
+    except ImportError:
+        return False
+
+    orig_verify = getattr(ModelConfig, "verify_with_parallel_config", None)
+    if orig_verify is None or getattr(orig_verify, "_spark_nemochonk_tp_hook", False):
+        return False
+
+    def wrapped_verify_with_parallel_config(self: Any, parallel_config: Any) -> Any:
+        tp_size = int(getattr(parallel_config, "tensor_parallel_size", 1) or 1)
+        apply_tp_padding_to_model_config(self, tp_size)
+        return orig_verify(self, parallel_config)
+
+    wrapped_verify_with_parallel_config._spark_nemochonk_tp_hook = True  # type: ignore[attr-defined]
+    ModelConfig.verify_with_parallel_config = wrapped_verify_with_parallel_config  # type: ignore[method-assign]
+    _MODEL_CONFIG_HOOK_INSTALLED = True
+    return True
+
+
 def apply_tp_padding_to_vllm_config(vllm_config: Any) -> NemoChonkTPGeometry | None:
     """Apply uneven-TP padding across target model, multimodal ViT, and MTP drafter."""
     model_config = getattr(vllm_config, "model_config", None)
@@ -266,33 +345,13 @@ def apply_tp_padding_to_vllm_config(vllm_config: Any) -> NemoChonkTPGeometry | N
         return None
 
     pattern = str(getattr(text_config, "hybrid_layer_pattern", "") or "")
-    geom = apply_tp_padding_to_text_config(
-        text_config, tp_size, preserve_pattern=pattern
+    geom = apply_tp_padding_to_model_config(
+        model_config, tp_size, preserve_pattern=pattern
     )
-    # Keep top-level hf_config synchronized if distinct from hf_text_config.
-    hf_cfg = getattr(model_config, "hf_config", None)
-    hf_text = getattr(hf_cfg, "text_config", None) if hf_cfg is not None else None
-    if hf_text is not None and hf_text is not text_config:
-        apply_tp_padding_to_text_config(hf_text, tp_size, preserve_pattern=pattern)
-
-    if hasattr(model_config, "get_model_arch_config"):
-        model_config.model_arch_config = model_config.get_model_arch_config()
-
-    # Pixtral 30L ViT has 16 attention heads: run ViT data-parallel on uneven TP
-    # (e.g. TP=3) so each Spark processes whole images with zero cross-node ViT
-    # collectives and no 16 % 3 head-division failure.
-    vision_cfg = getattr(hf_cfg, "vision_config", None) if hf_cfg is not None else None
-    mm_cfg = getattr(model_config, "multimodal_config", None)
-    if vision_cfg is not None and mm_cfg is not None and tp_size > 1:
-        vit_heads = int(getattr(vision_cfg, "num_attention_heads", 16) or 16)
-        if vit_heads % tp_size != 0 and getattr(mm_cfg, "mm_encoder_tp_mode", "weights") == "weights":
-            mm_cfg.mm_encoder_tp_mode = "data"
-            logger.info(
-                "Spark NemoChonk TP%d: switched Pixtral ViT (%d heads) to "
-                "mm_encoder_tp_mode='data' (zero ViT collectives, native heads).",
-                tp_size,
-                vit_heads,
-            )
+    if geom is None:
+        geom = apply_tp_padding_to_text_config(
+            text_config, tp_size, preserve_pattern=pattern
+        )
 
     # Propagate identical TP padding to the sequential MTP draft config.
     spec_cfg = getattr(vllm_config, "speculative_config", None)
@@ -301,22 +360,9 @@ def apply_tp_padding_to_vllm_config(vllm_config: Any) -> NemoChonkTPGeometry | N
         draft_tp = int(
             getattr(spec_cfg, "draft_tensor_parallel_size", None) or tp_size
         )
-        draft_tc = getattr(
-            draft_mc,
-            "hf_text_config",
-            getattr(draft_mc.hf_config, "text_config", draft_mc.hf_config),
+        apply_tp_padding_to_model_config(
+            draft_mc, draft_tp, preserve_pattern=pattern
         )
-        apply_tp_padding_to_text_config(
-            draft_tc, draft_tp, preserve_pattern=pattern
-        )
-        if getattr(draft_mc, "hf_config", None) is not draft_tc and hasattr(
-            draft_mc.hf_config, "num_attention_heads"
-        ):
-            apply_tp_padding_to_text_config(
-                draft_mc.hf_config, draft_tp, preserve_pattern=pattern
-            )
-        if hasattr(draft_mc, "get_model_arch_config"):
-            draft_mc.model_arch_config = draft_mc.get_model_arch_config()
 
     if geom.needs_padding:
         logger.warning(
@@ -689,9 +735,11 @@ def shard_padded_eagle_inputs(
 __all__ = [
     "NemoChonkTPGeometry",
     "UE8M0_UNIT_SCALE",
+    "apply_tp_padding_to_model_config",
     "apply_tp_padding_to_text_config",
     "apply_tp_padding_to_vllm_config",
     "compute_tp_geometry",
+    "install_tp_padding_model_config_hook",
     "pad_and_permute_nemochonk_weight",
     "shard_padded_eagle_inputs",
 ]
