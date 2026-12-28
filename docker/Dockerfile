@@ -59,7 +59,7 @@ COPY packages/spark_nemochonk /workspace/spark_nemochonk/
 RUN set -eux; \
     python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/spark-nemochonk-wheels \
       /workspace/spark_nemochonk; \
-    ls /opt/spark-nemochonk-wheels/spark_nemochonk-*.whl; \
+    ls /opt/spark-nemochonk-wheels/spark_nemochonk_runtime-*.whl; \
     mkdir -p /opt/spark-nemochonk; \
     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121 -std=c++17 -shared \
       -Xcompiler -fPIC -cudart shared \
@@ -149,8 +149,11 @@ RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/til
     python3 -m pip install --no-cache-dir --no-deps --force-reinstall \
       /tmp/tilelang-wheels/tilelang-*.whl \
       /tmp/sparknet-wheels/dgx_spark_networking-*.whl \
-      /tmp/nemochonk-wheels/spark_nemochonk-*.whl; \
-    python3 -m pip uninstall --yes tile_kernels >/dev/null 2>&1 || true
+      /tmp/nemochonk-wheels/spark_nemochonk_runtime-*.whl; \
+    python3 -m pip uninstall --yes tile_kernels >/dev/null 2>&1 || true; \
+    if [ ! -f /usr/include/infiniband/verbs.h ]; then \
+      apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libibverbs-dev && rm -rf /var/lib/apt/lists/*; \
+    fi
 
 # 5. Prebuild sparknet's RDMA RoCE C proxy and verify NCCL, b12x, spark_nemochonk, and libzskip.so.
 RUN LIBRARY_PATH=/usr/local/cuda/lib64/stubs \
@@ -172,7 +175,7 @@ assert version.value == int(os.environ["NCCL_VERSION_CODE"]), version.value
 built_sha = Path("/opt/spark-nemochonk/nccl/libnccl.so.2.sha256").read_text().strip()
 assert hashlib.sha256(Path(nccl).read_bytes()).hexdigest() == built_sha, "NCCL digest mismatch"
 
-assert metadata.version("spark-nemochonk") == os.environ["SPARK_NEMOCHONK_VERSION"]
+assert metadata.version("spark-nemochonk-runtime") == os.environ["SPARK_NEMOCHONK_VERSION"]
 import spark_nemochonk
 from spark_nemochonk.tp_padding import compute_tp_geometry
 from spark_nemochonk.bf12_lossless import is_eligible_bf12_shape
