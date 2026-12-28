@@ -12,12 +12,12 @@
    sudo ./scripts/configure-nvme-sleep
    sudo ./scripts/configure-time-sync
    ```
-3. **(Recommended for `tp3-triangle` 14 GiB KV profile) Install the 64 KiB kernel & Christopher Owen's `dgx-spark-memory-saver`:**
+3. **(Recommended for `tp3-triangle` full 1M context) Install the 64 KiB kernel & Christopher Owen's `dgx-spark-memory-saver`:**
    ```bash
    sudo ./scripts/install-64k-kernel
    sudo ./scripts/install-memory-saver
    ```
-   *(If running the stock `4 KiB` NVIDIA kernel, select `bin/spark site shape tp3-triangle-4k --apply` — full `1,048,576` context still fits with an `11.5 GiB` KV pool.)*
+   *(If running the stock `4 KiB` NVIDIA kernel without Memory Saver, select `bin/spark site shape tp3-triangle-4k --apply` for the `524,288`-context / `8.0 GiB` KV profile.)*
 
 ## 2. Site Node Map (`config/nodes.json`)
 

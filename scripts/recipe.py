@@ -380,7 +380,7 @@ def resolve(recipe: dict, shape_name: str) -> dict:
     cudagraph_mode = entry.get("cudagraph_mode", out.get("cudagraph_mode", "FULL_AND_PIECEWISE"))
     executor = "uni" if nodes == 1 else "mp"
 
-    memory_gib = int(sizing.get("memory_gib", 112))
+    memory_gib = int(sizing.get("memory_gib", 114))
     out["container"]["docker_run_args"] = [
         f"--memory={memory_gib}g" if a.startswith("--memory=") else (
             f"--memory-swap={memory_gib}g" if a.startswith("--memory-swap=") else a

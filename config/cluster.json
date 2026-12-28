@@ -198,7 +198,7 @@
   "default_shape": "tp3-triangle",
   "shapes": {
     "tp3-triangle": {
-      "notes": "Three DGX Sparks cabled in a switchless triangle (two ConnectX-7 paths per pair, oneshot-direct). Lossless native-weight TP=3 geometry (GDP 40->42, DSA Q 32->33, vocab 262144->262272, MoE 7168->7680, MLP 22528->22656, eagle_linear 11264->11520, ViT data-parallel), water-filling shard placement, in-place bit-exact BF12+CSR trunk & lm_head (90.81 GiB measured load), multi-TP clamped-ReLU2 zero-skipping (N=2560), 1M context, 16 concurrent streams, 2,048 chunked-prefill tokens (32x64 GDP WY + b12x M128 MoE), and 9.0 GiB native FP8 hybrid KV pool (~1.11M tokens, 1.06x 1M ctx).",
+      "notes": "Three DGX Sparks cabled in a switchless triangle (two ConnectX-7 paths per pair, oneshot-direct). Lossless native-weight TP=3 geometry (GDP 40->42, DSA Q 32->33, vocab 262144->262272, MoE 7168->7680, MLP 22528->22656, eagle_linear 11264->11520, ViT data-parallel), water-filling shard placement, in-place bit-exact BF12+CSR trunk & lm_head (90.73 GiB measured load), multi-TP clamped-ReLU2 zero-skipping (N=2560), 1M context, 16 concurrent streams, 2,048 chunked-prefill tokens (32x64 GDP WY + b12x M128 MoE), and 8.625 GiB native FP8 hybrid KV pool (~1.06M tokens, >1.01x 1M ctx).",
       "nodes": 3,
       "nodes_config": "config/nodes.json",
       "fabric": {
@@ -263,7 +263,7 @@
       }
     },
     "tp3-switched": {
-      "notes": "Three DGX Sparks cabled through a RoCE switch (oneshot-switched) with identical lossless TP=3 geometry and 9.0 GiB KV pool (~1.11M tokens).",
+      "notes": "Three DGX Sparks cabled through a RoCE switch (oneshot-switched) with identical lossless TP=3 geometry and 8.625 GiB KV pool (~1.06M tokens).",
       "extends": "tp3-triangle",
       "nodes_config": "config/nodes-switched3.local.json",
       "fabric": {
