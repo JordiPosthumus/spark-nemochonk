@@ -67,6 +67,7 @@ def maybe_install_multi_tp_zero_skip() -> bool:
 
     try:
         import b12x.moe.fused_moe._impl  # noqa: F401
+        import b12x.moe.fused_moe._tuning as moe_tuning
         from b12x.moe._shared.kernels import tiny_decode as td
         from vllm.model_executor.layers.fused_moe import b12x as vllm_b12x
     except ImportError:
@@ -235,6 +236,9 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                 int(kw[x]) for x in ("m", "k", "n", "num_topk", "weight_E")
             )
             need(n == n_inter, f"runtime n={n} disagreed with packed n={n_inter}")
+            if m == 0:
+                calls[0] += 1
+                return None
             a, ids, weights, out = (
                 kw["a"],
                 kw["launch_ids"],
@@ -308,15 +312,34 @@ def maybe_install_multi_tp_zero_skip() -> bool:
         return launch
 
     orig_limit = td.tiny_decode_max_tokens
+    orig_clamped_default = getattr(
+        moe_tuning, "_sm121_clamped_relu2_default_config", None
+    )
 
     def raised_limit(activation: Any, num_experts: Any = None, **kw: Any) -> Any:
         kw.setdefault("sparse_max_tokens", rows)
         return orig_limit(activation, num_experts, **kw)
 
+    def keep_zero_skip_micro(query: Any, config: Any, device: Any) -> Any:
+        if (
+            getattr(config, "backend", None) == "micro"
+            and int(getattr(query, "hidden_size", 0)) == 1536
+            and 1 <= int(getattr(query, "num_tokens", 0)) <= rows
+            and bool(lib.zs_supported_n(int(getattr(query, "intermediate_size", 0))))
+        ):
+            return config
+        return orig_clamped_default(query, config, device)  # type: ignore[misc]
+
     done = 0
     for mod_name, module in list(sys.modules.items()):
         if mod_name.endswith("moe._shared.kernels.tiny_decode"):
             module.tiny_decode_max_tokens = raised_limit
+        if (
+            orig_clamped_default is not None
+            and mod_name.endswith("moe.fused_moe._tuning")
+            and hasattr(module, "_sm121_clamped_relu2_default_config")
+        ):
+            module._sm121_clamped_relu2_default_config = keep_zero_skip_micro
         if mod_name.endswith("moe.fused_moe._impl") and hasattr(
             module, "_launch_tiny_decode_flat"
         ):
