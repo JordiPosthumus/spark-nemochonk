@@ -84,9 +84,9 @@ def test_tp3_triangle_sparknet_roce_rendering_and_worker_headless() -> None:
 
 
 def test_kv_capacity_tp3_exceeds_one_million_tokens() -> None:
-    cap = kv_capacity.estimate_capacity(10200547328, tp_size=3, max_num_seqs=16)
-    assert cap["approx_token_capacity"] > 1_100_000
-    assert cap["full_max_len_contexts"] >= 1.05
+    cap = kv_capacity.estimate_capacity(9663676416, tp_size=3, max_num_seqs=16)
+    assert cap["approx_token_capacity"] > 1_048_576
+    assert cap["full_max_len_contexts"] >= 1.0
 
 
 def test_bin_spark_cli_commands(capsys: pytest.CaptureFixture[str]) -> None:

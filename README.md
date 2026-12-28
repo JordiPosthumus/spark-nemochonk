@@ -3,7 +3,7 @@
 **100% lossless, native-weight deployment of Mistral 5 Flash (`mistralai/NemoChonk-Flash-422B-A24B-Preview`) on three NVIDIA DGX Sparks cabled in a switchless ConnectX-7 triangle (`tp3-triangle`, default) or four Sparks in a switchless ring (`tp4-ring`).**
 
 - **Zero target-model weight re-quantization:** All BF16 trunk projections (`228` linears packed in place via bit-exact lossless `BF12+CSR` and verified bitwise at startup), norms, embeddings, target `lm_head` (lossless `BF12+CSR` decode companion table for `M <= 128` + native BF16 for `M > 128`), and 30-layer Pixtral ViT execute at **exact native BF16 precision**, and all `512` routed MoE experts execute in their **native MXFP4 + UE8M0** checkpoint precision with exact BF16 clamped-`relu2` zero-skipping.
-- **Full `1,048,576`-token context on 3x DGX Spark (`384 GB` total unified RAM):** Fits `240.52 GiB` of native weights 100% resident in LPDDR5x (`90.84 GiB/rank` measured GPU weight + `b12x` MoE + `BF12+CSR` trunk residency) with a **`9.5 GiB/rank` native FP8 hybrid KV + recurrent state pool** (`1,172,380` vLLM-allocated tokens = `1.12x` full 1M context; `8.0 GiB` / `524,288` context on a stock `4 KiB` kernel).
+- **Full `1,048,576`-token context on 3x DGX Spark (`384 GB` total unified RAM):** Fits `240.52 GiB` of native weights 100% resident in LPDDR5x (`90.84 GiB/rank` measured GPU weight + `b12x` MoE + `BF12+CSR` trunk residency) with a **`9.0 GiB/rank` native FP8 hybrid KV + recurrent state pool** (`1,110,676` vLLM-allocated tokens = `1.06x` full 1M context; `8.0 GiB` / `524,288` context on a stock `4 KiB` kernel).
 - **Zero-switch `sparknet` RDMA RoCE collectives:** Built on Christopher Owen's [`dgx-spark-networking`](https://github.com/christopherowen/dgx-spark-networking) (`sparknet` `v0.6.0`) `oneshot-direct` RDMA all-reduce/all-gather over dual ConnectX-7 cables per peer (`1` hop between every rank in the triangle).
 
 ---
@@ -45,9 +45,9 @@ Mistral 5 Flash (`dim = 5632`, `92` sublayers: `40` Gated DeltaProduct + `12` Sp
 
 | Shape | Nodes | Fabric Transport | Max Context | Hybrid KV Pool / Rank | Notes |
 |---|---:|---|---:|---:|---|
-| **`tp3-triangle`** *(default)* | 3 | `oneshot-direct` | `1,048,576` | `9.5 GiB` (`1.17M` tok) | Switchless dual-CX7 triangle, 64 KiB kernel + Memory Saver |
+| **`tp3-triangle`** *(default)* | 3 | `oneshot-direct` | `1,048,576` | `9.0 GiB` (`1.11M` tok) | Switchless dual-CX7 triangle, 64 KiB kernel + Memory Saver |
 | **`tp3-triangle-4k`** | 3 | `oneshot-direct` | `524,288` | `8.0 GiB` (`~987K` tok) | Switchless triangle on stock 4 KiB Ubuntu/NVIDIA kernel |
-| **`tp3-switched`** | 3 | `oneshot-switched` | `1,048,576` | `9.5 GiB` (`1.17M` tok) | 3 nodes cabled via RoCEv2 switch |
+| **`tp3-switched`** | 3 | `oneshot-switched` | `1,048,576` | `9.0 GiB` (`1.11M` tok) | 3 nodes cabled via RoCEv2 switch |
 | **`tp4-ring`** | 4 | `oneshot-ring4` | `1,048,576` | `22.0 GiB` (`~2.67M` tok) | 4-node switchless ConnectX-7 neighbour ring |
 | **`tp4-switched` .. `tp8-switched`** | 4–8 | `oneshot-switched` | `1,048,576` | `22.0–42.0 GiB` | Switched RoCEv2 deployments (`TP=4..8`) |
 

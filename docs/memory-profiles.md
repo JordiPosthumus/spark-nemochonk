@@ -20,9 +20,9 @@ On live `tp3-triangle` GB10 hardware (`gdm3` masked, `112.76 GiB` head / `113.4�
 
 | Shape | Nodes | Kernel Page Size | Measured Model + Kernel Structures / Rank | Hybrid KV + GDP State Pool | Runtime + CUDA Graphs + Free Headroom | Native FP8 Token Capacity (vLLM V1) |
 |---|---:|---|---:|---:|---:|---:|
-| **`tp3-triangle`** *(default)* | 3 | `64 KiB` (+ Memory Saver) | `~94.6 GiB` (`90.84 GiB` vLLM load) | **`9.5 GiB`** | `~9–10 GiB` (`>=4.5 GiB` free headroom) | **`~1.17M` tokens (`1.12x` 1M ctx)** |
-| **`tp3-triangle-4k`** | 3 | `4 KiB` (stock Ubuntu kernel) | `~94.6 GiB` | **`8.0 GiB`** | `~10–11 GiB` (`>=4.5 GiB` free headroom) | **`~987K` tokens (`1.88x` 512K ctx)** |
-| **`tp3-switched`** | 3 | `64 KiB` (+ Memory Saver) | `~94.6 GiB` | **`9.5 GiB`** | `~9–10 GiB` | **`~1.17M` tokens (`1.12x` 1M ctx)** |
+| **`tp3-triangle`** *(default)* | 3 | `64 KiB` (+ Memory Saver) | `~94.6 GiB` (`90.84 GiB` vLLM load) | **`9.0 GiB`** | `~9–10 GiB` (`~4.5–5.5 GiB` free headroom, `2 GiB` memguard) | **`~1.11M` tokens (`1.06x` 1M ctx)** |
+| **`tp3-triangle-4k`** | 3 | `4 KiB` (stock Ubuntu kernel) | `~94.6 GiB` | **`8.0 GiB`** | `~10–11 GiB` (`~4.5 GiB` free headroom) | **`~987K` tokens (`1.88x` 512K ctx)** |
+| **`tp3-switched`** | 3 | `64 KiB` (+ Memory Saver) | `~94.6 GiB` | **`9.0 GiB`** | `~9–10 GiB` | **`~1.11M` tokens (`1.06x` 1M ctx)** |
 | **`tp4-ring`** / **`tp4-switched`** | 4 | `64 KiB` or `4 KiB` | `~68.5 GiB` | **`22.0 GiB`** | `~12 GiB` (`>15 GiB` free headroom) | **`~2.67M` tokens (`2.55x` 1M ctx)** |
 
 ## Why 1M Context Takes Only `~8.2 GiB` on NemoChonk-Flash
