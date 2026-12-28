@@ -1,0 +1,187 @@
+# syntax=docker/dockerfile:1.7
+#
+# Lossless Mistral 5 Flash (`mistralai/NemoChonk-Flash-422B-A24B-Preview`) runtime
+# image for 3x/4x NVIDIA DGX Spark (GB10, SM121), built by `bin/spark build image`
+# from the pinned upstream contexts prepared by `bin/spark build prepare`.
+#
+# Architecture modeled on Christopher Owen's `christopherowen/spark-ds41f` +
+# `christopherowen/dgx-spark-networking` (`sparknet`), layered with SM121 kernels
+# from `local-inference-lab/b12x` and `getrefined/nemochonk-flash-4x-dgx-spark`.
+
+ARG BASE_IMAGE=docker.io/vllm/vllm-openai@sha256:1e677792c92d1d34b53a2c26da904c039db035924cb5e36e41a158128c0f2c46
+
+FROM ${BASE_IMAGE} AS base
+
+# Stage 1: Rebuild NCCL 2.32.3-1 for SM121 with AArch64 IB CTS memory-barrier
+# fix (Stanislav Bardyuk) and bidirectional switchless-ring balancing (Christopher Owen).
+FROM base AS nccl-builder
+USER root
+COPY --from=nccl-source . /workspace/nccl/
+ARG NCCL_COMPILE_JOBS=6
+RUN set -eux; \
+    make -C /workspace/nccl -j${NCCL_COMPILE_JOBS} src.build \
+      CUDA_HOME=/usr/local/cuda \
+      NVCC_GENCODE="-gencode=arch=compute_121,code=sm_121"; \
+    mkdir -p /opt/nccl; \
+    cp -L /workspace/nccl/build/lib/libnccl.so.2 /opt/nccl/libnccl.so.2; \
+    sha256sum /opt/nccl/libnccl.so.2 | cut -d" " -f1 > /opt/nccl/libnccl.so.2.sha256
+
+# Stage 2: Build TileLang v0.1.16 wheel (constrained to the base image's z3-solver)
+# required by sparknet v0.6.0's one-shot RoCE collective kernels on SM121.
+FROM base AS tilelang-builder
+USER root
+COPY --from=tilelang-source . /workspace/tilelang/
+ARG TILELANG_COMPILE_JOBS=4
+RUN set -eux; \
+    z3=$(python3 -c 'import importlib.metadata as m; print(m.version("z3-solver"))'); \
+    printf 'z3-solver==%s\n' "$z3" > /tmp/tilelang-build-constraints.txt; \
+    export PIP_CONSTRAINT=/tmp/tilelang-build-constraints.txt; \
+    export PIP_BUILD_CONSTRAINT=/tmp/tilelang-build-constraints.txt; \
+    CMAKE_BUILD_PARALLEL_LEVEL=${TILELANG_COMPILE_JOBS} \
+    CMAKE_ARGS="-DUSE_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc" \
+    NO_VERSION_LABEL=1 \
+      python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/tilelang \
+        /workspace/tilelang; \
+    ls /opt/tilelang/tilelang-*.whl
+
+# Stage 3: Build sparknet (christopherowen/dgx-spark-networking v0.6.0) wheel.
+FROM base AS sparknet-builder
+USER root
+COPY --from=sparknet-source . /workspace/sparknet/
+RUN python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/sparknet /workspace/sparknet && \
+    ls /opt/sparknet/dgx_spark_networking-*.whl
+
+# Stage 4: Build standalone `spark_nemochonk` runtime wheel + multi-TP SM121
+# clamped-ReLU2 zero-skipping shared library (`libzskip.so`).
+FROM base AS spark-nemochonk-builder
+USER root
+COPY packages/spark_nemochonk /workspace/spark_nemochonk/
+RUN set -eux; \
+    python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/spark-nemochonk-wheels \
+      /workspace/spark_nemochonk; \
+    ls /opt/spark-nemochonk-wheels/spark_nemochonk-*.whl; \
+    mkdir -p /opt/spark-nemochonk; \
+    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121 -std=c++17 -shared \
+      -Xcompiler -fPIC -cudart shared \
+      /workspace/spark_nemochonk/spark_nemochonk/csrc/zero_skip.cu \
+      -o /opt/spark-nemochonk/libzskip.so
+
+# Stage 5: Final lossless runtime image.
+FROM base AS runtime
+USER root
+
+ENV VLLM_NO_USAGE_STATS=1 \
+    DO_NOT_TRACK=1 \
+    TORCH_DISABLE_NATIVE_JIT=1 \
+    SPARKNET_ROCE_CACHE_DIR=/opt/sparknet/roce
+
+ARG BASE_IMAGE_NAME=docker.io/vllm/vllm-openai
+ARG BASE_IMAGE_DIGEST=sha256:1e677792c92d1d34b53a2c26da904c039db035924cb5e36e41a158128c0f2c46
+ARG DEPLOYMENT_COMMIT=uncommitted
+ARG NCCL_REVISION=12df1a11afad322be5a204a2db890161cbf8131d
+ARG NCCL_TREE=bae6b6ad4d6c885814fc36115821dbd5232c4217
+ARG NCCL_VERSION_CODE=23203
+ARG TILELANG_REVISION=640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1
+ARG SPARKNET_REVISION=b01f350d061a6434c2186df73fa568ab4a9e4aa0
+ARG B12X_REVISION=84fa0d61
+ARG SPARK_NEMOCHONK_VERSION=0.1.0
+
+LABEL org.opencontainers.image.source="https://github.com/JordiPosthumus/spark-nemochonk" \
+      org.opencontainers.image.revision="${DEPLOYMENT_COMMIT}" \
+      org.opencontainers.image.base.name="${BASE_IMAGE_NAME}" \
+      org.opencontainers.image.base.digest="${BASE_IMAGE_DIGEST}" \
+      local.spark-nemochonk.nccl.revision="${NCCL_REVISION}" \
+      local.spark-nemochonk.nccl.tree="${NCCL_TREE}" \
+      local.spark-nemochonk.tilelang.revision="${TILELANG_REVISION}" \
+      local.spark-nemochonk.sparknet.revision="${SPARKNET_REVISION}" \
+      local.spark-nemochonk.b12x.revision="${B12X_REVISION}" \
+      local.spark-nemochonk.spark_nemochonk.version="${SPARK_NEMOCHONK_VERSION}"
+
+# 1. Install patched SM121 NCCL 2.32.3-1 into PyTorch's nvidia-nccl-cu13 wheel.
+COPY --from=nccl-builder /opt/nccl/ /opt/spark-nemochonk/nccl/
+RUN set -eux; \
+    target=$(python3 -c 'from pathlib import Path; import nvidia.nccl; print(Path(nvidia.nccl.__path__[0]) / "lib/libnccl.so.2")'); \
+    test -f "$target"; \
+    cp -p "$target" /opt/spark-nemochonk/nccl/libnccl.so.2.wheel; \
+    install -m 0755 /opt/spark-nemochonk/nccl/libnccl.so.2 "$target"; \
+    rm -f /opt/spark-nemochonk/nccl/libnccl.so.2
+
+# 2. Unpack SHA256-verified b12x SM121 CuTe-DSL kernels (`B12xExperts`, `gdp_prefill`, `bf12_csr_gemv`).
+COPY docker/vendor /tmp/b12x-vendor
+RUN set -eux; \
+    S=$(python3 -c 'from pathlib import Path; import vllm; print(Path(vllm.__file__).parent.parent)'); \
+    cd /tmp/b12x-vendor; \
+    grep " b12x-${B12X_REVISION}.tar.gz\$" SHA256SUMS | sha256sum -c -; \
+    rm -rf "$S/flashinfer/experimental/b12x" "$S/b12x"; \
+    tar -xzf "b12x-${B12X_REVISION}.tar.gz" -C "$S"; \
+    mkdir -p /opt/spark-nemochonk; \
+    rm -rf /opt/spark-nemochonk/b12x-licences; \
+    if [ -d "$S/b12x-licences" ]; then mv "$S/b12x-licences" /opt/spark-nemochonk/; fi; \
+    echo "${B12X_REVISION}" > /opt/spark-nemochonk/b12x-revision; \
+    python3 -m compileall -q "$S/b12x" "$S/flashinfer/experimental/b12x" >/dev/null; \
+    rm -rf /tmp/b12x-vendor
+
+# 3. Apply the ordered 19-patch lossless vLLM patch series (`patches/vllm/series`).
+COPY patches/vllm /tmp/vllm-patches
+RUN set -eux; \
+    S=$(python3 -c 'from pathlib import Path; import vllm; print(Path(vllm.__file__).parent.parent)'); \
+    cd "$S"; \
+    while IFS= read -r patch_name; do \
+      case "$patch_name" in ""|\#*) continue ;; esac; \
+      echo "applying /tmp/vllm-patches/${patch_name}"; \
+      patch -p1 --fuzz=0 --no-backup-if-mismatch < "/tmp/vllm-patches/${patch_name}"; \
+    done < /tmp/vllm-patches/series; \
+    cp /tmp/vllm-patches/series /opt/spark-nemochonk/vllm-patch-series; \
+    rm -rf /tmp/vllm-patches; \
+    python3 -m compileall -q \
+      "$S/vllm/models/mistral" \
+      "$S/vllm/model_executor/layers" \
+      "$S/vllm/model_executor/kernels" \
+      "$S/vllm/v1/worker/gpu/spec_decode" \
+      "$S/vllm/distributed"
+
+# 4. Install TileLang v0.1.16, sparknet v0.6.0, spark_nemochonk wheel, and libzskip.so.
+COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libzskip.so /opt/spark-nemochonk/libzskip.so
+RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/tilelang-wheels \
+    --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/sparknet-wheels \
+    --mount=type=bind,from=spark-nemochonk-builder,source=/opt/spark-nemochonk-wheels,target=/tmp/nemochonk-wheels \
+    set -eux; \
+    python3 -m pip install --no-cache-dir --no-deps --force-reinstall \
+      /tmp/tilelang-wheels/tilelang-*.whl \
+      /tmp/sparknet-wheels/dgx_spark_networking-*.whl \
+      /tmp/nemochonk-wheels/spark_nemochonk-*.whl; \
+    python3 -m pip uninstall --yes tile_kernels >/dev/null 2>&1 || true
+
+# 5. Prebuild sparknet's RDMA RoCE C proxy and verify NCCL, b12x, spark_nemochonk, and libzskip.so.
+RUN LIBRARY_PATH=/usr/local/cuda/lib64/stubs \
+    NCCL_VERSION_CODE=${NCCL_VERSION_CODE} \
+    SPARK_NEMOCHONK_VERSION=${SPARK_NEMOCHONK_VERSION} \
+    python3 - <<'PY'
+import ctypes
+import hashlib
+import importlib.metadata as metadata
+import os
+from pathlib import Path
+
+import nvidia.nccl
+
+nccl = str(Path(nvidia.nccl.__path__[0]) / "lib/libnccl.so.2")
+version = ctypes.c_int()
+assert ctypes.CDLL(nccl).ncclGetVersion(ctypes.byref(version)) == 0
+assert version.value == int(os.environ["NCCL_VERSION_CODE"]), version.value
+built_sha = Path("/opt/spark-nemochonk/nccl/libnccl.so.2.sha256").read_text().strip()
+assert hashlib.sha256(Path(nccl).read_bytes()).hexdigest() == built_sha, "NCCL digest mismatch"
+
+assert metadata.version("spark-nemochonk") == os.environ["SPARK_NEMOCHONK_VERSION"]
+import spark_nemochonk
+from spark_nemochonk.tp_padding import compute_tp_geometry
+from spark_nemochonk.bf12_lossless import is_eligible_bf12_shape
+
+zskip = ctypes.CDLL("/opt/spark-nemochonk/libzskip.so")
+for shard_n in (7168, 3584, 2560, 1792, 1536, 1280, 1024):
+    assert zskip.zs_supported_n(shard_n) == 1, f"libzskip missing shard N={shard_n}"
+
+from sparknet.oneshot._proxy import load as load_sparknet_proxy
+print("sparknet RoCE proxy ABI:", load_sparknet_proxy().roce_abi_version())
+print("spark-nemochonk runtime image verification passed")
+PY

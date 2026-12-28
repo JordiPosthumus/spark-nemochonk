@@ -1,0 +1,11 @@
+.git
+.work
+cache
+results
+.venv
+.pytest_cache
+.ruff_cache
+__pycache__
+*.local.json
+config/nodes.json
+config/site.json

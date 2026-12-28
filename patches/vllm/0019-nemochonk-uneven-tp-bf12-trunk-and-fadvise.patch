@@ -1,0 +1,116 @@
+# Wire spark_nemochonk uneven-TP (TP=3..8) config/weight padding, deterministic
+# water-filling shard placement, bit-exact BF12+CSR trunk hooks, multi-TP
+# zero-skipping MoE, and POSIX_FADV_DONTNEED page-cache eviction into MistralLarge5.
+diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
+index 5b5e629..1a346b2 100644
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -2092,6 +2092,13 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
+ 
+     @staticmethod
+     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
++        from spark_nemochonk.direct_io import install_fadvise_safetensors_hook
++        from spark_nemochonk.tp_padding import apply_tp_padding_to_vllm_config
++        from spark_nemochonk.zero_skip import maybe_install_multi_tp_zero_skip
++
++        install_fadvise_safetensors_hook()
++        maybe_install_multi_tp_zero_skip()
++        apply_tp_padding_to_vllm_config(vllm_config)
+         HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
+ 
+         # Use the checked-in MoE tactic tables unless the user asked for autotuning.
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mistral/mistral_large5/nvidia/model.py
+index 22e3d16..5e6476a 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -736,6 +736,11 @@ def prepare_ml5_weights(
+         mapped_name = map_name(raw_name)
+         if mapped_name is None:
+             continue
++        from spark_nemochonk.tp_padding import pad_and_permute_nemochonk_weight
++
++        cfg = getattr(root, "config", None)
++        if cfg is not None:
++            tensor = pad_and_permute_nemochonk_weight(mapped_name, tensor, cfg)
+         layer, _, leaf = mapped_name.rpartition(".")
+         if layer not in mxfp8_layers:
+             yield mapped_name, tensor
+@@ -799,6 +804,9 @@ class MistralLarge5ForCausalLM(
+             self.model.make_empty_intermediate_tensors
+         )
+         self._init_moe_metadata()
++        from spark_nemochonk.bf12_lossless import install_bf12_trunk_hooks
++
++        install_bf12_trunk_hooks(self.model)
+ 
+     def _init_moe_metadata(self) -> None:
+         self.expert_weights = []
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/mtp.py b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+index b3c39b8..ea070c8 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+@@ -81,20 +81,17 @@ def _shard_eagle_inputs(
+     hidden_states: torch.Tensor,
+     tp_rank: int,
+     tp_size: int,
++    padded_total_size: int | None = None,
+ ) -> torch.Tensor:
+-    """Slice `[inputs_embeds, hidden_states]` for this TP rank without a full cat."""
+-    hidden_size = inputs_embeds.shape[-1]
+-    total_size = 2 * hidden_size
+-    assert total_size % tp_size == 0, f"{total_size=} not divisible by {tp_size=}"
+-    shard_size = total_size // tp_size
+-    start = tp_rank * shard_size
+-    end = start + shard_size
+-    if end <= hidden_size:
+-        return inputs_embeds[..., start:end]
+-    if start >= hidden_size:
+-        return hidden_states[..., start - hidden_size : end - hidden_size]
+-    return torch.cat(
+-        (inputs_embeds[..., start:], hidden_states[..., : end - hidden_size]), dim=-1
++    """Slice `[inputs_embeds, hidden_states]` for this TP rank (with lossless uneven-TP zero pad)."""
++    from spark_nemochonk.tp_padding import shard_padded_eagle_inputs
++
++    return shard_padded_eagle_inputs(
++        inputs_embeds,
++        hidden_states,
++        tp_rank,
++        tp_size,
++        padded_total_size=padded_total_size,
+     )
+ 
+ 
+@@ -106,7 +103,11 @@ class MistralLarge5MTPInputProjection(RowParallelLinear):
+     ) -> torch.Tensor:
+         if self.input_is_parallel:
+             proj_in = _shard_eagle_inputs(
+-                inputs_embeds, hidden_states, self.tp_rank, self.tp_size
++                inputs_embeds,
++                hidden_states,
++                self.tp_rank,
++                self.tp_size,
++                padded_total_size=self.input_size,
+             )
+         else:
+             proj_in = torch.cat((inputs_embeds, hidden_states), dim=-1)
+@@ -231,8 +232,9 @@ class MistralLarge5MTPModel(nn.Module):
+         elif norm_strategy != "eagle":
+             raise ValueError(f"Unsupported ML5 MTP norm_strategy={norm_strategy!r}")
+ 
++        eagle_input_size = int(getattr(config, "eagle_input_size", hidden_size * 2))
+         self.eagle_linear = MistralLarge5MTPInputProjection(
+-            hidden_size * 2,
++            eagle_input_size,
+             hidden_size,
+             bias=False,
+             input_is_parallel=True,
+@@ -347,6 +349,9 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
+         finally:
+             vllm_config.model_config = target_model_config
+             vllm_config.quant_config = target_quant_config
++        from spark_nemochonk.bf12_lossless import install_bf12_trunk_hooks
++
++        install_bf12_trunk_hooks(self.model)
+ 
+         # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
+         self.lm_head = ParallelLMHead(

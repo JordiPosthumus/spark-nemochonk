@@ -1,0 +1,266 @@
+# Lossless TP-sharded latent up-projection (1536 / 3 = 512 exact on TP=3;
+# 1536 / 4 = 384 on TP=4) fused into the shared-expert all-reduce with
+# side-stream shared-expert overlap (adapted from 0107 + 0114 onto native BF16).
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mistral/mistral_large5/nvidia/model.py
+index 675db87..22e3d16 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -504,7 +504,10 @@ class MistralLarge5DecoderLayer(nn.Module):
+                     shared_output = maybe_scatter_sublayer(
+                         self.mlp.shared_experts, shared_output, scatter
+                     )
+-                if reduce_update:
++                if routed_output is None:
++                    # Sharded latent up-projection: one tensor holds both outputs.
++                    update, extra_update = shared_output, None
++                elif reduce_update:
+                     update, extra_update = shared_output, routed_output
+                 else:
+                     update, extra_update = routed_output, shared_output
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/moe.py b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+index 507164c..f0c8822 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Latent shortcut MoE with clamped squared-ReLU activation for Mistral Large 5."""
+ 
++import os
+ from collections.abc import Callable
+ from functools import partial
+ from typing import Literal, assert_never
+@@ -11,6 +12,10 @@ from torch import nn
+ from transformers import PreTrainedConfig
+ 
+ from vllm.config import VllmConfig
++from vllm.distributed import (
++    get_tensor_model_parallel_world_size,
++    tensor_model_parallel_all_reduce,
++)
+ from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
+ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+ from vllm.model_executor.layers.fused_moe.config import (
+@@ -21,11 +26,89 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
+ )
+ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.layernorm import RMSNorm
+-from vllm.model_executor.layers.linear import ReplicatedLinear
++from vllm.model_executor.layers.linear import ReplicatedLinear, RowParallelLinear
+ from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
+ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
+ from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
++from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
++from vllm.utils.torch_utils import direct_register_custom_op
++
++_LATENT_UP_SHARD = os.environ.get("VLLM_ML5_LATENT_UP_SHARD", "1") == "1"
++_SHARED_EXPERT_STREAMS: dict[int, torch.cuda.Stream] = {}
++_OVERLAP_SHARED_REG: dict[
++    int, tuple[nn.Module, torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]
++] = {}
++_OVERLAP_SHARED_OUT: dict[int, torch.Tensor] = {}
++
++
++def _get_shared_expert_stream(device: int) -> torch.cuda.Stream:
++    stream = _SHARED_EXPERT_STREAMS.get(device)
++    if stream is None:
++        stream = torch.cuda.Stream(device=device)
++        _SHARED_EXPERT_STREAMS[device] = stream
++    return stream
++
++
++def _ml5_shared_experts_fork(
++    ffn_input: torch.Tensor,
++    dep: torch.Tensor,
++    layer_id: int,
++) -> torch.Tensor:
++    shared_experts, side_s, fork_ev, done_ev = _OVERLAP_SHARED_REG[layer_id]
++    main_s = torch.cuda.current_stream(ffn_input.device)
++    main_s.record_event(fork_ev)
++    side_s.wait_event(fork_ev)
++    with torch.cuda.stream(side_s):
++        out = shared_experts(ffn_input)
++    side_s.record_event(done_ev)
++    _OVERLAP_SHARED_OUT[layer_id] = out
++    return dep.new_empty(0)
++
++
++def _ml5_shared_experts_fork_fake(
++    ffn_input: torch.Tensor,
++    dep: torch.Tensor,
++    layer_id: int,
++) -> torch.Tensor:
++    del ffn_input, layer_id
++    return dep.new_empty(0)
++
++
++def _ml5_shared_experts_join(
++    token: torch.Tensor,
++    ffn_input: torch.Tensor,
++    after: torch.Tensor,
++    layer_id: int,
++    out_dim: int,
++) -> torch.Tensor:
++    del token, after, out_dim
++    _, _, _, done_ev = _OVERLAP_SHARED_REG[layer_id]
++    torch.cuda.current_stream(ffn_input.device).wait_event(done_ev)
++    return _OVERLAP_SHARED_OUT.pop(layer_id)
++
++
++def _ml5_shared_experts_join_fake(
++    token: torch.Tensor,
++    ffn_input: torch.Tensor,
++    after: torch.Tensor,
++    layer_id: int,
++    out_dim: int,
++) -> torch.Tensor:
++    del token, after, layer_id
++    return ffn_input.new_empty((ffn_input.shape[0], out_dim))
++
++
++direct_register_custom_op(
++    op_name="ml5_shared_experts_fork",
++    op_func=_ml5_shared_experts_fork,
++    fake_impl=_ml5_shared_experts_fork_fake,
++)
++direct_register_custom_op(
++    op_name="ml5_shared_experts_join",
++    op_func=_ml5_shared_experts_join,
++    fake_impl=_ml5_shared_experts_join_fake,
++)
+ 
+ RouterBiasSpace = Literal["logit", "score"]
+ 
+@@ -226,13 +309,34 @@ class MistralLatentMoE(nn.Module):
+             prefix=f"{prefix}.routed_expert_down_proj",
+         )
+         self.routed_expert_norm = RMSNorm(latent_size, eps=config.rms_norm_eps)
+-        self.routed_expert_up_proj = ReplicatedLinear(
+-            latent_size,
+-            hidden_size,
+-            bias=False,
+-            quant_config=None,
+-            prefix=f"{prefix}.routed_expert_up_proj",
++        tp_size = get_tensor_model_parallel_world_size()
++        self.up_sharded = _LATENT_UP_SHARD and tp_size > 1 and (latent_size % tp_size == 0)
++        self.reduce_combined = reduce_results
++        self.hidden_size = hidden_size
++        self._overlap_shared_experts = (
++            os.environ.get("VLLM_ML5_OVERLAP_SHARED_EXPERTS", "1") == "1"
++            and self.up_sharded
++            and current_platform.is_cuda()
+         )
++        self.routed_expert_up_proj: ReplicatedLinear | RowParallelLinear
++        if self.up_sharded:
++            self.routed_expert_up_proj = RowParallelLinear(
++                latent_size,
++                hidden_size,
++                bias=False,
++                input_is_parallel=False,
++                reduce_results=False,
++                quant_config=None,
++                prefix=f"{prefix}.routed_expert_up_proj",
++            )
++        else:
++            self.routed_expert_up_proj = ReplicatedLinear(
++                latent_size,
++                hidden_size,
++                bias=False,
++                quant_config=None,
++                prefix=f"{prefix}.routed_expert_up_proj",
++            )
+ 
+         scoring_func = getattr(config, "scoring_func", "sigmoid")
+         routed_scale = getattr(config, "routed_scaling_factor", 1.0)
+@@ -268,7 +372,7 @@ class MistralLatentMoE(nn.Module):
+             ckpt_names=("w1", "w2", None),
+             routed_scale_mode=RoutedScaleMode.ROUTER,
+             router_logits_dtype=torch.float32,
+-            reduce_results=True,
++            reduce_results=not self._overlap_shared_experts,
+         )
+         self.shared_experts = ClampedReLU2FeedForward(
+             hidden_size=hidden_size,
+@@ -276,8 +380,16 @@ class MistralLatentMoE(nn.Module):
+             clamp_scale=clamp_scale,
+             quant_config=quant_config,
+             prefix=f"{prefix}.shared_experts",
+-            reduce_results=reduce_results,
++            reduce_results=reduce_results and not self.up_sharded,
+         )
++        if self._overlap_shared_experts:
++            dev_idx = torch.cuda.current_device()
++            _OVERLAP_SHARED_REG[id(self)] = (
++                self.shared_experts,
++                _get_shared_expert_stream(dev_idx),
++                torch.cuda.Event(enable_timing=False),
++                torch.cuda.Event(enable_timing=False),
++            )
+ 
+     def forward(
+         self,
+@@ -287,7 +399,7 @@ class MistralLatentMoE(nn.Module):
+         *,
+         scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
+         gather_routed: Callable[[torch.Tensor], torch.Tensor] | None = None,
+-    ) -> tuple[torch.Tensor, torch.Tensor]:
++    ) -> tuple[torch.Tensor | None, torch.Tensor]:
+         if gather_routed is not None:
+             router_logits = local_router_logits(self.gate, router_input)
+             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+@@ -296,9 +408,40 @@ class MistralLatentMoE(nn.Module):
+             router_logits, _ = self.gate(router_input)
+             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+         routed_output = self.experts(routed_input, router_logits)
++        if (
++            self._overlap_shared_experts
++            and scatter is None
++            and gather_routed is None
++            and isinstance(ffn_input, torch.Tensor)
++        ):
++            tok = torch.ops.vllm.ml5_shared_experts_fork(
++                ffn_input, routed_output, id(self)
++            )
++            routed_output = tensor_model_parallel_all_reduce(routed_output)
++            routed_output = self.routed_expert_norm(routed_output)
++            routed_output, _ = self.routed_expert_up_proj(routed_output)
++            shared_output = torch.ops.vllm.ml5_shared_experts_join(
++                tok, ffn_input, routed_output, id(self), self.hidden_size
++            )
++            combined = shared_output + routed_output
++            if self.reduce_combined:
++                combined = tensor_model_parallel_all_reduce(combined)
++            return None, combined
++        if self._overlap_shared_experts:
++            routed_output = tensor_model_parallel_all_reduce(routed_output)
+         if scatter is not None:
+             routed_output = scatter(routed_output)
+         routed_output = self.routed_expert_norm(routed_output)
+         routed_output, _ = self.routed_expert_up_proj(routed_output)
+         shared_output = self.shared_experts(ffn_input)
++        if self.up_sharded:
++            if scatter is not None or gather_routed is not None:
++                raise RuntimeError(
++                    "VLLM_ML5_LATENT_UP_SHARD does not support the sequence-parallel "
++                    "residual path"
++                )
++            combined = shared_output + routed_output
++            if self.reduce_combined:
++                combined = tensor_model_parallel_all_reduce(combined)
++            return None, combined
+         return routed_output, shared_output
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/mtp.py b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+index 450e78d..0b521f3 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+@@ -183,7 +183,9 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
+             else:
+                 routed_in = normed_ffn
+             routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in)
+-            ffn_out = routed_out + shared_out
++            # routed_out is None when the latent up-projection is sharded: shared_out
++            # then holds both outputs, already all-reduced.
++            ffn_out = shared_out if routed_out is None else routed_out + shared_out
+         else:
+             ffn_out = self.mlp(normed_ffn)
+         return ffn_out, residual

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spark-nemochonk-runtime"
+version = "0.1.0"
+description = "SM121 (DGX Spark GB10) lossless uneven-TP (TP=3..8) runtime package for Mistral 5 Flash (NemoChonk-Flash-422B-A24B)"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.entry-points."vllm.general_plugins"]
+spark_nemochonk = "spark_nemochonk.plugin:register"
+
+[tool.setuptools.packages.find]
+include = ["spark_nemochonk*"]
+
+[tool.setuptools.package-data]
+spark_nemochonk = ["csrc/*.cu"]

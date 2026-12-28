@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "sampled",
+  "description": "Natural temperature=1.0, top_p=1.0 generation with MTP-2 block/probabilistic rejection sampling.",
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "cases": [
+    {"id": "sampled_c1", "prompt_tokens": 1024, "max_tokens": 512, "concurrency": 1},
+    {"id": "sampled_c4", "prompt_tokens": 2048, "max_tokens": 512, "concurrency": 4},
+    {"id": "sampled_c8", "prompt_tokens": 2048, "max_tokens": 512, "concurrency": 8},
+    {"id": "sampled_c16", "prompt_tokens": 2048, "max_tokens": 512, "concurrency": 16}
+  ]
+}

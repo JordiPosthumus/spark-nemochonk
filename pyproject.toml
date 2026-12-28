@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spark-nemochonk"
+version = "0.1.0"
+description = "Lossless native-weight Mistral 5 Flash (NemoChonk-Flash-422B-A24B) deployment on 3x/4x DGX Spark (TP3 switchless triangle & TP4 ring)"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+spark = "spark_nemochonk_cli:main"
+
+[tool.setuptools.packages.find]
+include = ["spark_nemochonk_cli*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "packages/spark_nemochonk/tests"]
+addopts = "-q"

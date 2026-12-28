@@ -1,0 +1,78 @@
+spark-nemochonk
+Copyright 2026 Jordi Posthumus and contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository holds no model weights. The model it serves,
+mistralai/NemoChonk-Flash-422B-A24B-Preview (Mistral 5 Flash Preview), is distributed
+by Mistral AI under the Mistral 5 Ecosystem Open-Weight License.
+
+This project builds directly on the architecture, fabric engineering, and lossless
+deployment methodology created by Christopher Owen, alongside community NemoChonk
+and SM121 kernel engineering. Each third-party component retains its original
+copyright and license:
+
+- christopherowen/spark-ds41f (Apache-2.0, Copyright 2026 Christopher Owen)
+  https://github.com/christopherowen/spark-ds41f
+  Repository design contract, multi-shape recipe configuration (tp3-triangle,
+  tp3-triangle-4k, tp4-ring, switched), bin/spark CLI architecture, host baseline
+  and management-plane recovery, systemd memory guards (memguard), uneven-TP
+  padding and deterministic water-filling shard placement design, bit-exact
+  packed BF16/BF12 serving methodology, and NCCL switchless-ring patches 0002-0004.
+
+- christopherowen/dgx-spark-networking ("sparknet", Apache-2.0, Copyright 2026 Christopher Owen)
+  https://github.com/christopherowen/dgx-spark-networking
+  One-shot RoCE RDMA all-reduce and all-gather collectives (oneshot-direct for
+  3-node switchless triangles, oneshot-ring4 for 4-node switchless rings, and
+  oneshot-switched), event-driven futex C proxy parking, LLDP topology discovery,
+  and measured NCCL profiles. Derived from the RoCEnante module of b12x (Copyright
+  Luke Alonso and Local Inference Lab contributors, Apache-2.0).
+
+- christopherowen/Sonar (Apache-2.0, Copyright 2026 Christopher Owen)
+  https://github.com/christopherowen/Sonar
+  Host-side benchmark client, steady-state decode/prefill/TTFT suites, paired
+  verdict statistics, and batch-invariant determinism gates.
+
+- christopherowen/dgx-spark-memory-saver (GPL-2.0 / MIT DKMS integration, Copyright 2026 Christopher Owen)
+  https://github.com/christopherowen/dgx-spark-memory-saver
+  Optional 64 KiB page-table leaf-packing UVM module referenced by 64 KiB host
+  profiles (install-memory-saver).
+
+- getrefined/nemochonk-flash-4x-dgx-spark (Apache-2.0, Copyright 2026 Alaistair Jerrom-Smith / The Refinery)
+  https://github.com/getrefined/nemochonk-flash-4x-dgx-spark
+  SM121 compatibility and lossless optimization patches (sharded latent
+  up-projection 0107, BF12+CSR lm_head 0111, shared-expert stream overlap 0114,
+  MTP local argmax and quantized draft head 0115, b12x GDP prefill and in-pass
+  checkpointing 0116/0121, clamped-ReLU2 zero-skipping and shared expert reads
+  0120/0122 generalized here to arbitrary TP shapes including TP=3, llguidance
+  speculative fork fix 0124), safetensors header inventory, and the tools/gate
+  accuracy evaluation suite (perplexity bootstrap, 130 tool-call cases, and
+  120 coding tasks).
+
+- willyb23/NemoChonk-Flash-422B-four-DGX-Spark-vLLM (Apache-2.0)
+  SM121 Sparse MQA and NVLink-guard compatibility patches (0002, 0007, 0012,
+  0014) and base optimization patches (0005, 0006, 0009).
+
+- ericlewis/spark-nemochonk (Apache-2.0)
+  Plain-chat grammar bypass and Sparse MQA Triton startup warmup patches
+  (0202, 0204).
+
+- vllm-project/vllm and mistral/Mistral5-NemoChonk-Preview (Apache-2.0)
+  Mistral Large 5 / NemoChonk model implementation (vLLM PR #75326), quantized
+  draft head (PR #75378), and fused Triton GDP decode kernel (Mistral fork PR #15).
+
+- local-inference-lab/b12x and flashinfer (Apache-2.0, with BSD-3-Clause and MIT
+  components listed in b12x-licences inside docker/vendor/b12x-84fa0d61.tar.gz)
+  SM120/SM121 MXFP4 fused MoE kernels, CuTe-DSL GDP prefill kernels, and
+  bit-exact lossless BF12+CSR Tensor-Core GEMV kernels.
+
+- NVIDIA/nccl patch 0001-net_ib-Order-CTS-nreqs-load-after-the-idx-check.patch
+  By Stanislav Bardyuk (NVIDIA/nccl#2393), licensed under BSD-3-Clause
+  (Copyright NVIDIA Corporation).
+
+- Basalt (MIT)
+  Column-major zero-skipping concept for squared-ReLU MoE down-projections.
+
+NVIDIA, DGX Spark, GB10, ConnectX, CUDA, and NCCL are trademarks of NVIDIA
+Corporation. Mistral and Pixtral are trademarks of Mistral AI. This project is
+not affiliated with NVIDIA or Mistral AI.

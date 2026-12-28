@@ -1,0 +1,248 @@
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -119,6 +119,16 @@
+         self.symm_mem_comm: SymmMemCommunicator | None = None
+         self.fi_ar_comm: FlashInferAllReduce | None = None
+         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
++        # LAB: see b12x_roce_all_reduce.py. Only the TP group, like the others.
++        from vllm.distributed.device_communicators import b12x_roce_all_reduce as roce
++
++        self.roce_ar_comm: roce.B12xRoceAllReduce | None = None
++        if (
++            roce.ENABLED
++            and self.world_size > 1
++            and unique_name.split(":")[0] == "tp"
++        ):
++            self.roce_ar_comm = roce.B12xRoceAllReduce(self.cpu_group, self.device)
+         self.aiter_ar_comm: AiterCustomAllreduce | None = None
+         self.use_aiter_ag_rs: bool = False
+         self.use_aiter_tp_all_gather: bool = False
+@@ -434,6 +444,9 @@
+             out = qr_comm.quick_all_reduce(input_)
+             assert out is not None
+             return out
++        roce_ar_comm = self.roce_ar_comm
++        if roce_ar_comm is not None and roce_ar_comm.should_use(input_):
++            return roce_ar_comm.all_reduce(input_)
+         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
+         if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
+             return fi_pcie_ipc_ar_comm.all_reduce(input_)
+@@ -909,6 +922,9 @@
+         if self.fi_ar_comm is not None:
+             self.fi_ar_comm.destroy()
+             self.fi_ar_comm = None
++        if self.roce_ar_comm is not None:
++            self.roce_ar_comm.destroy()
++            self.roce_ar_comm = None
+         if self.fi_pcie_ipc_ar_comm is not None:
+             self.fi_pcie_ipc_ar_comm.destroy()
+             self.fi_pcie_ipc_ar_comm = None
+--- a/vllm/distributed/parallel_state.py
++++ b/vllm/distributed/parallel_state.py
+@@ -699,6 +699,7 @@
+         # so we don't abstract it into the base class
+         maybe_ca_context = nullcontext()
+         maybe_fi_pcie_ipc_context: AbstractContextManager[Any] = nullcontext()
++        maybe_roce_context: Any = nullcontext()
+         maybe_aiter_ar_context = nullcontext()
+         from vllm.distributed.device_communicators.cuda_communicator import (
+             CudaCommunicator,
+@@ -719,6 +720,9 @@
+                 fi_pcie_ipc_ar_comm = self.device_communicator.fi_pcie_ipc_ar_comm
+                 if fi_pcie_ipc_ar_comm is not None:
+                     maybe_fi_pcie_ipc_context = fi_pcie_ipc_ar_comm.capture()
++                roce_ar_comm = self.device_communicator.roce_ar_comm
++                if roce_ar_comm is not None:
++                    maybe_roce_context = roce_ar_comm.capture()
+ 
+             # Capture each group's own comm. A global lookup would double-capture
+             aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
+@@ -735,6 +739,7 @@
+             torch.cuda.stream(stream),
+             maybe_ca_context,
+             maybe_fi_pcie_ipc_context,
++            maybe_roce_context,
+             maybe_aiter_ar_context,
+         ):
+             yield graph_capture_context
+diff --git a/vllm/distributed/device_communicators/b12x_roce_all_reduce.py b/vllm/distributed/device_communicators/b12x_roce_all_reduce.py
+new file mode 100644
+index 0000000..a1c61df
+--- /dev/null
++++ b/vllm/distributed/device_communicators/b12x_roce_all_reduce.py
+@@ -0,0 +1,175 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Switchless RoCE one-shot TP collectives for DGX Spark (`sparknet` + `b12x` fallback).
++
++Prefers Christopher Owen's `sparknet` (`dgx-spark-networking`: `oneshot-direct`
++on 3-node switchless triangles, `oneshot-ring4` on 4-node switchless rings, and
++`oneshot-switched`, with event-driven futex proxy parking and 0.0 idle wakeups/s)
++when `VLLM_ALLREDUCE_SPARKNET_ROCE=1` (default when `SPARKNET_ROCE_*` is set),
++falling back cleanly to `b12x.comm.roce` when `VLLM_ALLREDUCE_B12X_ROCE=1`.
++"""
++
++from __future__ import annotations
++
++from contextlib import contextmanager
++import os
++from typing import Any
++
++import torch
++from torch.distributed import ProcessGroup
++
++from vllm.distributed.parallel_state import in_the_same_node_as
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++_SPARKNET_WANTED = os.environ.get(
++    "VLLM_ALLREDUCE_SPARKNET_ROCE",
++    "1" if any(k.startswith("SPARKNET_ROCE_") for k in os.environ) else "0",
++) == "1"
++_B12X_WANTED = os.environ.get("VLLM_ALLREDUCE_B12X_ROCE", "0") == "1"
++ENABLED = _SPARKNET_WANTED or _B12X_WANTED
++
++_MAX_BYTES = int(
++    os.environ.get(
++        "SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES",
++        os.environ.get("VLLM_ALLREDUCE_B12X_ROCE_MAX_BYTES", str(2 << 20)),
++    )
++)
++_RING = os.environ.get("VLLM_ALLREDUCE_B12X_ROCE_RING", "0") == "1"
++_DTYPES = (torch.bfloat16, torch.float32)
++
++
++class B12xRoceAllReduce:
++    """Unified one-shot RoCE TP collective wrapper (`sparknet` primary, `b12x` fallback)."""
++
++    def __init__(self, cpu_group: ProcessGroup, device: int | str | torch.device):
++        self._sparknet_comm: Any | None = None
++        self.runtime: Any | None = None
++        self.plan: Any | None = None
++
++        same_node = in_the_same_node_as(cpu_group, source_rank=0)
++        if all(same_node):
++            return
++        device_t = torch.device(device)
++
++        if _SPARKNET_WANTED:
++            try:
++                import torch.distributed as dist
++                from sparknet.integration.vllm import SparknetOneShotAllReduce
++
++                global_ranks = list(dist.get_process_group_ranks(cpu_group))
++                comm = SparknetOneShotAllReduce(
++                    group=cpu_group,
++                    device_group=cpu_group,
++                    device=device_t,
++                    global_ranks=global_ranks,
++                    nccl_available=True,
++                    in_the_same_node=same_node,
++                )
++                if not getattr(comm, "disabled", False):
++                    self._sparknet_comm = comm
++                    logger.info(
++                        "TP all-reduces wired to sparknet one-shot RoCE collectives (ranks=%s).",
++                        global_ranks,
++                    )
++                    return
++            except Exception as exc:  # noqa: BLE001
++                if not _B12X_WANTED:
++                    raise RuntimeError(
++                        f"sparknet one-shot RoCE initialization failed: {exc}"
++                    ) from exc
++                logger.warning(
++                    "sparknet unavailable (%s); falling back to b12x.comm.roce.", exc
++                )
++
++        if not _B12X_WANTED:
++            return
++
++        from b12x.comm import roce
++        from b12x.comm.roce import _preparation
++        from b12x.preparation.session import PreparationSession
++        from b12x.preparation.types import PreparedCall
++
++        assert roce.is_supported(), "b12x RoCE needs an SM121 GPU and an RDMA device"
++        runtime = roce.AllReduce.from_exchange_group(
++            exchange_group=cpu_group, device=device_t, max_size=_MAX_BYTES, ring=_RING
++        )
++        query = roce.query_from_runtime(
++            runtime,
++            surface="AllReduce.all_reduce",
++            call={"dtypes": ("bfloat16", "float32")},
++            topology="roce_rdma",
++            peer_hosts=tuple(f"rank-{r}" for r in range(runtime.world_size)),
++        )
++        plan = roce.plan(query, runtime=runtime)
++        seeds = [torch.zeros(16 // d.itemsize, dtype=d, device=device_t) for d in _DTYPES]
++
++        def prepare(state: Any) -> PreparedCall:
++            calls = [_preparation.prepared_call(state, inp=seed) for seed in seeds]
++            return PreparedCall(run=lambda: [call.run() for call in calls])
++
++        with PreparationSession(
++            device=device_t, autotune=False, compile_workers=2
++        ) as session:
++            session.prepare((plan.request(name="roce", prepare_call=prepare),))
++        self.plan = plan
++        self.runtime = runtime
++        logger.info(
++            "TP all-reduces up to %d bytes run on b12x RoCE (%s): rank %d of %d, %d rails.",
++            _MAX_BYTES,
++            "neighbour ring" if _RING else "every peer",
++            runtime.rank,
++            runtime.world_size,
++            runtime.rail_count,
++        )
++
++    def should_use(self, inp: torch.Tensor) -> bool:
++        if self._sparknet_comm is not None:
++            fn = getattr(self._sparknet_comm, "should_custom_ar", None) or getattr(
++                self._sparknet_comm, "should_use", None
++            )
++            return bool(fn(inp)) if fn is not None else False
++        return (
++            self.runtime is not None
++            and inp.dtype in _DTYPES
++            and self.runtime.should_allreduce(inp)
++        )
++
++    def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
++        if self._sparknet_comm is not None:
++            fn = getattr(self._sparknet_comm, "custom_all_reduce", None) or getattr(
++                self._sparknet_comm, "all_reduce"
++            )
++            out = fn(inp)
++            assert out is not None
++            return out
++        assert self.runtime is not None
++        return self.runtime.all_reduce(inp, plan=self.plan)
++
++    @contextmanager
++    def capture(self):
++        if self._sparknet_comm is not None:
++            cap = getattr(self._sparknet_comm, "capture", None)
++            if cap is not None:
++                with cap():
++                    yield
++                return
++            yield
++            return
++        if self.runtime is None:
++            yield
++            return
++        with self.runtime.capture():
++            yield
++
++    def destroy(self) -> None:
++        if self._sparknet_comm is not None:
++            close_fn = getattr(self._sparknet_comm, "close", None) or getattr(
++                self._sparknet_comm, "destroy", None
++            )
++            if close_fn is not None:
++                close_fn()
++            self._sparknet_comm = None
++        if self.runtime is not None:
++            self.runtime.close()
++            self.runtime = None

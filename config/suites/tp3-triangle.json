@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "tp3-triangle",
+  "description": "Qualification suite for lossless NemoChonk-Flash on a 3-node switchless DGX Spark triangle (TP=3).",
+  "includes": [
+    "config/suites/single-stream.json",
+    "config/suites/sampled.json"
+  ],
+  "gates": [
+    "tools/gate/check.py",
+    "tools/needle.py"
+  ]
+}

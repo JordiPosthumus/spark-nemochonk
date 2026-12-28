@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "name": "single-stream",
+  "description": "Single-user greedy decode & prefill throughput across short and long contexts.",
+  "temperature": 0.0,
+  "cases": [
+    {"id": "decode_short", "prompt_tokens": 512, "max_tokens": 512, "concurrency": 1},
+    {"id": "prefill_8k", "prompt_tokens": 8192, "max_tokens": 256, "concurrency": 1},
+    {"id": "ctx_32k", "prompt_tokens": 32768, "max_tokens": 256, "concurrency": 1},
+    {"id": "ctx_128k", "prompt_tokens": 131072, "max_tokens": 256, "concurrency": 1}
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-12-28",
+  "generated_from_baseline": "spark-nemochonk-0.1.0",
+  "architecture_lineage": {
+    "recipe_design": "https://github.com/christopherowen/spark-ds41f",
+    "recipe_release_base": "spark-ds41f-1214",
+    "nemochonk_sm121_reference": "https://github.com/getrefined/nemochonk-flash-4x-dgx-spark"
+  },
+  "sources": {
+    "vllm_base_image": {
+      "kind": "oci",
+      "upstream": "docker.io/vllm/vllm-openai",
+      "tag": "cu135-nightly-5443de9e975463966b139b7d0432f074b3f0cfc2",
+      "source_revision": "5443de9e975463966b139b7d0432f074b3f0cfc2",
+      "recorded_base_digest": "sha256:1e677792c92d1d34b53a2c26da904c039db035924cb5e36e41a158128c0f2c46",
+      "role": "official ARM64 CUDA 13.5, PyTorch 2.16, FlashInfer, Humming, FLA, and canonical vLLM runtime base onto which patches/vllm/series and packages/spark_nemochonk are layered"
+    },
+    "spark_nemochonk": {
+      "kind": "local",
+      "path": "packages/spark_nemochonk",
+      "version": "0.1.0",
+      "role": "standalone Spark NemoChonk runtime wheel: uneven-TP (TP=3..8) head/MoE/MLP/MTP/ViT padding, deterministic water-filling shard placement, bit-exact lossless BF12+CSR trunk & lm_head packing with 1-layer scratch cuBLAS prefill, multi-TP templated clamped-ReLU2 zero-skipping & shared-row w1 CUDA kernel, and POSIX_FADV_DONTNEED page-cache-safe loader"
+    },
+    "nccl": {
+      "kind": "git",
+      "upstream": "https://github.com/NVIDIA/nccl.git",
+      "tracking_ref": "refs/tags/v2.32.3-1",
+      "revision": "12df1a11afad322be5a204a2db890161cbf8131d",
+      "revision_url": "https://github.com/NVIDIA/nccl/commit/12df1a11afad322be5a204a2db890161cbf8131d",
+      "patch_series": "patches/nccl/series",
+      "patch_count": 4,
+      "expected_tree": "bae6b6ad4d6c885814fc36115821dbd5232c4217",
+      "role": "NCCL 2.32.3-1 rebuilt for SM121 with Stanislav Bardyuk's AArch64 IB CTS fence fix and Christopher Owen's bidirectional switchless-ring channel balancing patches"
+    },
+    "sparknet": {
+      "kind": "git",
+      "upstream": "https://github.com/christopherowen/dgx-spark-networking.git",
+      "tracking_ref": "refs/tags/v0.6.0",
+      "revision": "b01f350d061a6434c2186df73fa568ab4a9e4aa0",
+      "revision_url": "https://github.com/christopherowen/dgx-spark-networking/commit/b01f350d061a6434c2186df73fa568ab4a9e4aa0",
+      "version": "0.6.0",
+      "role": "Christopher Owen's switchless RoCE one-shot RDMA collectives (oneshot-direct for tp3-triangle, oneshot-ring4 for tp4-ring, oneshot-switched), topology validator, and event-driven C proxy"
+    },
+    "tilelang": {
+      "kind": "git",
+      "upstream": "https://github.com/tile-ai/tilelang.git",
+      "tracking_ref": "refs/tags/v0.1.16",
+      "revision": "640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1",
+      "revision_url": "https://github.com/tile-ai/tilelang/commit/640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1",
+      "version": "0.1.16",
+      "submodules": true,
+      "role": "TileLang v0.1.16 runtime compiler used by sparknet's one-shot RoCE collective kernels on SM121"
+    },
+    "b12x": {
+      "kind": "vendor_archive",
+      "path": "docker/vendor/b12x-84fa0d61.tar.gz",
+      "revision": "84fa0d61",
+      "sha256_file": "docker/vendor/SHA256SUMS",
+      "upstream": "https://github.com/local-inference-lab/b12x",
+      "role": "SM120/SM121 CuTe-DSL kernels: B12xExperts MXFP4 MoE, gdp_prefill linear-attention prefill with in-pass prefix checkpointing, and bit-exact lossless bf12_csr_gemv"
+    },
+    "model": {
+      "kind": "huggingface",
+      "upstream": "https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview",
+      "repository": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+      "revision": "5941d164b2d55751022d52304750b9878eafac29",
+      "config_file": "params.json",
+      "total_bytes_gib": 240.52,
+      "role": "Mistral 5 Flash Preview native weights (MXFP4 routed experts, BF16 trunk/head/ViT, native MTP drafter, tekken.json v15 tokenizer)"
+    }
+  }
+}

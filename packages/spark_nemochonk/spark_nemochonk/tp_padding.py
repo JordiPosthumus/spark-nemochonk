@@ -1,0 +1,697 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Lossless uneven-TP (TP=3..8) configuration & tensor padding for NemoChonk-Flash.
+
+Mistral 5 Flash (`mistralai/NemoChonk-Flash-422B-A24B-Preview`) has native head
+and FFN dimensions designed for power-of-two TP (TP=4 / TP=8):
+- `linear_num_key_heads = linear_num_value_heads = 40` (GDP mixers, `head_v_dim = 64`)
+- `num_attention_heads = 32` (Sparse MQA mixers, `head_dim = 256`, `num_key_value_heads = 1`)
+- `moe_intermediate_size = 7,168` (512 MXFP4 routed experts + 1 BF16 shared expert)
+- `intermediate_size = 22,528` (4 plain dense clamped-ReLU2 MLPs)
+- `eagle_linear` input width `2 * hidden_size = 11,264` (MTP drafter)
+- `vision_config.num_attention_heads = 16` (30-layer Pixtral ViT)
+
+On non-divisible TP topologies — specifically a 3-node switchless DGX Spark
+triangle (`TP=3`) — this module:
+1. Pads the runtime config dimensions to hardware-aligned multiples of `tp_size`:
+   - GDP heads: `round_up(40, tp_size * 2)` -> `42` on `TP=3` (`14` heads/rank, so
+     `o_proj` input `14 * 64 = 896` is an exact multiple of `128` for BF12+CSR);
+   - Sparse MQA Q heads: `round_up(32, tp_size)` -> `33` on `TP=3` (`11` Q heads/rank,
+     `11 * 256 = 2816 = 22 * 128`);
+   - MoE & shared-expert intermediate: `round_up(7168, tp_size * 256)` -> `7,680` on
+     `TP=3` (`2,560 = 10 * 256` per rank, matching `b12x` 256-row `w1` tiles and
+     `zero_skip.cu`);
+   - Dense MLP intermediate: `round_up(22528, tp_size * 128)` -> `22,656` on `TP=3`
+     (`7,552 = 59 * 128` per rank);
+   - MTP `eagle_linear` input: `round_up(2 * hidden_size, tp_size * 128)` -> `11,520`
+     on `TP=3` (`3,840 = 30 * 128` per rank);
+   - Pixtral ViT: defaults `mm_encoder_tp_mode = "data"` when `16 % tp_size != 0` so
+     each rank runs native unpadded 16-head ViT data-parallel without collectives.
+2. Pads checkpoint tensors on the fly during weight loading (filling MXFP4 UE8M0
+   scale padding bytes with `0x7F` = `2^0 = 1.0`, never `0` or `255`) and reorders
+   their `tp_size` shards according to Christopher Owen's deterministic per-layer
+   water-filling permutation (`placement.py`) so every rank contributes exact
+   zero for dummy channels and load is balanced across Rank 0 and workers.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+import re
+from typing import Any
+
+try:
+    import torch
+except ImportError:  # pragma: no cover - controller hosts without PyTorch
+    torch = None  # type: ignore[assignment]
+
+from .placement import (
+    compute_nemochonk_shard_plan,
+    is_balanced_placement_enabled,
+    round_up,
+)
+
+logger = logging.getLogger(__name__)
+
+# UE8M0 exponent 127 represents 2^(127 - 127) = 1.0 (exact unit scale, valid in [1, 254]).
+UE8M0_UNIT_SCALE = 127
+
+_LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
+_EXPERT_RE = re.compile(r"^mlp\.experts\.\d+\.(w1|w2)\.(weight|weight_scale)$")
+
+
+@dataclass(frozen=True)
+class NemoChonkTPGeometry:
+    tp_size: int
+    hidden_size: int
+    hybrid_layer_pattern: str
+    orig_gdp_heads: int
+    padded_gdp_heads: int
+    gdp_k_dim: int
+    gdp_v_dim: int
+    gdp_householder: int
+    orig_dsa_heads: int
+    padded_dsa_heads: int
+    dsa_head_dim: int
+    orig_moe_inter: int
+    padded_moe_inter: int
+    orig_mlp_inter: int
+    padded_mlp_inter: int
+    orig_eagle_input: int
+    padded_eagle_input: int
+
+    @property
+    def needs_padding(self) -> bool:
+        return (
+            self.padded_gdp_heads != self.orig_gdp_heads
+            or self.padded_dsa_heads != self.orig_dsa_heads
+            or self.padded_moe_inter != self.orig_moe_inter
+            or self.padded_mlp_inter != self.orig_mlp_inter
+            or self.padded_eagle_input != self.orig_eagle_input
+        )
+
+
+def compute_tp_geometry(text_config: Any, tp_size: int) -> NemoChonkTPGeometry:
+    """Derive original and TP-aligned dimensions from a MistralLarge5 text config."""
+    hidden_size = int(getattr(text_config, "hidden_size", 5632))
+    pattern = str(
+        getattr(
+            text_config,
+            "original_hybrid_layer_pattern",
+            getattr(text_config, "hybrid_layer_pattern", ""),
+        )
+    )
+
+    orig_gdp = int(
+        getattr(
+            text_config,
+            "original_linear_num_key_heads",
+            getattr(text_config, "linear_num_key_heads", 40),
+        )
+    )
+    gdp_k_dim = int(getattr(text_config, "linear_key_head_dim", 128))
+    gdp_v_dim = int(getattr(text_config, "linear_value_head_dim", 64))
+    gdp_hh = int(getattr(text_config, "linear_num_householder", 3))
+
+    orig_dsa = int(
+        getattr(
+            text_config,
+            "original_num_attention_heads",
+            getattr(text_config, "num_attention_heads", 32),
+        )
+    )
+    dsa_head_dim = int(getattr(text_config, "head_dim", 256))
+
+    orig_moe = int(
+        getattr(
+            text_config,
+            "original_moe_intermediate_size",
+            getattr(text_config, "moe_intermediate_size", 7168),
+        )
+    )
+    orig_mlp = int(
+        getattr(
+            text_config,
+            "original_intermediate_size",
+            getattr(text_config, "intermediate_size", 22528),
+        )
+    )
+    orig_eagle = int(
+        getattr(
+            text_config,
+            "original_eagle_input_size",
+            2 * hidden_size,
+        )
+    )
+
+    if tp_size <= 1:
+        return NemoChonkTPGeometry(
+            tp_size=1,
+            hidden_size=hidden_size,
+            hybrid_layer_pattern=pattern,
+            orig_gdp_heads=orig_gdp,
+            padded_gdp_heads=orig_gdp,
+            gdp_k_dim=gdp_k_dim,
+            gdp_v_dim=gdp_v_dim,
+            gdp_householder=gdp_hh,
+            orig_dsa_heads=orig_dsa,
+            padded_dsa_heads=orig_dsa,
+            dsa_head_dim=dsa_head_dim,
+            orig_moe_inter=orig_moe,
+            padded_moe_inter=orig_moe,
+            orig_mlp_inter=orig_mlp,
+            padded_mlp_inter=orig_mlp,
+            orig_eagle_input=orig_eagle,
+            padded_eagle_input=orig_eagle,
+        )
+
+    # Keep GDP local_v_heads * 64 divisible by 128 whenever padding is required.
+    padded_gdp = (
+        orig_gdp
+        if orig_gdp % tp_size == 0
+        else round_up(orig_gdp, tp_size * 2)
+    )
+    padded_dsa = (
+        orig_dsa
+        if orig_dsa % tp_size == 0
+        else round_up(orig_dsa, tp_size)
+    )
+    # B12xExperts + zero_skip.cu require per-rank MoE intermediate % 256 == 0.
+    padded_moe = (
+        orig_moe
+        if (orig_moe % tp_size == 0 and (orig_moe // tp_size) % 256 == 0)
+        else round_up(orig_moe, tp_size * 256)
+    )
+    padded_mlp = (
+        orig_mlp
+        if (orig_mlp % tp_size == 0 and (orig_mlp // tp_size) % 128 == 0)
+        else round_up(orig_mlp, tp_size * 128)
+    )
+    padded_eagle = (
+        orig_eagle
+        if (orig_eagle % tp_size == 0 and (orig_eagle // tp_size) % 128 == 0)
+        else round_up(orig_eagle, tp_size * 128)
+    )
+
+    return NemoChonkTPGeometry(
+        tp_size=tp_size,
+        hidden_size=hidden_size,
+        hybrid_layer_pattern=pattern,
+        orig_gdp_heads=orig_gdp,
+        padded_gdp_heads=padded_gdp,
+        gdp_k_dim=gdp_k_dim,
+        gdp_v_dim=gdp_v_dim,
+        gdp_householder=gdp_hh,
+        orig_dsa_heads=orig_dsa,
+        padded_dsa_heads=padded_dsa,
+        dsa_head_dim=dsa_head_dim,
+        orig_moe_inter=orig_moe,
+        padded_moe_inter=padded_moe,
+        orig_mlp_inter=orig_mlp,
+        padded_mlp_inter=padded_mlp,
+        orig_eagle_input=orig_eagle,
+        padded_eagle_input=padded_eagle,
+    )
+
+
+def apply_tp_padding_to_text_config(
+    text_config: Any, tp_size: int, *, preserve_pattern: str | None = None
+) -> NemoChonkTPGeometry:
+    """Mutate ``text_config`` in place with TP-padded dimensions, recording originals."""
+    if preserve_pattern and not getattr(text_config, "hybrid_layer_pattern", None):
+        text_config.original_hybrid_layer_pattern = preserve_pattern
+    elif getattr(text_config, "hybrid_layer_pattern", None):
+        text_config.original_hybrid_layer_pattern = text_config.hybrid_layer_pattern
+
+    geom = compute_tp_geometry(text_config, tp_size)
+    text_config.nemochonk_tp_size = tp_size
+    text_config.original_linear_num_key_heads = geom.orig_gdp_heads
+    text_config.original_linear_num_value_heads = geom.orig_gdp_heads
+    text_config.original_num_attention_heads = geom.orig_dsa_heads
+    text_config.original_moe_intermediate_size = geom.orig_moe_inter
+    text_config.original_intermediate_size = geom.orig_mlp_inter
+    text_config.original_eagle_input_size = geom.orig_eagle_input
+    text_config.eagle_input_size = geom.padded_eagle_input
+
+    if not geom.needs_padding:
+        return geom
+
+    if hasattr(text_config, "linear_num_key_heads"):
+        text_config.linear_num_key_heads = geom.padded_gdp_heads
+    if hasattr(text_config, "linear_num_value_heads"):
+        text_config.linear_num_value_heads = geom.padded_gdp_heads
+    text_config.num_attention_heads = geom.padded_dsa_heads
+    text_config.moe_intermediate_size = geom.padded_moe_inter
+    text_config.intermediate_size = geom.padded_mlp_inter
+    return geom
+
+
+def apply_tp_padding_to_vllm_config(vllm_config: Any) -> NemoChonkTPGeometry | None:
+    """Apply uneven-TP padding across target model, multimodal ViT, and MTP drafter."""
+    model_config = getattr(vllm_config, "model_config", None)
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if model_config is None or parallel_config is None:
+        return None
+
+    tp_size = int(getattr(parallel_config, "tensor_parallel_size", 1) or 1)
+    text_config = getattr(
+        model_config,
+        "hf_text_config",
+        getattr(model_config.hf_config, "text_config", model_config.hf_config),
+    )
+    if getattr(text_config, "model_type", None) not in (
+        "mistral_large5",
+        "mistral_large5_mtp",
+    ):
+        return None
+
+    pattern = str(getattr(text_config, "hybrid_layer_pattern", "") or "")
+    geom = apply_tp_padding_to_text_config(
+        text_config, tp_size, preserve_pattern=pattern
+    )
+    # Keep top-level hf_config synchronized if distinct from hf_text_config.
+    hf_cfg = getattr(model_config, "hf_config", None)
+    hf_text = getattr(hf_cfg, "text_config", None) if hf_cfg is not None else None
+    if hf_text is not None and hf_text is not text_config:
+        apply_tp_padding_to_text_config(hf_text, tp_size, preserve_pattern=pattern)
+
+    if hasattr(model_config, "get_model_arch_config"):
+        model_config.model_arch_config = model_config.get_model_arch_config()
+
+    # Pixtral 30L ViT has 16 attention heads: run ViT data-parallel on uneven TP
+    # (e.g. TP=3) so each Spark processes whole images with zero cross-node ViT
+    # collectives and no 16 % 3 head-division failure.
+    vision_cfg = getattr(hf_cfg, "vision_config", None) if hf_cfg is not None else None
+    mm_cfg = getattr(model_config, "multimodal_config", None)
+    if vision_cfg is not None and mm_cfg is not None and tp_size > 1:
+        vit_heads = int(getattr(vision_cfg, "num_attention_heads", 16) or 16)
+        if vit_heads % tp_size != 0 and getattr(mm_cfg, "mm_encoder_tp_mode", "weights") == "weights":
+            mm_cfg.mm_encoder_tp_mode = "data"
+            logger.info(
+                "Spark NemoChonk TP%d: switched Pixtral ViT (%d heads) to "
+                "mm_encoder_tp_mode='data' (zero ViT collectives, native heads).",
+                tp_size,
+                vit_heads,
+            )
+
+    # Propagate identical TP padding to the sequential MTP draft config.
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    draft_mc = getattr(spec_cfg, "draft_model_config", None) if spec_cfg is not None else None
+    if draft_mc is not None:
+        draft_tp = int(
+            getattr(spec_cfg, "draft_tensor_parallel_size", None) or tp_size
+        )
+        draft_tc = getattr(
+            draft_mc,
+            "hf_text_config",
+            getattr(draft_mc.hf_config, "text_config", draft_mc.hf_config),
+        )
+        apply_tp_padding_to_text_config(
+            draft_tc, draft_tp, preserve_pattern=pattern
+        )
+        if getattr(draft_mc, "hf_config", None) is not draft_tc and hasattr(
+            draft_mc.hf_config, "num_attention_heads"
+        ):
+            apply_tp_padding_to_text_config(
+                draft_mc.hf_config, draft_tp, preserve_pattern=pattern
+            )
+        if hasattr(draft_mc, "get_model_arch_config"):
+            draft_mc.model_arch_config = draft_mc.get_model_arch_config()
+
+    if geom.needs_padding:
+        logger.warning(
+            "Spark NemoChonk lossless uneven-TP%d geometry active: "
+            "GDP heads %d->%d (%d/rank), DSA Q heads %d->%d (%d/rank), "
+            "MoE width %d->%d (%d/rank), MLP width %d->%d (%d/rank), "
+            "MTP eagle_linear %d->%d (%d/rank).",
+            tp_size,
+            geom.orig_gdp_heads,
+            geom.padded_gdp_heads,
+            geom.padded_gdp_heads // tp_size,
+            geom.orig_dsa_heads,
+            geom.padded_dsa_heads,
+            geom.padded_dsa_heads // tp_size,
+            geom.orig_moe_inter,
+            geom.padded_moe_inter,
+            geom.padded_moe_inter // tp_size,
+            geom.orig_mlp_inter,
+            geom.padded_mlp_inter,
+            geom.padded_mlp_inter // tp_size,
+            geom.orig_eagle_input,
+            geom.padded_eagle_input,
+            geom.padded_eagle_input // tp_size,
+        )
+    return geom
+
+
+def _pad_and_permute_dim(
+    tensor: Any,
+    dim: int,
+    orig_size: int,
+    padded_size: int,
+    tp_size: int,
+    perm: tuple[int, ...] | None,
+    *,
+    fill_value: int | float = 0,
+) -> Any:
+    """Pad ``tensor`` along ``dim`` from ``orig_size`` to ``padded_size`` and permute ``tp_size`` chunks."""
+    actual = int(tensor.shape[dim])
+    if actual == padded_size and (
+        perm is None or tp_size <= 1 or perm == tuple(range(tp_size))
+    ):
+        return tensor
+    if actual not in (orig_size, padded_size):
+        raise ValueError(
+            f"Unexpected tensor shape {tuple(tensor.shape)} on dim {dim}: "
+            f"expected {orig_size} (or already-padded {padded_size})"
+        )
+
+    if torch is None or not isinstance(tensor, torch.Tensor):
+        import numpy as np
+
+        arr = np.asarray(tensor)
+        if actual < padded_size:
+            pad_shape = list(arr.shape)
+            pad_shape[dim] = padded_size - actual
+            pad_arr = np.full(pad_shape, fill_value, dtype=arr.dtype)
+            arr = np.concatenate((arr, pad_arr), axis=dim)
+        if perm is not None and tp_size > 1 and perm != tuple(range(tp_size)):
+            chunks = np.split(arr, tp_size, axis=dim)
+            arr = np.concatenate([chunks[perm[r]] for r in range(tp_size)], axis=dim)
+        return np.ascontiguousarray(arr)
+
+    out = tensor
+    if actual < padded_size:
+        pad_shape = list(tensor.shape)
+        pad_shape[dim] = padded_size - actual
+        if fill_value == 0:
+            pad = torch.zeros(pad_shape, dtype=tensor.dtype, device=tensor.device)
+        else:
+            pad = torch.full(
+                pad_shape, fill_value, dtype=tensor.dtype, device=tensor.device
+            )
+        out = torch.cat((tensor, pad), dim=dim)
+
+    if perm is not None and tp_size > 1 and perm != tuple(range(tp_size)):
+        chunks = out.chunk(tp_size, dim=dim)
+        out = torch.cat([chunks[perm[r]] for r in range(tp_size)], dim=dim)
+
+    return out.contiguous()
+
+
+def pad_and_permute_nemochonk_weight(
+    mapped_name: str,
+    tensor: Any,
+    text_config: Any,
+    tp_size: int | None = None,
+    *,
+    balanced: bool | None = None,
+) -> Any:
+    """Pad & water-fill permute a mapped ``MistralLarge5`` or ``MistralLarge5MTP`` tensor."""
+    resolved_tp = int(
+        tp_size
+        if tp_size is not None
+        else (getattr(text_config, "nemochonk_tp_size", 1) or 1)
+    )
+    if resolved_tp <= 1:
+        return tensor
+
+    geom = compute_tp_geometry(text_config, resolved_tp)
+    if not geom.needs_padding:
+        return tensor
+
+    use_balance = (
+        is_balanced_placement_enabled() if balanced is None else bool(balanced)
+    )
+    plan = (
+        compute_nemochonk_shard_plan(
+            resolved_tp,
+            geom.hybrid_layer_pattern,
+            orig_gdp_heads=geom.orig_gdp_heads,
+            padded_gdp_heads=geom.padded_gdp_heads,
+            orig_dsa_heads=geom.orig_dsa_heads,
+            padded_dsa_heads=geom.padded_dsa_heads,
+            orig_moe_inter=geom.orig_moe_inter,
+            padded_moe_inter=geom.padded_moe_inter,
+            orig_mlp_inter=geom.orig_mlp_inter,
+            padded_mlp_inter=geom.padded_mlp_inter,
+            has_mtp=True,
+        )
+        if (use_balance and geom.hybrid_layer_pattern)
+        else None
+    )
+
+    # 1. MTP eagle_linear [hidden_size, 2 * hidden_size] -> pad dim=1, monotonic rank order.
+    if mapped_name == "model.eagle_linear.weight":
+        return _pad_and_permute_dim(
+            tensor,
+            dim=1,
+            orig_size=geom.orig_eagle_input,
+            padded_size=geom.padded_eagle_input,
+            tp_size=resolved_tp,
+            perm=None,
+        )
+
+    m = _LAYER_RE.match(mapped_name)
+    if m is None:
+        return tensor
+    block_idx = int(m.group(1))
+    rest = m.group(2)
+
+    gdp_perm = plan["gdp"].get(block_idx) if plan is not None else None
+    dsa_perm = plan["dsa"].get(block_idx) if plan is not None else None
+    moe_perm = plan["moe"].get(block_idx) if plan is not None else None
+    mlp_perm = plan["mlp"].get(block_idx) if plan is not None else None
+
+    # 2. Sequence mixers: GDP vs DSA Sparse MQA.
+    if rest.startswith("self_attn."):
+        sub = rest.removeprefix("self_attn.")
+        # GDP-exclusive tensors
+        gdp_dim0_factors: dict[str, int] = {
+            "wk.weight": geom.gdp_householder * geom.gdp_k_dim,  # 3 * 128 = 384 -> 15360
+            "wv.weight": geom.gdp_householder * geom.gdp_v_dim,  # 3 * 64  = 192 -> 7680
+            "wo_gate.weight": geom.gdp_v_dim,  # 64 -> 2560
+            "w_decay.weight": 1,  # 1 -> 40
+            "w_beta.weight": geom.gdp_householder,  # 3 -> 120
+            "q_conv1d.weight": geom.gdp_k_dim,  # 128 -> 5120
+            "k_conv1d.weight": geom.gdp_householder * geom.gdp_k_dim,  # 384 -> 15360
+            "v_conv1d.weight": geom.gdp_householder * geom.gdp_v_dim,  # 192 -> 7680
+            "A_log": 1,
+            "dt_bias": 1,
+            "o_norm.weight": geom.gdp_v_dim,
+        }
+        if sub in gdp_dim0_factors and not (
+            # Distinguish DSA wk [256, 5632] / wv [256, 5632] from GDP wk [15360, 5632] / wv [7680, 5632].
+            sub in ("wk.weight", "wv.weight")
+            and tensor.shape[0] == geom.dsa_head_dim
+        ):
+            factor = gdp_dim0_factors[sub]
+            return _pad_and_permute_dim(
+                tensor,
+                dim=0,
+                orig_size=geom.orig_gdp_heads * factor,
+                padded_size=geom.padded_gdp_heads * factor,
+                tp_size=resolved_tp,
+                perm=gdp_perm,
+            )
+
+        if sub == "wq.weight":
+            gdp_q = geom.orig_gdp_heads * geom.gdp_k_dim  # 5120
+            dsa_q = geom.orig_dsa_heads * geom.dsa_head_dim  # 8192
+            if tensor.shape[0] in (gdp_q, geom.padded_gdp_heads * geom.gdp_k_dim):
+                return _pad_and_permute_dim(
+                    tensor,
+                    dim=0,
+                    orig_size=gdp_q,
+                    padded_size=geom.padded_gdp_heads * geom.gdp_k_dim,
+                    tp_size=resolved_tp,
+                    perm=gdp_perm,
+                )
+            if tensor.shape[0] in (dsa_q, geom.padded_dsa_heads * geom.dsa_head_dim):
+                return _pad_and_permute_dim(
+                    tensor,
+                    dim=0,
+                    orig_size=dsa_q,
+                    padded_size=geom.padded_dsa_heads * geom.dsa_head_dim,
+                    tp_size=resolved_tp,
+                    perm=dsa_perm,
+                )
+
+        if sub == "o_proj.weight":
+            gdp_o = geom.orig_gdp_heads * geom.gdp_v_dim  # 2560
+            dsa_o = geom.orig_dsa_heads * geom.dsa_head_dim  # 8192
+            if tensor.shape[1] in (gdp_o, geom.padded_gdp_heads * geom.gdp_v_dim):
+                return _pad_and_permute_dim(
+                    tensor,
+                    dim=1,
+                    orig_size=gdp_o,
+                    padded_size=geom.padded_gdp_heads * geom.gdp_v_dim,
+                    tp_size=resolved_tp,
+                    perm=gdp_perm,
+                )
+            if tensor.shape[1] in (dsa_o, geom.padded_dsa_heads * geom.dsa_head_dim):
+                return _pad_and_permute_dim(
+                    tensor,
+                    dim=1,
+                    orig_size=dsa_o,
+                    padded_size=geom.padded_dsa_heads * geom.dsa_head_dim,
+                    tp_size=resolved_tp,
+                    perm=dsa_perm,
+                )
+        return tensor
+
+    # 3. Shared experts & routed MXFP4 experts (`mlp.shared_experts.*`, `mlp.experts.*`).
+    if rest == "mlp.shared_experts.w1.weight":
+        return _pad_and_permute_dim(
+            tensor,
+            dim=0,
+            orig_size=geom.orig_moe_inter,
+            padded_size=geom.padded_moe_inter,
+            tp_size=resolved_tp,
+            perm=moe_perm,
+        )
+    if rest == "mlp.shared_experts.w2.weight":
+        return _pad_and_permute_dim(
+            tensor,
+            dim=1,
+            orig_size=geom.orig_moe_inter,
+            padded_size=geom.padded_moe_inter,
+            tp_size=resolved_tp,
+            perm=moe_perm,
+        )
+
+    exp_m = _EXPERT_RE.match(rest)
+    if exp_m is not None:
+        which, kind = exp_m.groups()
+        if which == "w1" and kind == "weight":
+            return _pad_and_permute_dim(
+                tensor,
+                dim=0,
+                orig_size=geom.orig_moe_inter,
+                padded_size=geom.padded_moe_inter,
+                tp_size=resolved_tp,
+                perm=moe_perm,
+                fill_value=0,
+            )
+        if which == "w1" and kind == "weight_scale":
+            return _pad_and_permute_dim(
+                tensor,
+                dim=0,
+                orig_size=geom.orig_moe_inter,
+                padded_size=geom.padded_moe_inter,
+                tp_size=resolved_tp,
+                perm=moe_perm,
+                fill_value=UE8M0_UNIT_SCALE,
+            )
+        if which == "w2" and kind == "weight":
+            # Packed MXFP4 stores 2 FP4 nibbles per uint8 along dim=1.
+            return _pad_and_permute_dim(
+                tensor,
+                dim=1,
+                orig_size=geom.orig_moe_inter // 2,
+                padded_size=geom.padded_moe_inter // 2,
+                tp_size=resolved_tp,
+                perm=moe_perm,
+                fill_value=0,
+            )
+        if which == "w2" and kind == "weight_scale":
+            # UE8M0 microscaling stores 1 byte per 32 FP4 values along dim=1.
+            return _pad_and_permute_dim(
+                tensor,
+                dim=1,
+                orig_size=geom.orig_moe_inter // 32,
+                padded_size=geom.padded_moe_inter // 32,
+                tp_size=resolved_tp,
+                perm=moe_perm,
+                fill_value=UE8M0_UNIT_SCALE,
+            )
+
+    # 4. Plain dense clamped-ReLU2 MLPs (`mlp.w1.weight`, `mlp.w2.weight`).
+    if rest == "mlp.w1.weight":
+        return _pad_and_permute_dim(
+            tensor,
+            dim=0,
+            orig_size=geom.orig_mlp_inter,
+            padded_size=geom.padded_mlp_inter,
+            tp_size=resolved_tp,
+            perm=mlp_perm,
+        )
+    if rest == "mlp.w2.weight":
+        return _pad_and_permute_dim(
+            tensor,
+            dim=1,
+            orig_size=geom.orig_mlp_inter,
+            padded_size=geom.padded_mlp_inter,
+            tp_size=resolved_tp,
+            perm=mlp_perm,
+        )
+
+    return tensor
+
+
+def shard_padded_eagle_inputs(
+    inputs_embeds: Any,
+    hidden_states: Any,
+    tp_rank: int,
+    tp_size: int,
+    padded_total_size: int | None = None,
+) -> Any:
+    """Slice ``[inputs_embeds, hidden_states]`` for ``tp_rank`` with trailing zero-pad on uneven TP."""
+    hidden_size = int(inputs_embeds.shape[-1])
+    raw_total = 2 * hidden_size
+    total_size = (
+        int(padded_total_size)
+        if padded_total_size is not None
+        else (
+            raw_total
+            if (raw_total % tp_size == 0 and (raw_total // tp_size) % 128 == 0)
+            else round_up(raw_total, tp_size * 128)
+        )
+    )
+    if total_size % tp_size != 0:
+        raise ValueError(f"total_size={total_size} not divisible by tp_size={tp_size}")
+    shard_size = total_size // tp_size
+    start = tp_rank * shard_size
+    end = start + shard_size
+
+    is_torch = torch is not None and isinstance(inputs_embeds, torch.Tensor)
+    parts: list[Any] = []
+    if start < hidden_size:
+        e_end = min(end, hidden_size)
+        parts.append(inputs_embeds[..., start:e_end])
+    if end > hidden_size and start < raw_total:
+        h_start = max(0, start - hidden_size)
+        h_end = min(raw_total - hidden_size, end - hidden_size)
+        if h_end > h_start:
+            parts.append(hidden_states[..., h_start:h_end])
+    if end > raw_total:
+        pad_width = end - max(start, raw_total)
+        pad_shape = (*inputs_embeds.shape[:-1], pad_width)
+        if is_torch:
+            parts.append(
+                torch.zeros(
+                    pad_shape, dtype=inputs_embeds.dtype, device=inputs_embeds.device
+                )
+            )
+        else:
+            import numpy as np
+
+            parts.append(np.zeros(pad_shape, dtype=inputs_embeds.dtype))
+    if len(parts) == 1:
+        return parts[0]
+    if is_torch:
+        return torch.cat(parts, dim=-1)
+    import numpy as np
+
+    return np.concatenate(parts, axis=-1)
+
+
+__all__ = [
+    "NemoChonkTPGeometry",
+    "UE8M0_UNIT_SCALE",
+    "apply_tp_padding_to_text_config",
+    "apply_tp_padding_to_vllm_config",
+    "compute_tp_geometry",
+    "pad_and_permute_nemochonk_weight",
+    "shard_padded_eagle_inputs",
+]
