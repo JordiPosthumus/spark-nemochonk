@@ -30,8 +30,12 @@ RUN set -eux; \
 # required by sparknet v0.6.0's one-shot RoCE collective kernels on SM121.
 FROM base AS tilelang-builder
 USER root
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      cmake git \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=tilelang-source . /workspace/tilelang/
-ARG TILELANG_COMPILE_JOBS=4
+ARG TILELANG_COMPILE_JOBS=8
 RUN set -eux; \
     z3=$(python3 -c 'import importlib.metadata as m; print(m.version("z3-solver"))'); \
     printf 'z3-solver==%s\n' "$z3" > /tmp/tilelang-build-constraints.txt; \
@@ -40,6 +44,7 @@ RUN set -eux; \
     CMAKE_BUILD_PARALLEL_LEVEL=${TILELANG_COMPILE_JOBS} \
     CMAKE_ARGS="-DUSE_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc" \
     NO_VERSION_LABEL=1 \
+    NO_GIT_VERSION=1 \
       python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/tilelang \
         /workspace/tilelang; \
     ls /opt/tilelang/tilelang-*.whl

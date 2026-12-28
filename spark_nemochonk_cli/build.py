@@ -219,7 +219,7 @@ def build_image_command(
         "--build-arg",
         f"NCCL_COMPILE_JOBS={jobs}",
         "--build-arg",
-        f"TILELANG_COMPILE_JOBS={max(1, min(jobs, 4))}",
+        f"TILELANG_COMPILE_JOBS={max(1, min(jobs, 8))}",
         "--build-arg",
         f"NCCL_REVISION={nccl['revision']}",
         "--build-arg",
