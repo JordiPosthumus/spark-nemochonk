@@ -77,7 +77,8 @@
     "HF_HOME": "/cache/huggingface",
     "HF_HUB_OFFLINE": "1",
     "MALLOC_ARENA_MAX": "2",
-    "MALLOC_MMAP_THRESHOLD_": "1048576",
+    "MALLOC_MMAP_THRESHOLD_": "131072",
+    "MALLOC_TRIM_THRESHOLD_": "131072",
     "MAX_JOBS": "2",
     "NCCL_PROXY_CPUSET": "0-4",
     "OMP_NUM_THREADS": "4",
@@ -207,7 +208,7 @@
         "max_model_len": 1048576,
         "max_num_seqs": 16,
         "max_num_batched_tokens": 2048,
-        "kv_cache_memory_bytes": 9663676416
+        "kv_cache_memory_bytes": 9261023232
       },
       "environment": {
         "NCCL_ALGO": "Ring",
