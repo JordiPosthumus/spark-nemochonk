@@ -36,7 +36,9 @@ triangle (`TP=3`) — this module:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 import logging
+import math
 import re
 from typing import Any
 
@@ -322,6 +324,50 @@ def install_tp_padding_model_config_hook() -> bool:
     wrapped_verify_with_parallel_config._spark_nemochonk_tp_hook = True  # type: ignore[attr-defined]
     ModelConfig.verify_with_parallel_config = wrapped_verify_with_parallel_config  # type: ignore[method-assign]
     _MODEL_CONFIG_HOOK_INSTALLED = True
+    return True
+
+
+_VOCAB_PARALLEL_HOOK_INSTALLED = False
+
+
+def install_vocab_parallel_tp_padding_hook() -> bool:
+    """Align ``VocabParallelEmbedding.padding_size`` to ``lcm(padding_size, tp_size)`` on uneven TP."""
+    global _VOCAB_PARALLEL_HOOK_INSTALLED
+    if _VOCAB_PARALLEL_HOOK_INSTALLED:
+        return True
+    try:
+        from vllm.distributed import get_tensor_model_parallel_world_size
+        from vllm.model_executor.layers import vocab_parallel_embedding as vpe
+    except ImportError:
+        return False
+
+    orig_init = getattr(vpe.VocabParallelEmbedding, "__init__", None)
+    if orig_init is None or getattr(orig_init, "_spark_nemochonk_vpe_hook", False):
+        return False
+
+    default_pad = getattr(vpe, "DEFAULT_VOCAB_PADDING_SIZE", 64)
+    sig = inspect.signature(orig_init)
+
+    def wrapped_vpe_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        bound = sig.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        disable_tp = bool(bound.arguments.get("disable_tp", False))
+        parallel_group = bound.arguments.get("parallel_group", None)
+        if disable_tp:
+            tp_size = 1
+        elif parallel_group is not None:
+            tp_size = int(parallel_group.world_size)
+        else:
+            tp_size = int(get_tensor_model_parallel_world_size())
+        raw_pad = bound.arguments.get("padding_size")
+        if raw_pad is None:
+            raw_pad = default_pad
+        bound.arguments["padding_size"] = math.lcm(int(raw_pad), max(1, tp_size))
+        orig_init(*bound.args, **bound.kwargs)
+
+    wrapped_vpe_init._spark_nemochonk_vpe_hook = True  # type: ignore[attr-defined]
+    vpe.VocabParallelEmbedding.__init__ = wrapped_vpe_init  # type: ignore[method-assign]
+    _VOCAB_PARALLEL_HOOK_INSTALLED = True
     return True
 
 
@@ -740,6 +786,7 @@ __all__ = [
     "apply_tp_padding_to_vllm_config",
     "compute_tp_geometry",
     "install_tp_padding_model_config_hook",
+    "install_vocab_parallel_tp_padding_hook",
     "pad_and_permute_nemochonk_weight",
     "shard_padded_eagle_inputs",
 ]

@@ -25,6 +25,7 @@ from spark_nemochonk.tp_padding import (  # noqa: E402
     UE8M0_UNIT_SCALE,
     apply_tp_padding_to_vllm_config,
     compute_tp_geometry,
+    install_vocab_parallel_tp_padding_hook,
     pad_and_permute_nemochonk_weight,
     shard_padded_eagle_inputs,
 )
@@ -397,3 +398,76 @@ def test_exact_tp3_equivalence_gdp_dsa_and_eagle_linear() -> None:
         for r in range(3)
     )
     np.testing.assert_allclose(tp_eagle, ref_eagle, atol=1e-11, rtol=1e-11)
+
+
+def test_vocab_parallel_tp_padding_hook_handles_positional_and_keyword_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    import spark_nemochonk.tp_padding as tpp
+
+    recorded: list[tuple[int, int, Any, Any, int, Any, str, bool, Any]] = []
+
+    class DummyVPE:
+        def __init__(
+            self,
+            num_embeddings: int,
+            embedding_dim: int,
+            params_dtype: Any = None,
+            org_num_embeddings: Any = None,
+            padding_size: int = 64,
+            quant_config: Any = None,
+            prefix: str = "",
+            *,
+            disable_tp: bool = False,
+            parallel_group: Any = None,
+        ) -> None:
+            recorded.append(
+                (
+                    num_embeddings,
+                    embedding_dim,
+                    params_dtype,
+                    org_num_embeddings,
+                    padding_size,
+                    quant_config,
+                    prefix,
+                    disable_tp,
+                    parallel_group,
+                )
+            )
+
+    fake_dist = types.ModuleType("vllm.distributed")
+    fake_dist.get_tensor_model_parallel_world_size = lambda: 3  # type: ignore[attr-defined]
+    fake_vpe = types.ModuleType("vllm.model_executor.layers.vocab_parallel_embedding")
+    fake_vpe.DEFAULT_VOCAB_PADDING_SIZE = 64  # type: ignore[attr-defined]
+    fake_vpe.VocabParallelEmbedding = DummyVPE  # type: ignore[attr-defined]
+    fake_layers = types.ModuleType("vllm.model_executor.layers")
+    fake_layers.vocab_parallel_embedding = fake_vpe  # type: ignore[attr-defined]
+    fake_me = types.ModuleType("vllm.model_executor")
+    fake_me.layers = fake_layers  # type: ignore[attr-defined]
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm.distributed = fake_dist  # type: ignore[attr-defined]
+    fake_vllm.model_executor = fake_me  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(tpp, "_VOCAB_PARALLEL_HOOK_INSTALLED", False)
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", fake_dist)
+    monkeypatch.setitem(sys.modules, "vllm.model_executor", fake_me)
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers", fake_layers)
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.layers.vocab_parallel_embedding", fake_vpe
+    )
+
+    assert install_vocab_parallel_tp_padding_hook() is True
+
+    # Keyword call (VocabParallelEmbedding style)
+    DummyVPE(262144, 5632, org_num_embeddings=262144, prefix="model.embed_tokens")
+    # All-positional call (ParallelLMHead.super().__init__ style)
+    DummyVPE(262144, 5632, "bf16", 262144, 64, None, "lm_head", disable_tp=False)
+    # disable_tp=True keeps padding_size=64
+    DummyVPE(262144, 5632, "bf16", 262144, 64, None, "untied", disable_tp=True)
+
+    assert recorded[0][4] == 192  # lcm(64, 3)
+    assert recorded[1][4] == 192 and recorded[1][2] == "bf16" and recorded[1][6] == "lm_head"
+    assert recorded[2][4] == 64 and recorded[2][7] is True
+
