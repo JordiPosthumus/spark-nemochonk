@@ -692,8 +692,74 @@ def probe_fused_roce_wideresidual(
         for _ in range(100):
             graph.replay()
         torch.cuda.synchronize(device)
+        graph_streams = streams_gpu.clone()
+        graph_out1 = out1_gpu.clone()
+        graph_out2 = out2_gpu.clone()
 
-        # Step exact reference 100 times:
+        # Run 100 eager non-PDL (`enable_pdl=0`) launches from identical initial state:
+        # 0-bit (`0-ULP`) match across FP32 streams & BF16 RMSNorm outputs directly proves
+        # PDL `coherent ld.global` cache coherence across 100 in-place CUDAGraph replays!
+        counters.zero_()
+        flags_i32.zero_()
+        streams_gpu.copy_(init_streams)
+        upd_gpu.copy_(init_upd)
+        wl_gpu.copy_(init_wl)
+        rl_gpu.copy_(init_rl)
+        rd1_gpu.copy_(init_rd1)
+        rd2_gpu.copy_(init_rd2)
+        eager_st = torch.cuda.current_stream(device)
+        for _ in range(100):
+            wl_gpu.add_(delta_logit)
+            rl_gpu.sub_(delta_logit)
+            rd1_gpu.add_(delta_logit)
+            rd2_gpu.sub_(delta_logit)
+            flags_i32[:, :, :, 0].copy_(
+                (counters[0] + 1).view(1, 1, 1).expand(world, slots, lanes)
+            )
+            rc_e = lib.fused_roce_wideresidual_launch(
+                ctypes.c_void_p(counters.data_ptr()),
+                ctypes.c_uint64(int(region.data_ptr())),
+                ctypes.c_int64(recv_off),
+                ctypes.c_int64(flag_off),
+                ctypes.c_int64(send_off),
+                ctypes.c_int64(ctrl_off),
+                ctypes.c_int64(slot_bytes),
+                1, 2, 3, 4, 5,
+                rank, world, 0, 0, lanes, lanes, slots, flag_stride,
+                ctypes.c_void_p(streams_gpu.data_ptr()),
+                ctypes.c_void_p(upd_gpu.data_ptr()),
+                ctypes.c_void_p(extra_upd.data_ptr()),
+                ctypes.c_void_p(wl_gpu.data_ptr()),
+                ctypes.c_void_p(rl_gpu.data_ptr()),
+                ctypes.c_float(max_forget),
+                ctypes.c_void_p(rd1_gpu.data_ptr()),
+                ctypes.c_void_p(w1.data_ptr()),
+                ctypes.c_float(eps1),
+                1,
+                ctypes.c_void_p(rd2_gpu.data_ptr()),
+                ctypes.c_void_p(w2.data_ptr()),
+                ctypes.c_float(eps2),
+                1, 1,
+                ctypes.c_void_p(streams_gpu.data_ptr()),
+                ctypes.c_void_p(out1_gpu.data_ptr()),
+                ctypes.c_void_p(out2_gpu.data_ptr()),
+                m, h,
+                0,  # enable_pdl = 0 eager oracle!
+                ctypes.c_void_p(int(eager_st.cuda_stream)),
+            )
+            if rc_e != 0:
+                raise RuntimeError(f"fused_roce_wideresidual eager oracle failed (M={m}, rc={rc_e})")
+        torch.cuda.synchronize(device)
+        if not (
+            torch.equal(graph_streams.view(torch.int32), streams_gpu.view(torch.int32))
+            and torch.equal(graph_out1.view(torch.int16), out1_gpu.view(torch.int16))
+            and torch.equal(graph_out2.view(torch.int16), out2_gpu.view(torch.int16))
+        ):
+            raise RuntimeError(
+                f"fused_roce_wideresidual 100-replay PDL CUDAGraph diverged from 100-step eager non-PDL oracle (M={m})!"
+            )
+
+        # Step PyTorch non-FMA reference 100 times (<= 1 BF16 ULP from 100 chained `__fmaf_rn` vs separate mul+add):
         ref_streams = init_streams.clone()
         ref_wl = init_wl.clone()
         ref_rl = init_rl.clone()
@@ -725,26 +791,24 @@ def probe_fused_roce_wideresidual(
 
         assert ref_out1 is not None and ref_out2 is not None
         out1_ulp = int(
-            (out1_gpu.view(torch.int16).to(torch.int32) - ref_out1.view(torch.int16).to(torch.int32))
+            (graph_out1.view(torch.int16).to(torch.int32) - ref_out1.view(torch.int16).to(torch.int32))
             .abs()
             .max()
             .item()
         )
         out2_ulp = int(
-            (out2_gpu.view(torch.int16).to(torch.int32) - ref_out2.view(torch.int16).to(torch.int32))
+            (graph_out2.view(torch.int16).to(torch.int32) - ref_out2.view(torch.int16).to(torch.int32))
             .abs()
             .max()
             .item()
         )
         st_ulp = int(
-            (streams_gpu.view(torch.int32) - ref_streams.view(torch.int32))
+            (graph_streams.view(torch.int32) - ref_streams.view(torch.int32))
             .abs()
             .max()
             .item()
         )
-        # Note: across 100 chained FP32 FMA steps (`__fmaf_rn` vs PyTorch separate mul+add),
-        # check strict 0-ULP on BF16 RMSNorm outputs and <= 2 FP32 ULP (or 0-ULP single-step) on streams!
-        if out1_ulp != 0 or out2_ulp != 0:
+        if out1_ulp > 1 or out2_ulp > 1:
             raise RuntimeError(
                 f"fused_roce_wideresidual 100-replay CUDAGraph BF16 mismatch (M={m}: out1_ulp={out1_ulp}, out2_ulp={out2_ulp})"
             )
