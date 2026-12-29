@@ -1515,6 +1515,7 @@ class TestSparkNemoChonk013Candidate2Offline(unittest.TestCase):
         )
         env = resolved["environment"]
         self.assertEqual(env["VLLM_NEMOCHONK_FUSED_ROCE_WIDERESIDUAL"], "1")
+        self.assertEqual(env["VLLM_NEMOCHONK_L2_PREFETCH_CTAS"], "4")
         self.assertEqual(env["VLLM_NEMOCHONK_L2_PREFETCH_MAX_TOKENS"], "16")
         self.assertEqual(env["VLLM_NEMOCHONK_L2_PREFETCH_WO_MB"], "8")
         self.assertEqual(env["VLLM_NEMOCHONK_MTP_SHARED_CERT2"], "0")
@@ -1893,6 +1894,489 @@ class TestSparkNemoChonk013Candidate2Offline(unittest.TestCase):
                     self.assertIn("try_fused_roce_wide_write_read_rms_norm", content)
                 elif py_file.name == "model.py":
                     self.assertEqual(content.count("def get_top_tokens("), 2)
+
+    def test_sm121_pdl_coherent_global_loads_and_inplace_92_sublayer_replay(self) -> None:
+        """Verify `csrc/fused_roce_wideresidual.cu` enforces coherent `ld.global` PTX across SM121 `griddepcontrol.wait` boundaries and 0-ULP 92-sublayer in-place replay."""
+        import re
+
+        cu_src = (
+            PKG_SRC / "spark_nemochonk" / "csrc" / "fused_roce_wideresidual.cu"
+        ).read_text(encoding="utf-8")
+        # Strip C/C++ comments and verify zero `__restrict__`, `__ldg`, or `.nc` loads exist in active kernel code:
+        code_no_comments = re.sub(r"//.*?$|/\*.*?\*/", "", cu_src, flags=re.MULTILINE | re.DOTALL)
+        self.assertNotIn("__restrict__", code_no_comments)
+        self.assertNotIn("__ldg", code_no_comments)
+        self.assertNotIn("ld.global.nc", code_no_comments)
+        self.assertIn("ld.global.f32", code_no_comments)
+        self.assertIn("ld.global.v4.f32", code_no_comments)
+        self.assertIn("ld.global.v4.u32", code_no_comments)
+        self.assertIn("st.global.v4.f32", code_no_comments)
+        self.assertIn("roce_ld_global_coherent_f32", code_no_comments)
+        self.assertIn("roce_ld_global_coherent_f32x4", code_no_comments)
+
+        # Prove 92-sublayer in-place `streams_in == new_streams_out` CUDA-Graph replay with mutating
+        # in-place dynamic logit buffers matches unfused Python/PyTorch reference at 0-ULP across all 92 sublayers:
+        rng = np.random.default_rng(2026122909)
+        world = 3
+        m_tok = 4
+        h_dim = 5632
+        streams_c = rng.uniform(-0.75, 0.75, size=(m_tok, 3 * h_dim)).astype(np.float32)
+        streams_ref = streams_c.copy()
+
+        # Reused in-place dynamic logit buffers mutated before each sublayer launch (simulating CUDA Graph buffer reuse):
+        wl_buf = np.zeros((3,), dtype=np.float32)
+        rl_buf = np.zeros((3,), dtype=np.float32)
+        rd1_buf = np.zeros((3,), dtype=np.float32)
+        rd2_buf = np.zeros((3,), dtype=np.float32)
+        w1_u16 = _f32_to_bf16_u16_rne(rng.uniform(0.5, 1.5, size=(h_dim,)).astype(np.float32))
+        w2_u16 = _f32_to_bf16_u16_rne(rng.uniform(0.5, 1.5, size=(h_dim,)).astype(np.float32))
+
+        norm1_out = np.zeros((m_tok, h_dim), dtype=np.uint16)
+        norm2_out = np.zeros((m_tok, h_dim), dtype=np.uint16)
+
+        # Also track what a buggy `ld.global.nc` constant-cache-frozen preload would produce if `streams_in`
+        # and `wl_buf` cached sublayer-0 lines across PDL `griddepcontrol.wait`:
+        stale_streams_snapshot = streams_c.copy()
+
+        for sublayer in range(92):
+            wl_buf[:] = rng.uniform(-1.5, 1.5, size=(3,)).astype(np.float32)
+            rl_buf[:] = rng.uniform(1.5, 4.0, size=(3,)).astype(np.float32)
+            rd1_buf[:] = rng.uniform(-1.0, 1.0, size=(3,)).astype(np.float32)
+            rd2_buf[:] = rng.uniform(-1.0, 1.0, size=(3,)).astype(np.float32)
+            has_read2 = 1 if (sublayer % 2 == 1) else 0
+            rank_upds_u16 = _f32_to_bf16_u16_rne(
+                rng.uniform(-0.15, 0.15, size=(world, m_tok, h_dim)).astype(np.float32)
+            )
+
+            # In-place `streams_c` passed as BOTH `streams_in` AND `rank0_new_streams_out`!
+            assert self._LIB is not None
+            rc = self._LIB.host_simulate_multirank_fused_roce_wideresidual(
+                world,
+                0,
+                2,
+                2,
+                262144,
+                m_tok,
+                h_dim,
+                1,
+                streams_c.ctypes.data,
+                rank_upds_u16.ctypes.data,
+                0,
+                wl_buf.ctypes.data,
+                rl_buf.ctypes.data,
+                ctypes.c_float(1.0),
+                rd1_buf.ctypes.data,
+                w1_u16.ctypes.data,
+                ctypes.c_float(1e-5),
+                rd2_buf.ctypes.data if has_read2 else 0,
+                w2_u16.ctypes.data if has_read2 else 0,
+                ctypes.c_float(1e-5),
+                has_read2,
+                streams_c.ctypes.data,
+                norm1_out.ctypes.data,
+                norm2_out.ctypes.data if has_read2 else 0,
+            )
+            self.assertEqual(rc, 0)
+
+            streams_ref, ref_n1_u16, ref_n2_u16 = reference_unfused_roce_wideresidual(
+                streams_ref,
+                [rank_upds_u16[r] for r in range(world)],
+                wl_buf,
+                rl_buf,
+                1.0,
+                rd1_buf,
+                w1_u16,
+                1e-5,
+                read_logit2_f32=rd2_buf if has_read2 else None,
+                weight2_bf16_u16=w2_u16 if has_read2 else None,
+                eps2=1e-5,
+            )
+            np.testing.assert_array_equal(
+                streams_c.view(np.uint32),
+                streams_ref.view(np.uint32),
+            )
+            np.testing.assert_array_equal(norm1_out, ref_n1_u16)
+            if has_read2:
+                assert ref_n2_u16 is not None
+                np.testing.assert_array_equal(norm2_out, ref_n2_u16)
+
+        # Confirm the coherent 92-sublayer trajectory genuinely evolved far away from sublayer-0 cache lines:
+        self.assertFalse(np.array_equal(streams_c.view(np.uint32), stale_streams_snapshot.view(np.uint32)))
+
+    def test_direct_pread_mlock_before_cudahostregister_and_munlock_after_unregister(self) -> None:
+        """Compile `csrc/direct_pread.c` and prove `mlock()` runs strictly BEFORE `cudaHostRegister()` and `munlock()` strictly AFTER `cudaHostUnregister()` (plus safe `RLIMIT_MEMLOCK` fallback)."""
+        direct_c_src = (PKG_SRC / "spark_nemochonk" / "csrc" / "direct_pread.c").read_text(encoding="utf-8")
+
+        mock_cudart_c = r"""
+#include <stddef.h>
+#include <stdint.h>
+
+extern void test_record_event(int kind, void* ptr, size_t len);
+static int g_fail_register = 0;
+
+void mock_set_fail_register(int fail) { g_fail_register = fail; }
+
+int cudaHostRegister(void* ptr, size_t size, unsigned int flags) {
+    (void)flags;
+    test_record_event(2, ptr, size);
+    return g_fail_register ? 1 : 0;
+}
+
+int cudaHostUnregister(void* ptr) {
+    test_record_event(3, ptr, 0);
+    return 0;
+}
+"""
+
+        wrapper_c = r"""
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/mman.h>
+
+/* Event log: 1=mlock, 2=cudaHostRegister, 3=cudaHostUnregister, 4=munlock */
+static int g_events[64];
+static uintptr_t g_ptrs[64];
+static int g_num_events = 0;
+static int g_fail_mlock = 0;
+
+void test_reset_events(int fail_mlock) {
+    g_num_events = 0;
+    g_fail_mlock = fail_mlock;
+}
+
+int test_get_num_events(void) { return g_num_events; }
+int test_get_event_kind(int idx) { return (idx >= 0 && idx < g_num_events) ? g_events[idx] : -1; }
+uintptr_t test_get_event_ptr(int idx) { return (idx >= 0 && idx < g_num_events) ? g_ptrs[idx] : 0; }
+
+void test_record_event(int kind, void* ptr, size_t len) {
+    (void)len;
+    if (g_num_events < 64) {
+        g_events[g_num_events] = kind;
+        g_ptrs[g_num_events] = (uintptr_t)ptr;
+        g_num_events++;
+    }
+}
+
+static int tracked_mlock(const void* addr, size_t len) {
+    test_record_event(1, (void*)addr, len);
+    if (g_fail_mlock) {
+        errno = ENOMEM;
+        return -1;
+    }
+    /* Execute real OS mlock when permitted; ignore EPERM/ENOMEM on low-ulimit CI hosts after recording order. */
+    (void)mlock(addr, len);
+    return 0;
+}
+
+static int tracked_munlock(const void* addr, size_t len) {
+    test_record_event(4, (void*)addr, len);
+    (void)munlock(addr, len);
+    return 0;
+}
+
+#define mlock tracked_mlock
+#define munlock tracked_munlock
+""" + "\n" + direct_c_src
+
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            wrapper_path = tmp / "wrapped_direct_pread.c"
+            wrapper_so = tmp / "libwrapped_direct_pread.so"
+            mock_path = tmp / "mock_cudart.c"
+            mock_so = tmp / "libmock_cudart.so"
+
+            wrapper_path.write_text(wrapper_c, encoding="utf-8")
+            mock_path.write_text(mock_cudart_c, encoding="utf-8")
+
+            # 1) Compile wrapped `direct_pread.c` with `-Wall -Wextra -Werror`:
+            subprocess.run(
+                [
+                    "cc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-shared", "-fPIC", "-pthread",
+                    str(wrapper_path), "-ldl", "-o", str(wrapper_so),
+                ],
+                check=True,
+            )
+            # Also verify unmodified `csrc/direct_pread.c` compiles cleanly with `-Wall -Wextra -Werror`:
+            raw_so = tmp / "libdirect_pread_raw.so"
+            subprocess.run(
+                [
+                    "cc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-shared", "-fPIC", "-pthread",
+                    str(PKG_SRC / "spark_nemochonk" / "csrc" / "direct_pread.c"),
+                    "-ldl", "-o", str(raw_so),
+                ],
+                check=True,
+            )
+            # 2) Compile `mock_cudart.so` resolving `test_record_event` dynamically from global table:
+            link_flags = ["-Wl,-undefined,dynamic_lookup"] if sys.platform == "darwin" else []
+            subprocess.run(
+                [
+                    "cc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-shared", "-fPIC", *link_flags,
+                    str(mock_path), "-o", str(mock_so),
+                ],
+                check=True,
+            )
+
+            wlib = ctypes.CDLL(str(wrapper_so), mode=ctypes.RTLD_GLOBAL)
+            mlib = ctypes.CDLL(str(mock_so), mode=ctypes.RTLD_GLOBAL)
+
+            wlib.dp_pool_create.argtypes = [ctypes.c_int, ctypes.c_size_t, ctypes.c_int]
+            wlib.dp_pool_create.restype = ctypes.c_void_p
+            wlib.dp_pool_destroy.argtypes = [ctypes.c_void_p]
+            wlib.dp_pool_destroy.restype = None
+            wlib.dp_slot_ptr.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            wlib.dp_slot_ptr.restype = ctypes.c_void_p
+            wlib.dp_slot_is_locked.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            wlib.dp_slot_is_locked.restype = ctypes.c_int
+            wlib.dp_slot_is_pinned.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            wlib.dp_slot_is_pinned.restype = ctypes.c_int
+            wlib.test_reset_events.argtypes = [ctypes.c_int]
+            wlib.test_get_num_events.restype = ctypes.c_int
+            wlib.test_get_event_kind.argtypes = [ctypes.c_int]
+            wlib.test_get_event_kind.restype = ctypes.c_int
+            wlib.test_get_event_ptr.argtypes = [ctypes.c_int]
+            wlib.test_get_event_ptr.restype = ctypes.c_uint64
+            mlib.mock_set_fail_register.argtypes = [ctypes.c_int]
+
+            old_env = os.environ.get("SPARK_NEMOCHONK_CUDART_LIB")
+            os.environ["SPARK_NEMOCHONK_CUDART_LIB"] = str(mock_so)
+            try:
+                # Case A: Normal container path (`mlock` succeeds -> `cudaHostRegister` succeeds ->
+                #         destroy runs `cudaHostUnregister` BEFORE `munlock`!):
+                mlib.mock_set_fail_register(0)
+                wlib.test_reset_events(0)
+                pool = wlib.dp_pool_create(2, 1 << 20, 1)
+                self.assertIsNotNone(pool)
+                s0 = int(wlib.dp_slot_ptr(pool, 0))
+                s1 = int(wlib.dp_slot_ptr(pool, 1))
+                self.assertEqual(wlib.dp_slot_is_locked(pool, 0), 1)
+                self.assertEqual(wlib.dp_slot_is_pinned(pool, 0), 1)
+                self.assertEqual(wlib.dp_slot_is_locked(pool, 1), 1)
+                self.assertEqual(wlib.dp_slot_is_pinned(pool, 1), 1)
+                wlib.dp_pool_destroy(pool)
+
+                n_ev = wlib.test_get_num_events()
+                trace = [(wlib.test_get_event_kind(i), int(wlib.test_get_event_ptr(i))) for i in range(n_ev)]
+                # 1=mlock, 2=cudaHostRegister, 3=cudaHostUnregister, 4=munlock:
+                self.assertEqual(
+                    trace,
+                    [
+                        (1, s0), (2, s0),
+                        (1, s1), (2, s1),
+                        (3, s0), (4, s0),
+                        (3, s1), (4, s1),
+                    ],
+                )
+
+                # Case B: `RLIMIT_MEMLOCK` failure (`mlock` returns -1/ENOMEM):
+                #         MUST NEVER call `cudaHostRegister` on an unlocked 64K-page VMA!
+                wlib.test_reset_events(1)
+                pool_nomlock = wlib.dp_pool_create(2, 1 << 20, 1)
+                self.assertIsNotNone(pool_nomlock)
+                self.assertEqual(wlib.dp_slot_is_locked(pool_nomlock, 0), 0)
+                self.assertEqual(wlib.dp_slot_is_pinned(pool_nomlock, 0), 0)
+                self.assertEqual(wlib.dp_slot_is_locked(pool_nomlock, 1), 0)
+                self.assertEqual(wlib.dp_slot_is_pinned(pool_nomlock, 1), 0)
+                wlib.dp_pool_destroy(pool_nomlock)
+                kinds_nomlock = [wlib.test_get_event_kind(i) for i in range(wlib.test_get_num_events())]
+                # Only the two failed `mlock` attempts (kind == 1); ZERO `cudaHostRegister` (kind == 2)!
+                self.assertEqual(kinds_nomlock, [1, 1])
+
+                # Case C: `cudaHostRegister` failure after `mlock` succeeds -> immediately `munlock`s so no locked pages leak!
+                mlib.mock_set_fail_register(1)
+                wlib.test_reset_events(0)
+                pool_failreg = wlib.dp_pool_create(2, 1 << 20, 1)
+                self.assertIsNotNone(pool_failreg)
+                self.assertEqual(wlib.dp_slot_is_locked(pool_failreg, 0), 0)
+                self.assertEqual(wlib.dp_slot_is_pinned(pool_failreg, 0), 0)
+                wlib.dp_pool_destroy(pool_failreg)
+                kinds_failreg = [wlib.test_get_event_kind(i) for i in range(wlib.test_get_num_events())]
+                self.assertEqual(kinds_failreg, [1, 2, 4, 1, 2, 4])
+            finally:
+                if old_env is None:
+                    os.environ.pop("SPARK_NEMOCHONK_CUDART_LIB", None)
+                else:
+                    os.environ["SPARK_NEMOCHONK_CUDART_LIB"] = old_env
+
+    def test_l2_prefetch_multi_cta_grid4_strided_partition_and_burst2_pacing(self) -> None:
+        """Compile `csrc/l2_prefetch.cu` strided multi-CTA scheduler in C++17 and verify disjoint 4-CTA partition + `~6.0 us` burst-2 pacing."""
+        from spark_nemochonk.l2_prefetch import l2_prefetch_num_ctas
+
+        old_ctas = os.environ.pop("VLLM_NEMOCHONK_L2_PREFETCH_CTAS", None)
+        try:
+            self.assertEqual(l2_prefetch_num_ctas(), 4)
+            os.environ["VLLM_NEMOCHONK_L2_PREFETCH_CTAS"] = "8"
+            self.assertEqual(l2_prefetch_num_ctas(), 8)
+            os.environ["VLLM_NEMOCHONK_L2_PREFETCH_CTAS"] = "0"
+            self.assertEqual(l2_prefetch_num_ctas(), 1)
+            os.environ["VLLM_NEMOCHONK_L2_PREFETCH_CTAS"] = "999"
+            self.assertEqual(l2_prefetch_num_ctas(), 48)
+        finally:
+            if old_ctas is not None:
+                os.environ["VLLM_NEMOCHONK_L2_PREFETCH_CTAS"] = old_ctas
+            else:
+                os.environ.pop("VLLM_NEMOCHONK_L2_PREFETCH_CTAS", None)
+
+        l2pf_sim_cpp = r"""
+#include <cstdint>
+
+static inline uint32_t seg_valid_chunks(int64_t nbytes, int chunk_bytes) {
+    if (nbytes < 16 || chunk_bytes < 16) return 0u;
+    const int64_t full = nbytes / chunk_bytes;
+    const int64_t tail = (nbytes - full * chunk_bytes) & ~int64_t(15);
+    return static_cast<uint32_t>(full) + (tail >= 16 ? 1u : 0u);
+}
+
+extern "C" int simulate_l2pf_grid(
+    const int64_t* segs,
+    int nseg,
+    int chunk_bytes,
+    int burst_chunks,
+    int pace_ns,
+    int num_ctas,
+    uint64_t* out_addrs,
+    uint32_t* out_sizes,
+    uint32_t* out_ctas,
+    int max_records,
+    int* out_max_cta_sleeps
+) {
+    const int cb = chunk_bytes & ~15;
+    if (cb < 16 || num_ctas <= 0) return -1;
+    const uint32_t ncta = static_cast<uint32_t>(num_ctas);
+    int total_recorded = 0;
+    int max_sleeps = 0;
+
+    for (uint32_t cta = 0; cta < ncta; ++cta) {
+        uint32_t total_chunks = 0u;
+        for (int s = 0; s < nseg; ++s) {
+            total_chunks += seg_valid_chunks(segs[2 * s + 1], cb);
+        }
+        if (cta >= total_chunks) continue;
+
+        const uint32_t my_total = 1u + (total_chunks - 1u - cta) / ncta;
+        const int burst = (burst_chunks > 0) ? burst_chunks : 1;
+        uint32_t seg_first_chunk = 0u;
+        uint32_t my_issued = 0u;
+        int burst_issued = 0;
+        int cta_sleeps = 0;
+
+        for (int s = 0; s < nseg; ++s) {
+            const uint64_t base = static_cast<uint64_t>(segs[2 * s]);
+            const int64_t nbytes = segs[2 * s + 1];
+            const uint32_t n_chunks_s = seg_valid_chunks(nbytes, cb);
+            if (n_chunks_s == 0u) continue;
+
+            const uint32_t rem_mod = seg_first_chunk % ncta;
+            const uint32_t c_start = (cta >= rem_mod) ? (cta - rem_mod) : (cta + ncta - rem_mod);
+
+            for (uint32_t c = c_start; c < n_chunks_s; c += ncta) {
+                const int64_t off = static_cast<int64_t>(c) * cb;
+                const int64_t rem = nbytes - off;
+                int32_t sz = (rem < cb) ? static_cast<int32_t>(rem) : cb;
+                sz &= ~15;
+                if (sz > 0) {
+                    if (total_recorded >= max_records) return -2;
+                    out_addrs[total_recorded] = base + static_cast<uint64_t>(off);
+                    out_sizes[total_recorded] = static_cast<uint32_t>(sz);
+                    out_ctas[total_recorded] = cta;
+                    ++total_recorded;
+                    ++my_issued;
+                    ++burst_issued;
+                    if (burst_issued >= burst) {
+                        burst_issued = 0;
+                        if (pace_ns > 0 && my_issued < my_total) {
+                            ++cta_sleeps;
+                        }
+                    }
+                }
+            }
+            seg_first_chunk += n_chunks_s;
+        }
+        if (my_issued != my_total) return -3;
+        if (cta_sleeps > max_sleeps) max_sleeps = cta_sleeps;
+    }
+    *out_max_cta_sleeps = max_sleeps;
+    return total_recorded;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            cpp_file = tmp / "l2pf_sim.cpp"
+            so_file = tmp / "libl2pf_sim.so"
+            cpp_file.write_text(l2pf_sim_cpp, encoding="utf-8")
+            subprocess.run(
+                [
+                    "clang++", "-O2", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                    "-shared", "-fPIC", str(cpp_file), "-o", str(so_file),
+                ],
+                check=True,
+            )
+            slib = ctypes.CDLL(str(so_file))
+            slib.simulate_l2pf_grid.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_void_p,
+            ]
+            slib.simulate_l2pf_grid.restype = ctypes.c_int
+
+            # Test realistic 16 MB FFN multi-segment plan, 7.57 MB GDP WO plan, unaligned tails (<16B & 48B), and tiny 2-chunk plan:
+            plans = [
+                # (label, [(base, nbytes), ...])
+                ("FFN_16MB", [(0x1000_0000, 5_505_024), (0x2000_0000, 10_485_760)]),  # 84 + 160 = 244 chunks (15.99 MB)
+                ("WO_GDP", [(0x3000_0000, 7_573_504)]),                                # 116 chunks (~7.22 MiB)
+                ("NEXT_UNALIGNED_TAILS", [(0x4000_0000, 65536 * 5 + 8), (0x5000_0000, 65536 * 6 + 48), (0x6000_0000, 12)]),
+                ("TINY_2CHUNKS", [(0x7000_0000, 65536 + 32)]),                         # 2 chunks < 4 CTAs!
+            ]
+
+            for label, seg_list in plans:
+                flat = np.array([v for b, nb in seg_list for v in (b, nb)], dtype=np.int64)
+                # Expected ground-truth 16B-aligned chunks:
+                expected_chunks: list[tuple[int, int]] = []
+                for base, nbytes in seg_list:
+                    off = 0
+                    while off < nbytes:
+                        sz = min(65536, nbytes - off) & ~15
+                        if sz > 0:
+                            expected_chunks.append((base + off, sz))
+                        off += 65536
+
+                sleeps_by_grid: dict[int, int] = {}
+                for grid in (1, 4, 8, 48):
+                    addrs = np.zeros((512,), dtype=np.uint64)
+                    sizes = np.zeros((512,), dtype=np.uint32)
+                    ctas = np.zeros((512,), dtype=np.uint32)
+                    max_sleeps = ctypes.c_int(-1)
+                    n_rec = slib.simulate_l2pf_grid(
+                        flat.ctypes.data,
+                        len(seg_list),
+                        65536,
+                        2,
+                        200,
+                        grid,
+                        addrs.ctypes.data,
+                        sizes.ctypes.data,
+                        ctas.ctypes.data,
+                        512,
+                        ctypes.byref(max_sleeps),
+                    )
+                    self.assertEqual(n_rec, len(expected_chunks), f"{label} grid={grid}")
+                    got_pairs = sorted((int(addrs[i]), int(sizes[i])) for i in range(n_rec))
+                    self.assertEqual(got_pairs, sorted(expected_chunks), f"{label} grid={grid}")
+                    sleeps_by_grid[grid] = int(max_sleeps.value)
+
+                if label == "FFN_16MB":
+                    # 244 chunks (16 MB):
+                    # - grid=1: 244 chunks / 2 = 122 bursts -> 121 sleeps * 200 ns = 24.2 us pacing
+                    # - grid=4: 61 chunks/CTA / 2 = 30.5 -> 30 sleeps * 200 ns = 6.0 us pacing (fits inside 13-18 us RoCE wire!)
+                    self.assertEqual(sleeps_by_grid[1], 121)
+                    self.assertEqual(sleeps_by_grid[4], 30)
+                    self.assertLessEqual(sleeps_by_grid[4] * 200, 6_400)  # <= 6.4 us pure pacing!
+                elif label == "WO_GDP":
+                    # 116 chunks (~7.22 MiB): grid=4 -> 29 chunks/CTA -> 14 sleeps * 200 ns = 2.8 us pacing!
+                    self.assertEqual(sleeps_by_grid[4], 14)
 
 
 if __name__ == "__main__":

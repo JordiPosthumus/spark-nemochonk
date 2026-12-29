@@ -4,8 +4,10 @@
 Adapted from Christopher Owen's `spark-ds41f` L2 prefetch design (Apache-2.0) for
 Mistral 5 Flash / NemoChonk's 52-block hybrid GDP/DSA + Latent-Shortcut-MoE trunk:
 - Uses AoT-compiled `/opt/spark-nemochonk/libl2_prefetch.so` (`cp.async.bulk.prefetch.L2`
-  with `L2::evict_last`, `1` CTA, `64 KiB` chunks, `128 KiB` burst + `200 ns`
-  `%globaltimer` pacing) so serving workers incur zero runtime JIT heap.
+  with `L2::evict_last`, `4` strided CTAs, `64 KiB` chunks, `128 KiB` burst + `200 ns`
+  `%globaltimer` pacing, modeled on Christopher Owen's `spark-ds41f`
+  `l2_prefetch_kernel.py` @ `489e71f58`) so `12–16 MiB` finishes in `~10–14 µs`
+  inside the `13–18 µs` 1-hop `tp3-triangle` RoCE wire window with zero runtime JIT heap.
 - Prefetches `_bf12_csr_weight.packed_dense` (which `b12x` reads with
   `ld.global.nc.L1::no_allocate.L2::evict_first`, automatically demoting consumed
   lines!) during the ~92 pure-idle RoCE `all_reduce` windows (`FFN` before
@@ -32,6 +34,7 @@ _CHUNK_BYTES = 65536
 _SLICE_BYTES = 65536
 _BURST_CHUNKS = 2
 _PACE_NS = 200
+_DEFAULT_CTAS = 4
 
 Segment = tuple[str, int, int]  # (name, ptr, nbytes)
 
@@ -47,6 +50,11 @@ def is_l2_prefetch_enabled() -> bool:
 
 def l2_prefetch_max_tokens() -> int:
     return int(os.environ.get("VLLM_NEMOCHONK_L2_PREFETCH_MAX_TOKENS", "16"))
+
+
+def l2_prefetch_num_ctas() -> int:
+    raw = int(os.environ.get("VLLM_NEMOCHONK_L2_PREFETCH_CTAS", str(_DEFAULT_CTAS)))
+    return max(1, min(48, raw))
 
 
 def _budget_bytes(env_name: str, default_mb: float) -> int:
@@ -77,11 +85,12 @@ def load_l2pf_lib() -> ctypes.CDLL | None:
         lib = ctypes.CDLL(path)
         lib.l2pf_abi_version.argtypes = []
         lib.l2pf_abi_version.restype = ctypes.c_int
-        if lib.l2pf_abi_version() != 1:
+        if lib.l2pf_abi_version() != 2:
             logger.warning("[l2_prefetch] ABI mismatch in %s", path)
             return None
         lib.l2pf_launch.argtypes = [
             ctypes.c_void_p,
+            ctypes.c_int,
             ctypes.c_int,
             ctypes.c_int,
             ctypes.c_int,
@@ -279,6 +288,7 @@ class L2Prefetcher:
             _CHUNK_BYTES,
             _BURST_CHUNKS,
             _PACE_NS,
+            l2_prefetch_num_ctas(),
             ctypes.c_void_p(self.side.cuda_stream),
         )
         self.pending = True
@@ -442,13 +452,14 @@ def install_model_l2_prefetch_hooks(model: Any, parent_for_lm_head: Any = None) 
         state["built"] = True
         if n_Plans > 0:
             logger.info(
-                "[l2_prefetch] Installed %d SM121 paced bulk L2 prefetch windows across %d layers (WO=%d@%.0fMB, FFN=%.0fMB, NEXT=%.0fMB, max_tokens=%d).",
+                "[l2_prefetch] Installed %d SM121 paced bulk L2 prefetch windows across %d layers (WO=%d@%.0fMB, FFN=%.0fMB, NEXT=%.0fMB, ctas=%d, max_tokens=%d).",
                 n_Plans,
                 len(ordered_layers),
                 n_wo_plans,
                 wo_budget / 1e6,
                 ffn_budget / 1e6,
                 next_budget / 1e6,
+                l2_prefetch_num_ctas(),
                 l2_prefetch_max_tokens(),
             )
 
@@ -485,6 +496,7 @@ __all__ = [
     "is_l2_prefetch_enabled",
     "join_all_l2_prefetch",
     "l2_prefetch_max_tokens",
+    "l2_prefetch_num_ctas",
     "load_l2pf_lib",
     "take_budget",
     "tensor_segment",

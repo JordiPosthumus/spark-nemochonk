@@ -17,8 +17,16 @@
 //   2. `fused_roce_wideresidual_consumer_kernel` (`M` CTAs, `704` threads = `22` warps
 //      at `__launch_bounds__(704, 2)` -> `96` resident CTAs across `48` SMs for
 //      `H = 5632`) preloads cold `[M, 3 * H]` FP32 `residual_streams`, `gamma1`,
-//      `gamma2`, `extra_update`, and static stream logits BEFORE `griddepcontrol.wait`
+//      `gamma2`, `extra_update`, and dynamic stream logits BEFORE `griddepcontrol.wait`
 //      so DRAM reads overlap with the `~18 us` ConnectX-7 200 GbE RDMA wire flight.
+// - SM121 PDL Coherent Global Load Invariant (Credit: Christopher Owen,
+//   `2026-12-28-early-constant-reads`): CUDA's PTX memory model does NOT invalidate
+//   the non-coherent constant/RO cache (`LDG.E.CONSTANT` / `ld.global.nc`) at
+//   `griddepcontrol.wait`. Every dynamic buffer read before or across `pdl_wait()`
+//   (`streams_in`, `extra_update`, `write_logit`, `retention_logit`, `read_logit1`,
+//   `read_logit2`, and `update`) therefore omits `__restrict__` and issues explicit
+//   coherent `ld.global.*` inline PTX so 92-sublayer in-place CUDA-Graph replays never
+//   observe stale constant-cache lines.
 //
 // Build:
 //   nvcc -O3 -arch=sm_121 -std=c++17 -shared -Xcompiler -fPIC -cudart shared \
@@ -26,6 +34,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cuda_runtime.h>
 
 namespace {
@@ -115,13 +124,88 @@ __device__ __forceinline__ void roce_trap() {
 
 __device__ __forceinline__ roce_pack roce_ld_global_pack(const void* src) {
     roce_pack p;
+#ifdef __CUDA_ARCH__
     asm volatile(
         "ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
         : "=r"(p.w[0]), "=r"(p.w[1]), "=r"(p.w[2]), "=r"(p.w[3])
         : "l"(src)
         : "memory"
     );
+#else
+    std::memcpy(&p, src, sizeof(roce_pack));
+#endif
     return p;
+}
+
+__device__ __forceinline__ float roce_ld_global_coherent_f32(const float* src) {
+#ifdef __CUDA_ARCH__
+    float v;
+    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(src) : "memory");
+    return v;
+#else
+    float v;
+    std::memcpy(&v, src, sizeof(float));
+    return v;
+#endif
+}
+
+__device__ __forceinline__ float4 roce_ld_global_coherent_f32x4(const float* src) {
+#ifdef __CUDA_ARCH__
+    if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+        float4 v;
+        asm volatile(
+            "ld.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+            : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+            : "l"(src)
+            : "memory"
+        );
+        return v;
+    }
+    return make_float4(
+        roce_ld_global_coherent_f32(src + 0),
+        roce_ld_global_coherent_f32(src + 1),
+        roce_ld_global_coherent_f32(src + 2),
+        roce_ld_global_coherent_f32(src + 3)
+    );
+#else
+    float4 v;
+    std::memcpy(&v, src, sizeof(float4));
+    return v;
+#endif
+}
+
+__device__ __forceinline__ void roce_st_global_coherent_f32(float* dst, float v) {
+#ifdef __CUDA_ARCH__
+    asm volatile("st.global.f32 [%0], %1;" :: "l"(dst), "f"(v) : "memory");
+#else
+    std::memcpy(dst, &v, sizeof(float));
+#endif
+}
+
+__device__ __forceinline__ void roce_st_global_coherent_f32x4(
+    float* dst,
+    float x,
+    float y,
+    float z,
+    float w
+) {
+#ifdef __CUDA_ARCH__
+    if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+        asm volatile(
+            "st.global.v4.f32 [%0], {%1, %2, %3, %4};"
+            :: "l"(dst), "f"(x), "f"(y), "f"(z), "f"(w)
+            : "memory"
+        );
+        return;
+    }
+    roce_st_global_coherent_f32(dst + 0, x);
+    roce_st_global_coherent_f32(dst + 1, y);
+    roce_st_global_coherent_f32(dst + 2, z);
+    roce_st_global_coherent_f32(dst + 3, w);
+#else
+    const float4 v = make_float4(x, y, z, w);
+    std::memcpy(dst, &v, sizeof(float4));
+#endif
 }
 
 __device__ __forceinline__ roce_pack roce_ld_relaxed_sys_pack(const void* src) {
@@ -466,8 +550,8 @@ __device__ __forceinline__ float sigmoid_exact_f32(float z) {
 // Kernel 1 (Primary PDL Producer): 1-wave (`<= 48` CTAs) staging into `send[seq & 1]` + doorbell.
 __global__ __launch_bounds__(256, 4)
 void roce_stage_doorbell_producer_kernel(
-    const uint8_t* __restrict__ update_bytes,
-    int32_t* __restrict__ counters,
+    const uint8_t* update_bytes,
+    int32_t* counters,
     uint64_t region_base,
     int64_t send_off,
     int64_t ctrl_off,
@@ -508,7 +592,7 @@ void roce_stage_doorbell_producer_kernel(
 template <bool HAS_EXTRA, bool READ2>
 __global__ __launch_bounds__(704, 2)
 void fused_roce_wideresidual_h5632_consumer_kernel(
-    int32_t* __restrict__ counters,
+    int32_t* counters,
     uint64_t region_base,
     int64_t recv_off,
     int64_t flag_off,
@@ -528,22 +612,22 @@ void fused_roce_wideresidual_h5632_consumer_kernel(
     int slots,
     int flag_stride,
     uint32_t nbytes,
-    const float* __restrict__ streams_in,
-    const uint8_t* __restrict__ extra_update_bytes,
-    const float* __restrict__ write_logit,
-    const float* __restrict__ retention_logit,
+    const float* streams_in,
+    const uint8_t* extra_update_bytes,
+    const float* write_logit,
+    const float* retention_logit,
     float max_forget,
-    const float* __restrict__ read_logit1,
-    const uint8_t* __restrict__ weight1_bytes,
+    const float* read_logit1,
+    const uint8_t* weight1_bytes,
     float eps1,
     int store_normed1,
-    const float* __restrict__ read_logit2,
-    const uint8_t* __restrict__ weight2_bytes,
+    const float* read_logit2,
+    const uint8_t* weight2_bytes,
     float eps2,
     int store_normed2,
-    float* __restrict__ new_streams_out,
-    uint8_t* __restrict__ norm_out1_bytes,
-    uint8_t* __restrict__ norm_out2_bytes
+    float* new_streams_out,
+    uint8_t* norm_out1_bytes,
+    uint8_t* norm_out2_bytes
 ) {
     constexpr int kHidden = 5632;
     constexpr int kWarps = 22;
@@ -562,18 +646,19 @@ void fused_roce_wideresidual_h5632_consumer_kernel(
 
     // -----------------------------------------------------------------------
     // Phase 0 (PDL Overlap Window): Preload cold FP32 `residual_streams`,
-    // `RMSNorm` weights, `extra_update`, and static stream logits into registers
-    // BEFORE `pdl_wait()` while staging + ConnectX-7 RDMA runs on the wire.
+    // `RMSNorm` weights, `extra_update`, and dynamic stream logits into registers
+    // BEFORE `pdl_wait()` using explicit coherent `ld.global` PTX so `nvcc -O3`
+    // never emits stale `LDG.E.CONSTANT` (`ld.global.nc`) across PDL boundaries.
     // -----------------------------------------------------------------------
     if (tid < 3) {
-        const float wl = write_logit[tid];
-        const float rl = retention_logit[tid];
-        const float rd1 = read_logit1[tid];
+        const float wl = roce_ld_global_coherent_f32(write_logit + tid);
+        const float rl = roce_ld_global_coherent_f32(retention_logit + tid);
+        const float rd1 = roce_ld_global_coherent_f32(read_logit1 + tid);
         sm_coeff[0 + tid] = __fmul_rn(sigmoid_exact_f32(wl), 2.0f);
         sm_coeff[3 + tid] = __fmaf_rn(sigmoid_exact_f32(-rl), -max_forget, 1.0f);
         sm_coeff[6 + tid] = sigmoid_exact_f32(rd1);
         if constexpr (READ2) {
-            sm_coeff[9 + tid] = sigmoid_exact_f32(read_logit2[tid]);
+            sm_coeff[9 + tid] = sigmoid_exact_f32(roce_ld_global_coherent_f32(read_logit2 + tid));
         }
     }
 
@@ -592,12 +677,12 @@ void fused_roce_wideresidual_h5632_consumer_kernel(
         const int64_t base0 = (static_cast<int64_t>(token) * 3ll + 0ll) * kHidden + col;
         const int64_t base1 = (static_cast<int64_t>(token) * 3ll + 1ll) * kHidden + col;
         const int64_t base2 = (static_cast<int64_t>(token) * 3ll + 2ll) * kHidden + col;
-        const float4 a0 = *reinterpret_cast<const float4*>(streams_in + base0);
-        const float4 b0 = *reinterpret_cast<const float4*>(streams_in + base0 + 4);
-        const float4 a1 = *reinterpret_cast<const float4*>(streams_in + base1);
-        const float4 b1 = *reinterpret_cast<const float4*>(streams_in + base1 + 4);
-        const float4 a2 = *reinterpret_cast<const float4*>(streams_in + base2);
-        const float4 b2 = *reinterpret_cast<const float4*>(streams_in + base2 + 4);
+        const float4 a0 = roce_ld_global_coherent_f32x4(streams_in + base0);
+        const float4 b0 = roce_ld_global_coherent_f32x4(streams_in + base0 + 4);
+        const float4 a1 = roce_ld_global_coherent_f32x4(streams_in + base1);
+        const float4 b1 = roce_ld_global_coherent_f32x4(streams_in + base1 + 4);
+        const float4 a2 = roce_ld_global_coherent_f32x4(streams_in + base2);
+        const float4 b2 = roce_ld_global_coherent_f32x4(streams_in + base2 + 4);
         s0[0] = a0.x; s0[1] = a0.y; s0[2] = a0.z; s0[3] = a0.w;
         s0[4] = b0.x; s0[5] = b0.y; s0[6] = b0.z; s0[7] = b0.w;
         s1[0] = a1.x; s1[1] = a1.y; s1[2] = a1.z; s1[3] = a1.w;
@@ -701,17 +786,17 @@ void fused_roce_wideresidual_h5632_consumer_kernel(
         }
     }
 
-    // Store updated FP32 residual streams via 128-bit `float4` stores.
+    // Store updated FP32 residual streams via coherent 128-bit `st.global.v4.f32` stores.
     {
         const int64_t base0 = (static_cast<int64_t>(token) * 3ll + 0ll) * kHidden + col;
         const int64_t base1 = (static_cast<int64_t>(token) * 3ll + 1ll) * kHidden + col;
         const int64_t base2 = (static_cast<int64_t>(token) * 3ll + 2ll) * kHidden + col;
-        *reinterpret_cast<float4*>(new_streams_out + base0)     = make_float4(s0[0], s0[1], s0[2], s0[3]);
-        *reinterpret_cast<float4*>(new_streams_out + base0 + 4) = make_float4(s0[4], s0[5], s0[6], s0[7]);
-        *reinterpret_cast<float4*>(new_streams_out + base1)     = make_float4(s1[0], s1[1], s1[2], s1[3]);
-        *reinterpret_cast<float4*>(new_streams_out + base1 + 4) = make_float4(s1[4], s1[5], s1[6], s1[7]);
-        *reinterpret_cast<float4*>(new_streams_out + base2)     = make_float4(s2[0], s2[1], s2[2], s2[3]);
-        *reinterpret_cast<float4*>(new_streams_out + base2 + 4) = make_float4(s2[4], s2[5], s2[6], s2[7]);
+        roce_st_global_coherent_f32x4(new_streams_out + base0,     s0[0], s0[1], s0[2], s0[3]);
+        roce_st_global_coherent_f32x4(new_streams_out + base0 + 4, s0[4], s0[5], s0[6], s0[7]);
+        roce_st_global_coherent_f32x4(new_streams_out + base1,     s1[0], s1[1], s1[2], s1[3]);
+        roce_st_global_coherent_f32x4(new_streams_out + base1 + 4, s1[4], s1[5], s1[6], s1[7]);
+        roce_st_global_coherent_f32x4(new_streams_out + base2,     s2[0], s2[1], s2[2], s2[3]);
+        roce_st_global_coherent_f32x4(new_streams_out + base2 + 4, s2[4], s2[5], s2[6], s2[7]);
     }
 
     // -----------------------------------------------------------------------
@@ -797,7 +882,7 @@ void fused_roce_wideresidual_h5632_consumer_kernel(
 // Kernel 2B (General H % 8 == 0, H <= 8192 Consumer: 256 threads = 8 warps, <= 4 trips).
 __global__ __launch_bounds__(256, 2)
 void fused_roce_wideresidual_general_consumer_kernel(
-    int32_t* __restrict__ counters,
+    int32_t* counters,
     uint64_t region_base,
     int64_t recv_off,
     int64_t flag_off,
@@ -817,23 +902,23 @@ void fused_roce_wideresidual_general_consumer_kernel(
     int slots,
     int flag_stride,
     uint32_t nbytes,
-    const float* __restrict__ streams_in,
-    const uint8_t* __restrict__ extra_update_bytes,
-    const float* __restrict__ write_logit,
-    const float* __restrict__ retention_logit,
+    const float* streams_in,
+    const uint8_t* extra_update_bytes,
+    const float* write_logit,
+    const float* retention_logit,
     float max_forget,
-    const float* __restrict__ read_logit1,
-    const uint8_t* __restrict__ weight1_bytes,
+    const float* read_logit1,
+    const uint8_t* weight1_bytes,
     float eps1,
     int store_normed1,
-    const float* __restrict__ read_logit2,
-    const uint8_t* __restrict__ weight2_bytes,
+    const float* read_logit2,
+    const uint8_t* weight2_bytes,
     float eps2,
     int read2,
     int store_normed2,
-    float* __restrict__ new_streams_out,
-    uint8_t* __restrict__ norm_out1_bytes,
-    uint8_t* __restrict__ norm_out2_bytes,
+    float* new_streams_out,
+    uint8_t* norm_out1_bytes,
+    uint8_t* norm_out2_bytes,
     int H
 ) {
     const int tid = threadIdx.x;
@@ -849,13 +934,15 @@ void fused_roce_wideresidual_general_consumer_kernel(
     __shared__ float sm_inv_rms[2];
 
     if (tid < 3) {
-        const float wl = write_logit[tid];
-        const float rl = retention_logit[tid];
-        const float rd1 = read_logit1[tid];
+        const float wl = roce_ld_global_coherent_f32(write_logit + tid);
+        const float rl = roce_ld_global_coherent_f32(retention_logit + tid);
+        const float rd1 = roce_ld_global_coherent_f32(read_logit1 + tid);
         sm_coeff[0 + tid] = __fmul_rn(sigmoid_exact_f32(wl), 2.0f);
         sm_coeff[3 + tid] = __fmaf_rn(sigmoid_exact_f32(-rl), -max_forget, 1.0f);
         sm_coeff[6 + tid] = sigmoid_exact_f32(rd1);
-        sm_coeff[9 + tid] = (read2 != 0 && read_logit2 != nullptr) ? sigmoid_exact_f32(read_logit2[tid]) : 0.0f;
+        sm_coeff[9 + tid] = (read2 != 0 && read_logit2 != nullptr)
+            ? sigmoid_exact_f32(roce_ld_global_coherent_f32(read_logit2 + tid))
+            : 0.0f;
     }
 
     pdl_wait();
@@ -924,13 +1011,22 @@ void fused_roce_wideresidual_general_consumer_kernel(
         const int64_t base0 = (static_cast<int64_t>(token) * 3ll + 0ll) * H + col;
         const int64_t base1 = (static_cast<int64_t>(token) * 3ll + 1ll) * H + col;
         const int64_t base2 = (static_cast<int64_t>(token) * 3ll + 2ll) * H + col;
+        const float4 s0_lo = roce_ld_global_coherent_f32x4(streams_in + base0);
+        const float4 s0_hi = roce_ld_global_coherent_f32x4(streams_in + base0 + 4);
+        const float4 s1_lo = roce_ld_global_coherent_f32x4(streams_in + base1);
+        const float4 s1_hi = roce_ld_global_coherent_f32x4(streams_in + base1 + 4);
+        const float4 s2_lo = roce_ld_global_coherent_f32x4(streams_in + base2);
+        const float4 s2_hi = roce_ld_global_coherent_f32x4(streams_in + base2 + 4);
+        const float s0_in[8] = {s0_lo.x, s0_lo.y, s0_lo.z, s0_lo.w, s0_hi.x, s0_hi.y, s0_hi.z, s0_hi.w};
+        const float s1_in[8] = {s1_lo.x, s1_lo.y, s1_lo.z, s1_lo.w, s1_hi.x, s1_hi.y, s1_hi.z, s1_hi.w};
+        const float s2_in[8] = {s2_lo.x, s2_lo.y, s2_lo.z, s2_lo.w, s2_hi.x, s2_hi.y, s2_hi.z, s2_hi.w};
         float ns0_arr[8], ns1_arr[8], ns2_arr[8];
 
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const float ns0 = __fmaf_rn(upd[i], w0, __fmul_rn(streams_in[base0 + i], r0));
-            const float ns1 = __fmaf_rn(upd[i], w1, __fmul_rn(streams_in[base1 + i], r1));
-            const float ns2 = __fmaf_rn(upd[i], w2, __fmul_rn(streams_in[base2 + i], r2));
+            const float ns0 = __fmaf_rn(upd[i], w0, __fmul_rn(s0_in[i], r0));
+            const float ns1 = __fmaf_rn(upd[i], w1, __fmul_rn(s1_in[i], r1));
+            const float ns2 = __fmaf_rn(upd[i], w2, __fmul_rn(s2_in[i], r2));
             ns0_arr[i] = ns0;
             ns1_arr[i] = ns1;
             ns2_arr[i] = ns2;
@@ -952,12 +1048,12 @@ void fused_roce_wideresidual_general_consumer_kernel(
             }
         }
 
-        *reinterpret_cast<float4*>(new_streams_out + base0)     = make_float4(ns0_arr[0], ns0_arr[1], ns0_arr[2], ns0_arr[3]);
-        *reinterpret_cast<float4*>(new_streams_out + base0 + 4) = make_float4(ns0_arr[4], ns0_arr[5], ns0_arr[6], ns0_arr[7]);
-        *reinterpret_cast<float4*>(new_streams_out + base1)     = make_float4(ns1_arr[0], ns1_arr[1], ns1_arr[2], ns1_arr[3]);
-        *reinterpret_cast<float4*>(new_streams_out + base1 + 4) = make_float4(ns1_arr[4], ns1_arr[5], ns1_arr[6], ns1_arr[7]);
-        *reinterpret_cast<float4*>(new_streams_out + base2)     = make_float4(ns2_arr[0], ns2_arr[1], ns2_arr[2], ns2_arr[3]);
-        *reinterpret_cast<float4*>(new_streams_out + base2 + 4) = make_float4(ns2_arr[4], ns2_arr[5], ns2_arr[6], ns2_arr[7]);
+        roce_st_global_coherent_f32x4(new_streams_out + base0,     ns0_arr[0], ns0_arr[1], ns0_arr[2], ns0_arr[3]);
+        roce_st_global_coherent_f32x4(new_streams_out + base0 + 4, ns0_arr[4], ns0_arr[5], ns0_arr[6], ns0_arr[7]);
+        roce_st_global_coherent_f32x4(new_streams_out + base1,     ns1_arr[0], ns1_arr[1], ns1_arr[2], ns1_arr[3]);
+        roce_st_global_coherent_f32x4(new_streams_out + base1 + 4, ns1_arr[4], ns1_arr[5], ns1_arr[6], ns1_arr[7]);
+        roce_st_global_coherent_f32x4(new_streams_out + base2,     ns2_arr[0], ns2_arr[1], ns2_arr[2], ns2_arr[3]);
+        roce_st_global_coherent_f32x4(new_streams_out + base2 + 4, ns2_arr[4], ns2_arr[5], ns2_arr[6], ns2_arr[7]);
     }
 
     #pragma unroll

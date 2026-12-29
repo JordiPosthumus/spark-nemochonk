@@ -11,6 +11,13 @@
  *   with Python/CUDA weight copy & TP permutation).
  * - Optional dynamic cudaHostRegister pinning via dlopen("libcudart.so") so H2D
  *   copies use pinned DMA without retaining blocks in PyTorch CachingHostAllocator.
+ *   Mandatory `mlock()` BEFORE `cudaHostRegister()` and `munlock()` AFTER
+ *   `cudaHostUnregister()` prevents Linux 64 KiB-page anonymous VMA page-ageing
+ *   from triggering the GB10 R580 (`580.196.07`) `uvm_ats_faults.c:564` skipped
+ *   GPU TLB invalidation hazard (Credit: Christopher Owen,
+ *   `fix/2026-12-29-lock-bounce-rings` @ `29250b971`). If `mlock()` fails due to
+ *   `RLIMIT_MEMLOCK` outside `--cap-add=IPC_LOCK --ulimit=memlock=-1:-1`, emits a
+ *   warning and skips `cudaHostRegister` on that unlocked VMA.
  * - Immediate munmap cleanup on pool teardown -> 0 bytes retained in host heap.
  *
  * Build (Linux):
@@ -28,6 +35,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -47,6 +55,7 @@ typedef struct {
     int num_threads;
     size_t slot_cap;
     uint8_t* slots[2];
+    bool slots_locked[2];
     bool slots_pinned[2];
     uint8_t* hdr_scratch;
 
@@ -82,6 +91,21 @@ static size_t round_up_sz(size_t v, size_t a) {
 static void* alloc_anon_slab(size_t bytes) {
     void* p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return (p == MAP_FAILED) ? NULL : p;
+}
+
+static void dp_warn_mlock_once(size_t bytes, int err_no) {
+    static volatile int warned = 0;
+    if (__sync_bool_compare_and_swap(&warned, 0, 1)) {
+        fprintf(
+            stderr,
+            "[spark_nemochonk.direct_pread] WARNING: mlock(%zu bytes) failed (errno=%d: %s); "
+            "skipping cudaHostRegister on unlocked VMA to prevent GB10 R580 64K-page UVM ATS "
+            "stale-TLB corruption (run container with --cap-add=IPC_LOCK --ulimit=memlock=-1:-1).\n",
+            bytes,
+            err_no,
+            strerror(err_no)
+        );
+    }
 }
 
 static void drop_fadvise_range(int fd, int64_t offset, int64_t len) {
@@ -201,27 +225,39 @@ void* dp_pool_create(int num_threads, size_t slot_bytes, int try_pin_cuda) {
         return NULL;
     }
 
-#ifdef __linux__
     if (try_pin_cuda) {
+        const char* override_lib = getenv("SPARK_NEMOCHONK_CUDART_LIB");
+        if (override_lib && override_lib[0] != '\0') {
+            pool->cudart_handle = dlopen(override_lib, RTLD_LAZY | RTLD_LOCAL);
+        }
+#ifdef __linux__
         const char* libs[] = {"libcudart.so.13", "libcudart.so.12", "libcudart.so", NULL};
         for (int i = 0; libs[i] != NULL && pool->cudart_handle == NULL; ++i) {
             pool->cudart_handle = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
         }
+#endif
         if (pool->cudart_handle) {
             pool->fn_register = (cuda_host_register_fn)dlsym(pool->cudart_handle, "cudaHostRegister");
             pool->fn_unregister = (cuda_host_unregister_fn)dlsym(pool->cudart_handle, "cudaHostUnregister");
             if (pool->fn_register && pool->fn_unregister) {
                 for (int s = 0; s < 2; ++s) {
-                    if (pool->fn_register(pool->slots[s], pool->slot_cap, 0u) == 0) {
-                        pool->slots_pinned[s] = true;
+                    /* Lock pages into RAM BEFORE cudaHostRegister so Linux page ageing
+                     * never triggers GB10 R580 64K-page uvm_ats_faults.c:564 stale GPU TLBs. */
+                    if (mlock(pool->slots[s], pool->slot_cap) == 0) {
+                        pool->slots_locked[s] = true;
+                        if (pool->fn_register(pool->slots[s], pool->slot_cap, 0u) == 0) {
+                            pool->slots_pinned[s] = true;
+                        } else {
+                            (void)munlock(pool->slots[s], pool->slot_cap);
+                            pool->slots_locked[s] = false;
+                        }
+                    } else {
+                        dp_warn_mlock_once(pool->slot_cap, errno);
                     }
                 }
             }
         }
     }
-#else
-    (void)try_pin_cuda;
-#endif
 
     pthread_mutex_init(&pool->mtx, NULL);
     pthread_cond_init(&pool->cv_work, NULL);
@@ -242,7 +278,12 @@ void* dp_pool_create(int num_threads, size_t slot_bytes, int try_pin_cuda) {
             pthread_mutex_destroy(&pool->mtx);
             for (int s = 0; s < 2; ++s) {
                 if (pool->slots_pinned[s] && pool->fn_unregister) {
-                    pool->fn_unregister(pool->slots[s]);
+                    (void)pool->fn_unregister(pool->slots[s]);
+                    pool->slots_pinned[s] = false;
+                }
+                if (pool->slots_locked[s] && pool->slots[s]) {
+                    (void)munlock(pool->slots[s], pool->slot_cap);
+                    pool->slots_locked[s] = false;
                 }
                 munmap(pool->slots[s], pool->slot_cap);
             }
@@ -306,9 +347,15 @@ void dp_pool_destroy(void* pool_ptr) {
     for (int s = 0; s < 2; ++s) {
         if (pool->slots_pinned[s] && pool->fn_unregister) {
             (void)pool->fn_unregister(pool->slots[s]);
+            pool->slots_pinned[s] = false;
+        }
+        if (pool->slots_locked[s] && pool->slots[s]) {
+            (void)munlock(pool->slots[s], pool->slot_cap);
+            pool->slots_locked[s] = false;
         }
         if (pool->slots[s]) {
             munmap(pool->slots[s], pool->slot_cap);
+            pool->slots[s] = NULL;
         }
     }
     if (pool->hdr_scratch) {
@@ -327,6 +374,16 @@ void* dp_slot_ptr(void* pool_ptr, int slot_idx) {
 
 size_t dp_slot_capacity(void* pool_ptr) {
     return pool_ptr ? ((dp_pool_t*)pool_ptr)->slot_cap : 0;
+}
+
+int dp_slot_is_locked(void* pool_ptr, int slot_idx) {
+    if (!pool_ptr || (slot_idx != 0 && slot_idx != 1)) return 0;
+    return ((dp_pool_t*)pool_ptr)->slots_locked[slot_idx] ? 1 : 0;
+}
+
+int dp_slot_is_pinned(void* pool_ptr, int slot_idx) {
+    if (!pool_ptr || (slot_idx != 0 && slot_idx != 1)) return 0;
+    return ((dp_pool_t*)pool_ptr)->slots_pinned[slot_idx] ? 1 : 0;
 }
 
 void* dp_alloc_oversize(size_t bytes) {

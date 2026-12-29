@@ -27,9 +27,14 @@ component retains its original copyright and license:
   placement (extended here to 92 Mistral 5 Flash sublayers + MTP + weight-sharded
   30-layer Pixtral ViT), bit-exact packed BF16/BF12+CSR serving methodology, 0-ULP
   outward-rounded CERT=2 128-column group INT8 vocabulary survivor screening, SM121
-  cp.async.bulk.prefetch.L2 (L2::evict_last) burst-paced trunk weight prefetching
-  with cuCtxResetPersistingL2Cache() prefill demotion, and NCCL switchless-ring
-  patches 0002-0004.
+  cp.async.bulk.prefetch.L2 (L2::evict_last) 4-CTA strided burst-paced trunk weight
+  prefetching (`l2_prefetch_kernel.py` @ `489e71f58`) with
+  cuCtxResetPersistingL2Cache() prefill demotion, SM121 PDL coherent `ld.global`
+  memory-ordering invariant across `griddepcontrol.wait` boundaries
+  (`2026-12-28-early-constant-reads`), mandatory `mlock()` before
+  `cudaHostRegister()` / `munlock()` after `cudaHostUnregister()` on GB10 R580 64 KiB
+  page kernels (`fix/2026-12-29-lock-bounce-rings` @ `29250b971`), and NCCL
+  switchless-ring patches 0002-0004.
 
 - christopherowen/dgx-spark-networking ("sparknet", Apache-2.0, Copyright 2026 Christopher Owen)
   https://github.com/christopherowen/dgx-spark-networking
