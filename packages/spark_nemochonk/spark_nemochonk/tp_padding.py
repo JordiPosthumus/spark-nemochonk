@@ -483,6 +483,17 @@ def apply_tp_padding_to_vllm_config(vllm_config: Any) -> NemoChonkTPGeometry | N
 
     # Propagate identical TP padding to the sequential MTP draft config.
     spec_cfg = getattr(vllm_config, "speculative_config", None)
+    if (
+        spec_cfg is not None
+        and os.environ.get("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "0") == "1"
+        and getattr(spec_cfg, "draft_lm_head_quantization", None) is not None
+    ):
+        logger.info(
+            "Spark NemoChonk MTP: VLLM_NEMOCHONK_MTP_SHARED_CERT2=1 clearing "
+            "draft_lm_head_quantization (%r -> None) for zero-copy BF12+CSR + CERT=2 sharing.",
+            spec_cfg.draft_lm_head_quantization,
+        )
+        spec_cfg.draft_lm_head_quantization = None
     draft_mc = getattr(spec_cfg, "draft_model_config", None) if spec_cfg is not None else None
     if draft_mc is not None:
         draft_tp = int(

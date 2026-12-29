@@ -80,6 +80,10 @@ RUN set -eux; \
       -Xcompiler -fPIC -cudart shared \
       /workspace/spark_nemochonk/spark_nemochonk/csrc/l2_prefetch.cu \
       -o /opt/spark-nemochonk/libl2_prefetch.so; \
+    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121 -std=c++17 -shared \
+      -Xcompiler -fPIC -cudart shared \
+      /workspace/spark_nemochonk/spark_nemochonk/csrc/fused_roce_wideresidual.cu \
+      -o /opt/spark-nemochonk/libfused_roce_wideresidual.so; \
     cc -O3 -std=c11 -Wall -Wextra -shared -fPIC -pthread -D_GNU_SOURCE \
       /workspace/spark_nemochonk/spark_nemochonk/csrc/direct_pread.c \
       -ldl -o /opt/spark-nemochonk/libdirect_pread.so
@@ -103,7 +107,7 @@ ARG TILELANG_REVISION=640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1
 ARG SPARKNET_REVISION=6838c9b796f3ad38044fdf71eb7baf6b8021b04f
 ARG SPARKNET_TREE=252987a9963576dc3f83dd6deb49fadb2b75361b
 ARG B12X_REVISION=84fa0d61
-ARG SPARK_NEMOCHONK_VERSION=0.1.2
+ARG SPARK_NEMOCHONK_VERSION=0.1.3
 
 LABEL org.opencontainers.image.source="https://github.com/JordiPosthumus/spark-nemochonk" \
       org.opencontainers.image.revision="${DEPLOYMENT_COMMIT}" \
@@ -141,7 +145,7 @@ RUN set -eux; \
     python3 -m compileall -q "$S/b12x" "$S/flashinfer/experimental/b12x" >/dev/null; \
     rm -rf /tmp/b12x-vendor
 
-# 3. Apply the ordered 20-patch lossless vLLM patch series (`patches/vllm/series`).
+# 3. Apply the ordered lossless vLLM patch series (`patches/vllm/series`).
 COPY patches/vllm /tmp/vllm-patches
 RUN set -eux; \
     S=$(python3 -c 'from pathlib import Path; import vllm; print(Path(vllm.__file__).parent.parent)'); \
@@ -165,6 +169,7 @@ RUN set -eux; \
 COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libzskip.so /opt/spark-nemochonk/libzskip.so
 COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libcert2_lmhead.so /opt/spark-nemochonk/libcert2_lmhead.so
 COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libl2_prefetch.so /opt/spark-nemochonk/libl2_prefetch.so
+COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libfused_roce_wideresidual.so /opt/spark-nemochonk/libfused_roce_wideresidual.so
 COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libdirect_pread.so /opt/spark-nemochonk/libdirect_pread.so
 RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/tilelang-wheels \
     --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/sparknet-wheels \
@@ -201,7 +206,13 @@ assert hashlib.sha256(Path(nccl).read_bytes()).hexdigest() == built_sha, "NCCL d
 
 assert metadata.version("spark-nemochonk-runtime") == os.environ["SPARK_NEMOCHONK_VERSION"]
 import spark_nemochonk
-from spark_nemochonk import cert2_lmhead, direct_io, l2_prefetch, roce_guard
+from spark_nemochonk import (
+    cert2_lmhead,
+    direct_io,
+    fused_roce_wideresidual,
+    l2_prefetch,
+    roce_guard,
+)
 from spark_nemochonk.tp_padding import compute_tp_geometry, compute_vit_tp_geometry
 from spark_nemochonk.bf12_lossless import is_eligible_bf12_shape
 
@@ -211,10 +222,13 @@ for shard_n in (7168, 3584, 2560, 1792, 1536, 1280, 1024):
     assert zskip.zs_supported_n(shard_n) == 1, f"libzskip missing shard N={shard_n}"
 
 cert2 = ctypes.CDLL("/opt/spark-nemochonk/libcert2_lmhead.so")
-assert cert2.cert2_abi_version() == 1, "libcert2_lmhead ABI mismatch"
+assert cert2.cert2_abi_version() == 2, "libcert2_lmhead ABI mismatch"
 
 l2pf = ctypes.CDLL("/opt/spark-nemochonk/libl2_prefetch.so")
 assert l2pf.l2pf_abi_version() == 1, "libl2_prefetch ABI mismatch"
+
+frwr = ctypes.CDLL("/opt/spark-nemochonk/libfused_roce_wideresidual.so")
+assert frwr.frwr_abi_version() == 1, "libfused_roce_wideresidual ABI mismatch"
 
 dpread = ctypes.CDLL("/opt/spark-nemochonk/libdirect_pread.so")
 assert dpread.dp_abi_version() == 1, "libdirect_pread ABI mismatch"
@@ -223,5 +237,5 @@ from sparknet.oneshot._proxy import load as load_sparknet_proxy
 abi = load_sparknet_proxy().roce_abi_version()
 assert abi >= 10, f"expected sparknet v0.9.4+ proxy ABI >= 10, got {abi}"
 print("sparknet RoCE proxy ABI:", abi)
-print("spark-nemochonk 0.1.2 runtime image verification passed")
+print("spark-nemochonk 0.1.3 runtime image verification passed")
 PY

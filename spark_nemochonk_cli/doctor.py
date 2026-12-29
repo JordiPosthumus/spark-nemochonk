@@ -151,6 +151,10 @@ def offline_problems(
         errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/zero_skip.cu")
     if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/cert2_lmhead.cu").is_file():
         errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/cert2_lmhead.cu")
+    if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/l2_prefetch.cu").is_file():
+        errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/l2_prefetch.cu")
+    if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/fused_roce_wideresidual.cu").is_file():
+        errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/fused_roce_wideresidual.cu")
     if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/direct_pread.c").is_file():
         errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/direct_pread.c")
     if not (ROOT / "docker/Dockerfile").is_file():

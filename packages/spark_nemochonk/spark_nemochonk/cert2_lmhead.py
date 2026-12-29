@@ -57,10 +57,17 @@ class Cert2SamplingContext:
 _ACTIVE_CERT2_CTX: contextvars.ContextVar[Cert2SamplingContext | None] = (
     contextvars.ContextVar("spark_nemochonk_cert2_ctx", default=None)
 )
+_IN_RUNNER_SAMPLE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "spark_nemochonk_in_runner_sample", default=False
+)
 
 
 def is_cert2_lmhead_enabled() -> bool:
     return os.environ.get("VLLM_NEMOCHONK_LM_HEAD_CERT2", "1") == "1"
+
+
+def is_mtp_shared_cert2_enabled() -> bool:
+    return os.environ.get("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "0") == "1"
 
 
 def is_free_bf16_lmhead_enabled() -> bool:
@@ -98,7 +105,7 @@ def load_cert2_lib() -> ctypes.CDLL | None:
         lib = ctypes.CDLL(path)
         lib.cert2_abi_version.argtypes = []
         lib.cert2_abi_version.restype = ctypes.c_int
-        if lib.cert2_abi_version() != 1:
+        if lib.cert2_abi_version() != 2:
             logger.warning("Unexpected libcert2_lmhead ABI version in %s", path)
             return None
 
@@ -122,6 +129,12 @@ def load_cert2_lib() -> ctypes.CDLL | None:
 
         lib.cert2_scatter_survivors.argtypes = [vp, vp, ci, ci, ci, ci, vp]
         lib.cert2_scatter_survivors.restype = ci
+
+        lib.cert2_scatter_survivors_checked.argtypes = [vp, vp, vp, ci, ci, ci, ci, vp]
+        lib.cert2_scatter_survivors_checked.restype = ci
+
+        lib.cert2_packet_argmax.argtypes = [vp, vp, vp, vp, ci, ci, ci, ci, vp]
+        lib.cert2_packet_argmax.restype = ci
 
         _CERT2_LIB = lib
         return lib
@@ -151,6 +164,14 @@ class Cert2PackedHead:
     local_lb_max: Any = None
     survivor_rows: Any = None
     packet_buf: Any = None
+    argmax_buf: Any = None
+    max_logit_buf: Any = None
+    overflow_gpu: Any = None
+    overflow_cpu: Any = None
+    overflow_event: Any = None
+    greedy_idx_gpu: Any = None
+    greedy_temp_gpu: Any = None
+    greedy_minp_gpu: Any = None
 
     def ensure_workspace(self, m: int, s_cap: int, device: Any) -> None:
         need_m = max(int(m), self.ws_m_cap)
@@ -162,6 +183,8 @@ class Cert2PackedHead:
             and int(self.survivor_rows.shape[0]) >= m * s_cap
             and self.packet_buf is not None
             and int(self.packet_buf.numel()) >= pkt_words
+            and self.argmax_buf is not None
+            and self.overflow_gpu is not None
         ):
             return
         cap = max(need_m, 16)
@@ -177,6 +200,14 @@ class Cert2PackedHead:
         self.packet_buf = torch.empty(
             (1, 1 + cap + cap * s_cap), dtype=torch.int64, device=device
         )
+        self.argmax_buf = torch.empty((cap,), dtype=torch.int64, device=device)
+        self.max_logit_buf = torch.empty((cap,), dtype=torch.float32, device=device)
+        self.overflow_gpu = torch.empty((1,), dtype=torch.int32, device=device)
+        self.overflow_cpu = torch.empty((1,), dtype=torch.int32, pin_memory=True)
+        self.overflow_event = torch.cuda.Event(enable_timing=False)
+        self.greedy_idx_gpu = torch.zeros((cap,), dtype=torch.int64, device=device)
+        self.greedy_temp_gpu = torch.zeros((1,), dtype=torch.float32, device=device)
+        self.greedy_minp_gpu = torch.zeros((1,), dtype=torch.float32, device=device)
         self.ws_m_cap = cap
 
 
@@ -285,7 +316,7 @@ def try_cert2_screened_get_logits(
         if getattr(logits_processor, "head_dtype", None) is None
         else logits_processor.head_dtype
     )
-    if out_dtype != torch.float32:
+    if out_dtype not in (torch.float32, torch.bfloat16):
         return None
     if hidden_states.dtype != torch.bfloat16 or not hidden_states.is_cuda:
         return None
@@ -392,25 +423,26 @@ def try_cert2_screened_get_logits(
     if err != 0:
         raise RuntimeError(f"cert2_compact_and_eval_bf12 failed with CUDA error {err}")
 
-    # Stage D: compact SparkNet one-shot RDMA all_gather (<256 KiB) + scatter.
+    # Stage D: compact SparkNet one-shot RDMA all_gather (<256 KiB) + device-checked scatter.
+    # Enqueue `-inf` fill + `cert2_scatter_survivors_checked` BEFORE reading the 4-byte
+    # pinned overflow flag via event sync: eliminates `aten::ne` + `aten::any` kernels and
+    # keeps the GPU saturated across scatter in the >99.9% zero-overflow case while
+    # deterministically falling back (`return None` -> `bf12_csr_gemv`) if any rank overflowed.
     gathered_pkt = (
         tensor_model_parallel_all_gather(local_pkt, dim=0)
         if tp_size > 1
         else local_pkt
     )
-    if bool((gathered_pkt[:, 0] != 0).any().item()):
-        # Rank-symmetric overflow (> s_cap survivors on at least one shard): fall back cleanly.
-        return None
-
     logits_out = torch.full(
         (m, org_vocab_size),
         -float("inf"),
         dtype=torch.float32,
         device=dev,
     )
-    err = lib.cert2_scatter_survivors(
+    err = lib.cert2_scatter_survivors_checked(
         ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
         ctypes.c_void_p(logits_out.data_ptr()),
+        ctypes.c_void_p(cert2_w.overflow_gpu.data_ptr()),
         tp_size,
         m,
         org_vocab_size,
@@ -418,8 +450,158 @@ def try_cert2_screened_get_logits(
         st,
     )
     if err != 0:
-        raise RuntimeError(f"cert2_scatter_survivors failed with CUDA error {err}")
-    return logits_out.reshape(*hidden_states.shape[:-1], org_vocab_size)
+        raise RuntimeError(
+            f"cert2_scatter_survivors_checked failed with CUDA error {err}"
+        )
+    cur_stream = torch.cuda.current_stream(dev)
+    cert2_w.overflow_cpu.copy_(cert2_w.overflow_gpu, non_blocking=True)
+    cert2_w.overflow_event.record(cur_stream)
+    cert2_w.overflow_event.synchronize()
+    if int(cert2_w.overflow_cpu[0]) != 0:
+        # Rank-symmetric overflow (> s_cap survivors on at least one shard): fall back cleanly.
+        return None
+
+    out = logits_out.reshape(*hidden_states.shape[:-1], org_vocab_size)
+    return out.to(out_dtype) if out_dtype != torch.float32 else out
+
+
+def try_cert2_get_top_tokens(
+    logits_processor: Any,
+    lm_head: Any,
+    hidden_states: Any,
+    embedding_bias: Any = None,
+) -> Any | None:
+    """Run 0-ULP `CERT=2` INT8 screen + survivor `BF12+CSR` + pure-GPU `cert2_packet_argmax`.
+
+    Eliminates both the full-shard `87,424 x 5,632` `bf12_csr_gemv` AND the `4.2 MiB`
+    `[M, 262144]` `-inf` scatter on `get_top_tokens` / greedy `T=0` steps, with 100%
+    deterministic fallback to `LogitsProcessor.get_top_tokens` if any shard overflows.
+    """
+    if embedding_bias is not None or not is_cert2_lmhead_enabled():
+        return None
+    if _IN_RUNNER_SAMPLE.get() and _ACTIVE_CERT2_CTX.get() is None:
+        return None
+    if (
+        getattr(logits_processor, "soft_cap", None) is not None
+        or float(getattr(logits_processor, "scale", 1.0)) <= 0.0
+    ):
+        return None
+    if torch is None or hidden_states.dtype != torch.bfloat16 or not hidden_states.is_cuda:
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+
+    flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+    m = int(flat.shape[0])
+    if m <= 0 or m > cert2_max_rows():
+        return None
+
+    bf12_w = getattr(lm_head, "_bf12_csr_weight", None)
+    cert2_w: Cert2PackedHead | None = getattr(lm_head, "_cert2_packed_head", None)
+    lib = load_cert2_lib()
+    if bf12_w is None or cert2_w is None or lib is None:
+        return None
+
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    dev = flat.device
+    flat_c = flat.contiguous()
+    s_cap = cert2_survivor_cap()
+    cert2_w.ensure_workspace(m, s_cap, dev)
+
+    org_vocab_size = int(logits_processor.org_vocab_size)
+    shard_indices = getattr(lm_head, "shard_indices", None)
+    vocab_start = int(getattr(shard_indices, "org_vocab_start_index", 0))
+    n_valid = valid_vocab_rows_on_shard(lm_head, org_vocab_size, cert2_w.n)
+    tp_size = int(getattr(lm_head, "tp_size", 1))
+    cur_stream = torch.cuda.current_stream(dev)
+    st = ctypes.c_void_p(cur_stream.cuda_stream)
+
+    err = lib.cert2_quant_act_and_screen(
+        ctypes.c_void_p(flat_c.data_ptr()),
+        ctypes.c_void_p(cert2_w.q_w.data_ptr()),
+        ctypes.c_void_p(cert2_w.s_w.data_ptr()),
+        ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
+        ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
+        ctypes.c_void_p(cert2_w.q_x.data_ptr()),
+        ctypes.c_void_p(cert2_w.s_x.data_ptr()),
+        ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
+        ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
+        ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+        ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
+        m,
+        cert2_w.n,
+        n_valid,
+        cert2_w.k,
+        st,
+    )
+    if err != 0:
+        raise RuntimeError(f"cert2_quant_act_and_screen failed with CUDA error {err}")
+
+    local_lb = cert2_w.local_lb_max[:m]
+    if tp_size > 1:
+        gathered_lb = tensor_model_parallel_all_gather(local_lb.unsqueeze(0), dim=0)
+        global_lb_star = gathered_lb.max(dim=0).values
+    else:
+        global_lb_star = local_lb
+
+    pkt_words = 1 + m + m * s_cap
+    local_pkt = cert2_w.packet_buf[:, :pkt_words]
+    lut0, lut1, lut2, lut3 = bf12_w.lut_u32
+
+    err = lib.cert2_compact_and_eval_bf12(
+        ctypes.c_void_p(flat_c.data_ptr()),
+        ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+        ctypes.c_void_p(global_lb_star.data_ptr()),
+        ctypes.c_void_p(cert2_w.greedy_idx_gpu.data_ptr()),
+        ctypes.c_void_p(cert2_w.greedy_temp_gpu.data_ptr()),
+        ctypes.c_void_p(cert2_w.greedy_minp_gpu.data_ptr()),
+        ctypes.c_void_p(cert2_w.survivor_rows.data_ptr()),
+        ctypes.c_void_p(bf12_w.packed_dense.data_ptr()),
+        ctypes.c_void_p(bf12_w.csr_row_ptr.data_ptr()),
+        ctypes.c_void_p(bf12_w.csr_col_val.data_ptr()),
+        lut0,
+        lut1,
+        lut2,
+        lut3,
+        ctypes.c_void_p(local_pkt.data_ptr()),
+        m,
+        cert2_w.n,
+        n_valid,
+        cert2_w.k,
+        vocab_start,
+        s_cap,
+        1,
+        st,
+    )
+    if err != 0:
+        raise RuntimeError(f"cert2_compact_and_eval_bf12 failed with CUDA error {err}")
+
+    gathered_pkt = (
+        tensor_model_parallel_all_gather(local_pkt, dim=0)
+        if tp_size > 1
+        else local_pkt
+    )
+    err = lib.cert2_packet_argmax(
+        ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
+        ctypes.c_void_p(cert2_w.argmax_buf.data_ptr()),
+        ctypes.c_void_p(cert2_w.max_logit_buf.data_ptr()),
+        ctypes.c_void_p(cert2_w.overflow_gpu.data_ptr()),
+        tp_size,
+        m,
+        org_vocab_size,
+        s_cap,
+        st,
+    )
+    if err != 0:
+        raise RuntimeError(f"cert2_packet_argmax failed with CUDA error {err}")
+
+    cert2_w.overflow_cpu.copy_(cert2_w.overflow_gpu, non_blocking=True)
+    cert2_w.overflow_event.record(cur_stream)
+    cert2_w.overflow_event.synchronize()
+    if int(cert2_w.overflow_cpu[0]) != 0:
+        return None
+    return cert2_w.argmax_buf[:m].clone().reshape(*hidden_states.shape[:-1])
 
 
 def _is_batch_cert2_eligible(runner: Any, input_batch: Any, grammar_output: Any) -> bool:
@@ -489,11 +671,242 @@ def _is_batch_cert2_eligible(runner: Any, input_batch: Any, grammar_output: Any)
 
 
 _RUNNER_SAMPLE_HOOK_INSTALLED = False
+_LOGITS_TOP_TOKENS_HOOK_INSTALLED = False
+_MTP_SHARED_CERT2_HOOK_INSTALLED = False
+
+
+def install_cert2_logits_processor_hook() -> bool:
+    """Wrap `LogitsProcessor.get_top_tokens` to run GPU-only `cert2_packet_argmax`."""
+    global _LOGITS_TOP_TOKENS_HOOK_INSTALLED
+    if _LOGITS_TOP_TOKENS_HOOK_INSTALLED:
+        return True
+    try:
+        from vllm.model_executor.layers import logits_processor as lp_mod
+    except ImportError:
+        return False
+
+    lp_cls = getattr(lp_mod, "LogitsProcessor", None)
+    orig_top = getattr(lp_cls, "get_top_tokens", None) if lp_cls is not None else None
+    if orig_top is None or getattr(orig_top, "_spark_nemochonk_cert2_top_hook", False):
+        return False
+
+    def wrapped_get_top_tokens(
+        self: Any,
+        lm_head: Any,
+        hidden_states: Any,
+        embedding_bias: Any = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        if getattr(lm_head, "_cert2_packed_head", None) is not None and not args and not kwargs:
+            top_ids = try_cert2_get_top_tokens(
+                self, lm_head, hidden_states, embedding_bias=embedding_bias
+            )
+            if top_ids is not None:
+                return top_ids
+        return orig_top(self, lm_head, hidden_states, embedding_bias, *args, **kwargs)
+
+    wrapped_get_top_tokens._spark_nemochonk_cert2_top_hook = True  # type: ignore[attr-defined]
+    lp_cls.get_top_tokens = wrapped_get_top_tokens
+    _LOGITS_TOP_TOKENS_HOOK_INSTALLED = True
+    return True
+
+
+def install_mtp_shared_cert2_hook() -> bool:
+    """Allow `VLLM_NEMOCHONK_MTP_SHARED_CERT2=1` to share target `BF12+CSR + CERT=2` `lm_head` zero-copy."""
+    global _MTP_SHARED_CERT2_HOOK_INSTALLED
+    if _MTP_SHARED_CERT2_HOOK_INSTALLED:
+        return True
+    try:
+        from vllm.v1.worker.gpu.spec_decode.eagle import speculator as eagle_spec
+    except ImportError:
+        return False
+
+    spec_cls = getattr(eagle_spec, "EagleSpeculator", None)
+    if spec_cls is None:
+        return False
+
+    orig_load = getattr(spec_cls, "load_model", None)
+    if orig_load is not None and not getattr(orig_load, "_spark_nemochonk_shared_cert2", False):
+
+        def wrapped_load_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+            if is_mtp_shared_cert2_enabled():
+                scfg = getattr(self, "speculative_config", None)
+                if scfg is not None and getattr(scfg, "draft_lm_head_quantization", None) is not None:
+                    logger.info(
+                        "VLLM_NEMOCHONK_MTP_SHARED_CERT2=1: clearing draft_lm_head_quantization (%r -> None) "
+                        "to share target BF12+CSR + CERT=2 lm_head zero-copy.",
+                        scfg.draft_lm_head_quantization,
+                    )
+                    scfg.draft_lm_head_quantization = None
+            return orig_load(self, *args, **kwargs)
+
+        wrapped_load_model._spark_nemochonk_shared_cert2 = True  # type: ignore[attr-defined]
+        spec_cls.load_model = wrapped_load_model
+
+    orig_spec_propose = getattr(spec_cls, "propose", None)
+    if orig_spec_propose is not None and not getattr(
+        orig_spec_propose, "_spark_nemochonk_shared_cert2_propose", False
+    ):
+
+        def wrapped_spec_propose(self: Any, *args: Any, **kwargs: Any) -> Any:
+            draft_ctx = getattr(self, "_nemochonk_draft_cert2_ctx", None)
+            self._nemochonk_draft_cert2_ctx = None
+            dummy_run = bool(kwargs.get("dummy_run", False))
+            if len(args) >= 12:
+                dummy_run = dummy_run or bool(args[11])
+            if draft_ctx is None or dummy_run or not is_mtp_shared_cert2_enabled():
+                return orig_spec_propose(self, *args, **kwargs)
+            tok = _ACTIVE_CERT2_CTX.set(draft_ctx)
+            try:
+                return orig_spec_propose(self, *args, **kwargs)
+            finally:
+                _ACTIVE_CERT2_CTX.reset(tok)
+
+        wrapped_spec_propose._spark_nemochonk_shared_cert2_propose = True  # type: ignore[attr-defined]
+        spec_cls.propose = wrapped_spec_propose
+
+    _MTP_SHARED_CERT2_HOOK_INSTALLED = True
+    return True
+
+
+def _try_greedy_top_tokens_sample(
+    runner: Any,
+    hidden_states: Any,
+    input_batch: Any,
+) -> tuple[Any, Any, Any] | None:
+    """0-ULP greedy (`T=0`) fast path bypassing `[M, 262144]` `-inf` scatter and full-vocab Triton kernels."""
+    logits_indices = getattr(input_batch, "logits_indices", None)
+    if logits_indices is None:
+        return None
+    num_logit_rows = int(logits_indices.shape[0])
+    if num_logit_rows <= 0 or num_logit_rows > cert2_max_rows():
+        return None
+    if (
+        torch.cuda.is_available()
+        and getattr(hidden_states, "is_cuda", False)
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+
+    states = runner.sampler.sampling_states
+    if not bool(np.all(states.temperature.np[input_batch.idx_mapping_np] == 0.0)):
+        return None
+
+    model = getattr(runner, "model", None)
+    if model is None or not hasattr(model, "get_top_tokens"):
+        return None
+
+    rej = getattr(runner, "rejection_sampler", None)
+    if rej is not None and getattr(rej, "synthetic_conditional_rates", None) is not None:
+        return None
+
+    req_states = getattr(runner.sampler, "req_states", None)
+    prefill_len_obj = getattr(req_states, "prefill_len", None) if req_states is not None else None
+    prefill_len_gpu = getattr(prefill_len_obj, "gpu", None)
+    if prefill_len_gpu is None:
+        return None
+    if (
+        getattr(input_batch, "seq_lens", None) is None
+        or getattr(input_batch, "cu_num_logits", None) is None
+        or getattr(input_batch, "idx_mapping", None) is None
+    ):
+        return None
+
+    try:
+        from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+        from vllm.v1.worker.gpu.sample.output import SamplerOutput
+    except ImportError:
+        return None
+
+    num_reqs = int(input_batch.num_reqs)
+    num_draft_tokens = int(getattr(input_batch, "num_draft_tokens", 0))
+    if num_draft_tokens == 0 or rej is None:
+        if num_logit_rows != num_reqs:
+            return None
+        sample_hidden_states = hidden_states[logits_indices]
+        top_tokens = model.get_top_tokens(sample_hidden_states).to(torch.int64)
+        sampled = top_tokens.view(num_reqs, 1)
+        raw_num_sampled = input_batch.seq_lens.new_ones(num_reqs)
+    else:
+        cu_np_raw = getattr(input_batch, "cu_num_logits_np", None)
+        input_ids = getattr(input_batch, "input_ids", None)
+        if cu_np_raw is None or input_ids is None:
+            return None
+        cu_np = np.asarray(cu_np_raw, dtype=np.int64)
+        if cu_np.shape != (num_reqs + 1,) or int(cu_np[0]) != 0 or int(cu_np[-1]) != num_logit_rows:
+            return None
+        num_spec_steps = int(rej.num_speculative_steps)
+        counts = np.diff(cu_np)
+        if np.any(counts < 1) or np.any(counts > num_spec_steps + 1):
+            return None
+
+        sample_hidden_states = hidden_states[logits_indices]
+        top_i64 = model.get_top_tokens(sample_hidden_states).to(torch.int64)
+        draft_sampled = input_ids[logits_indices].to(torch.int64)
+
+        if bool(np.all(counts == counts[0])):
+            cnt = int(counts[0])
+            k_draft = cnt - 1
+            t_mat = top_i64.view(num_reqs, cnt)
+            if k_draft == 0:
+                raw_num_sampled = input_batch.seq_lens.new_ones(num_reqs)
+            else:
+                d_mat = draft_sampled.view(num_reqs, cnt)[:, 1:]
+                matches = (d_mat >= 0) & (t_mat[:, :k_draft] == d_mat)
+                accepted_len = torch.cumprod(matches.to(torch.int32), dim=1).sum(
+                    dim=1, dtype=torch.int32
+                )
+                raw_num_sampled = (accepted_len + 1).to(input_batch.seq_lens.dtype)
+            if cnt == num_spec_steps + 1:
+                sampled = t_mat.clone()
+            else:
+                sampled = top_i64.new_zeros((num_reqs, num_spec_steps + 1))
+                sampled[:, :cnt] = t_mat
+        else:
+            sampled = top_i64.new_zeros((num_reqs, num_spec_steps + 1))
+            raw_list: list[torch.Tensor] = []
+            for r in range(num_reqs):
+                lo, hi = int(cu_np[r]), int(cu_np[r + 1])
+                cnt = hi - lo
+                k_draft = cnt - 1
+                t_row = top_i64[lo:hi]
+                sampled[r, :cnt] = t_row
+                if k_draft == 0:
+                    raw_list.append(
+                        torch.ones((), dtype=input_batch.seq_lens.dtype, device=top_i64.device)
+                    )
+                else:
+                    d_row = draft_sampled[lo + 1 : hi]
+                    matches = (d_row >= 0) & (t_row[:k_draft] == d_row)
+                    acc = torch.cumprod(matches.to(torch.int32), dim=0).sum(
+                        dim=0, dtype=torch.int32
+                    )
+                    raw_list.append((acc + 1).to(input_batch.seq_lens.dtype))
+            raw_num_sampled = torch.stack(raw_list, dim=0)
+
+    num_sampled, num_rejected = get_num_sampled_and_rejected(
+        raw_num_sampled,
+        input_batch.seq_lens,
+        input_batch.cu_num_logits,
+        input_batch.idx_mapping,
+        prefill_len_gpu,
+    )
+    sampler_output = SamplerOutput(
+        sampled_token_ids=sampled,
+        logprobs_tensors=None,
+        num_nans=None,
+        num_sampled=num_sampled,
+        num_rejected=num_rejected,
+    )
+    return sampler_output, num_sampled, num_rejected
 
 
 def install_cert2_runner_sample_hook() -> bool:
-    """Wrap `GPUModelRunner.sample` to expose sampling parameters to `LogitsProcessor`."""
+    """Wrap `GPUModelRunner.sample` (and `EagleSpeculator.propose`) to expose sampling parameters to `LogitsProcessor`."""
     global _RUNNER_SAMPLE_HOOK_INSTALLED
+    install_cert2_logits_processor_hook()
+    install_mtp_shared_cert2_hook()
     if _RUNNER_SAMPLE_HOOK_INSTALLED:
         return True
     try:
@@ -514,25 +927,75 @@ def install_cert2_runner_sample_hook() -> bool:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        if not _is_batch_cert2_eligible(self, input_batch, grammar_output):
-            return orig_sample(self, hidden_states, input_batch, grammar_output, *args, **kwargs)
-
-        num_logit_rows = int(input_batch.logits_indices.shape[0])
-        states = self.sampler.sampling_states
-        ctx = Cert2SamplingContext(
-            expanded_idx_mapping=input_batch.expanded_idx_mapping,
-            temperature_gpu=states.temperature.gpu,
-            min_p_gpu=states.min_p.gpu,
-            num_logit_rows=num_logit_rows,
-        )
-        token = _ACTIVE_CERT2_CTX.set(ctx)
+        in_tok = _IN_RUNNER_SAMPLE.set(True)
+        spec = getattr(self, "speculator", None)
         try:
-            return orig_sample(self, hidden_states, input_batch, grammar_output, *args, **kwargs)
+            if not _is_batch_cert2_eligible(self, input_batch, grammar_output):
+                self._nemochonk_draft_cert2_ctx = None
+                if spec is not None:
+                    spec._nemochonk_draft_cert2_ctx = None
+                return orig_sample(self, hidden_states, input_batch, grammar_output, *args, **kwargs)
+
+            num_logit_rows = int(input_batch.logits_indices.shape[0])
+            states = self.sampler.sampling_states
+            ctx = Cert2SamplingContext(
+                expanded_idx_mapping=input_batch.expanded_idx_mapping,
+                temperature_gpu=states.temperature.gpu,
+                min_p_gpu=states.min_p.gpu,
+                num_logit_rows=num_logit_rows,
+            )
+            if is_mtp_shared_cert2_enabled() and getattr(input_batch, "idx_mapping", None) is not None:
+                draft_ctx = Cert2SamplingContext(
+                    expanded_idx_mapping=input_batch.idx_mapping,
+                    temperature_gpu=states.temperature.gpu,
+                    min_p_gpu=states.min_p.gpu,
+                    num_logit_rows=int(input_batch.num_reqs),
+                )
+                self._nemochonk_draft_cert2_ctx = draft_ctx
+                if spec is not None:
+                    spec._nemochonk_draft_cert2_ctx = draft_ctx
+            else:
+                self._nemochonk_draft_cert2_ctx = None
+                if spec is not None:
+                    spec._nemochonk_draft_cert2_ctx = None
+
+            if not args and not kwargs:
+                greedy_fast = _try_greedy_top_tokens_sample(self, hidden_states, input_batch)
+                if greedy_fast is not None:
+                    return greedy_fast
+
+            token = _ACTIVE_CERT2_CTX.set(ctx)
+            try:
+                return orig_sample(self, hidden_states, input_batch, grammar_output, *args, **kwargs)
+            finally:
+                _ACTIVE_CERT2_CTX.reset(token)
         finally:
-            _ACTIVE_CERT2_CTX.reset(token)
+            _IN_RUNNER_SAMPLE.reset(in_tok)
 
     wrapped_sample._spark_nemochonk_cert2_hook = True  # type: ignore[attr-defined]
     runner_cls.sample = wrapped_sample
+
+    for propose_attr in ("propose_draft_token_ids", "propose_draft"):
+        orig_propose = getattr(runner_cls, propose_attr, None)
+        if orig_propose is not None and not getattr(orig_propose, "_spark_nemochonk_cert2_hook", False):
+
+            def _make_wrapped_propose(fn: Any) -> Any:
+                def wrapped_propose(self: Any, *args: Any, **kwargs: Any) -> Any:
+                    draft_ctx = getattr(self, "_nemochonk_draft_cert2_ctx", None)
+                    self._nemochonk_draft_cert2_ctx = None
+                    if draft_ctx is None or not is_mtp_shared_cert2_enabled():
+                        return fn(self, *args, **kwargs)
+                    tok = _ACTIVE_CERT2_CTX.set(draft_ctx)
+                    try:
+                        return fn(self, *args, **kwargs)
+                    finally:
+                        _ACTIVE_CERT2_CTX.reset(tok)
+
+                wrapped_propose._spark_nemochonk_cert2_hook = True  # type: ignore[attr-defined]
+                return wrapped_propose
+
+            setattr(runner_cls, propose_attr, _make_wrapped_propose(orig_propose))
+
     _RUNNER_SAMPLE_HOOK_INSTALLED = True
     return True
 
@@ -806,6 +1269,93 @@ def reference_screen_and_gather_tp(
     )
 
 
+def reference_pack_gathered_packets(
+    rank_entries: Sequence[Sequence[Sequence[tuple[int, float]]]],
+    *,
+    s_cap: int,
+    rank_overflows: Sequence[bool] | None = None,
+) -> np.ndarray:
+    """Pack `[(gid, float32_logit), ...]` per `(rank, row_m)` into exact `[tp_size, 1 + M + M * s_cap]` int64 packets."""
+    tp_size = len(rank_entries)
+    assert tp_size > 0
+    m = len(rank_entries[0])
+    pkt_words = 1 + m + m * s_cap
+    buf = np.zeros((tp_size, pkt_words), dtype=np.int64)
+    u32_view = buf.view(np.uint32)  # [tp_size, 2 * pkt_words] little-endian
+
+    for r, rows in enumerate(rank_entries):
+        assert len(rows) == m
+        ovf = bool(rank_overflows[r]) if rank_overflows is not None else False
+        for row_m, entries in enumerate(rows):
+            if len(entries) > s_cap:
+                ovf = True
+            cnt = min(len(entries), s_cap)
+            u32_view[r, 2 * (1 + row_m)] = np.uint32(cnt)
+            for slot in range(cnt):
+                gid, val = entries[slot]
+                val_u32 = np.float32(val).view(np.uint32)
+                base_w = 1 + m + row_m * s_cap + slot
+                u32_view[r, 2 * base_w] = np.uint32(gid)
+                u32_view[r, 2 * base_w + 1] = val_u32
+        if ovf:
+            u32_view[r, 0] = np.uint32(1)
+    return buf
+
+
+def reference_cert2_packet_argmax(
+    gathered_packets: np.ndarray,
+    *,
+    m: int,
+    org_vocab_size: int,
+    s_cap: int,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Reference CPU model of `cert2_packet_argmax_kernel` returning `(argmax_ids, max_logits, overflow)`."""
+    pkts = np.ascontiguousarray(gathered_packets, dtype=np.int64)
+    tp_size, pkt_words = pkts.shape
+    assert pkt_words == 1 + m + m * s_cap
+    u32_view = pkts.view(np.uint32)
+
+    if np.any(u32_view[:, 0] != 0):
+        return (
+            np.full((m,), -1, dtype=np.int64),
+            np.full((m,), -np.inf, dtype=np.float32),
+            1,
+        )
+
+    argmax_out = np.full((m,), -1, dtype=np.int64)
+    max_val_out = np.full((m,), -np.inf, dtype=np.float32)
+    any_invalid = 0
+
+    for row_m in range(m):
+        best_gid = -1
+        best_val = np.float32(-np.inf)
+        bad_cnt = False
+        for r in range(tp_size):
+            cnt = int(np.int32(u32_view[r, 2 * (1 + row_m)]))
+            if cnt < 0 or cnt > s_cap:
+                bad_cnt = True
+                break
+            for slot in range(cnt):
+                base_w = 1 + m + row_m * s_cap + slot
+                gid = int(u32_view[r, 2 * base_w])
+                val = u32_view[r, 2 * base_w + 1].view(np.float32)
+                if 0 <= gid < org_vocab_size and not np.isnan(val):
+                    if (
+                        best_gid < 0
+                        or (val > best_val)
+                        or (val == best_val and gid < best_gid)
+                    ):
+                        best_val = val
+                        best_gid = gid
+        if bad_cnt or best_gid < 0:
+            any_invalid = 1
+        else:
+            argmax_out[row_m] = best_gid
+            max_val_out[row_m] = best_val
+
+    return argmax_out, max_val_out, any_invalid
+
+
 __all__ = [
     "Cert2PackedHead",
     "Cert2SamplingContext",
@@ -814,16 +1364,22 @@ __all__ = [
     "cert2_lib_path",
     "cert2_max_rows",
     "cert2_survivor_cap",
+    "install_cert2_logits_processor_hook",
     "install_cert2_runner_sample_hook",
+    "install_mtp_shared_cert2_hook",
     "is_cert2_lmhead_enabled",
     "is_free_bf16_lmhead_enabled",
+    "is_mtp_shared_cert2_enabled",
     "load_cert2_lib",
     "maybe_free_untied_lm_head_weight",
     "pack_cert2_head_cuda",
+    "reference_cert2_packet_argmax",
     "reference_exact_fp32_dots",
     "reference_pack_cert2_shard",
+    "reference_pack_gathered_packets",
     "reference_screen_and_gather_tp",
     "trunc16_ru_np",
+    "try_cert2_get_top_tokens",
     "try_cert2_screened_get_logits",
     "valid_vocab_rows_on_shard",
 ]

@@ -100,12 +100,16 @@ def test_bin_spark_cli_commands(capsys: pytest.CaptureFixture[str]) -> None:
     assert "shape=tp4-ring" in out_tp4
     assert "doctor OK" in out_tp4
 
-    assert spark_main(["render", "dgx1"]) == 0
+    ns = type("Args", (), {"cluster_config": None, "shape": "tp3-triangle", "nodes_config": None})()
+    _, nodes, _ = configuration(ns)
+    by_rank = {n["rank"]: n for n in nodes["nodes"]}
+
+    assert spark_main(["render", by_rank[0]["name"]]) == 0
     rendered_head = capsys.readouterr().out
     assert "docker run -d --name spark-nemochonk" in rendered_head
     assert "--tensor-parallel-size 3" in rendered_head
 
-    assert spark_main(["render", "dgx2"]) == 0
+    assert spark_main(["render", by_rank[1]["name"]]) == 0
     rendered_worker = capsys.readouterr().out
     assert "--headless" in rendered_worker
 

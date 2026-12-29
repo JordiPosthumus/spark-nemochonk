@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "captured_at": "2026-12-28",
-  "generated_from_baseline": "spark-nemochonk-0.1.2",
+  "generated_from_baseline": "spark-nemochonk-0.1.3",
   "architecture_lineage": {
     "recipe_design": "https://github.com/christopherowen/spark-ds41f",
     "recipe_release_base": "spark-ds41f-1214",
@@ -19,7 +19,7 @@
     "spark_nemochonk": {
       "kind": "local",
       "path": "packages/spark_nemochonk",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "role": "standalone Spark NemoChonk runtime wheel: uneven-TP (TP=3..8) head/MoE/MLP/MTP/ViT weight-sharding, deterministic water-filling shard placement, bit-exact lossless BF12+CSR trunk & CERT=2 outward-rounded screened lm_head, multi-TP templated clamped-ReLU2 zero-skipping CUDA kernel, RoCE proxy busy-lease & parallel CompilePool warmup, and parallel O_DIRECT/pread zero-page-cache loader"
     },
     "nccl": {

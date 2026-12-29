@@ -7,7 +7,7 @@ Every patch in this directory applies cleanly (`patch -p1 --fuzz=0 --no-backup-i
 
 ## Strict Losslessness Policy
 
-Target-model precision is **100% lossless** across all 20 patches:
+Target-model precision is **100% lossless** across all 21 patches:
 
 - **Zero lossy dense trunk re-quantization:** No MXFP8 trunk projection quantization (`0010`/`0106` from lossy 4-node forks are intentionally excluded) and no integer/6-bit decode shadow copies.
 - **Native weights preserved:** All BF16 dense projections (`qkvz`, `ba`, `o_proj`, DSA projections, dense MLP, latent MoE projections, norms, embeddings, `lm_head`, and 30-layer Pixtral ViT) execute in exact native BF16 (packed in-place via bit-exact lossless `BF12+CSR`, verified bitwise on load when `VLLM_NEMOCHONK_BF12_VERIFY=1`, with 1-layer GPU scratch unpack + cuBLAS `F.linear` for `M > 128` prefills).
@@ -38,3 +38,4 @@ Target-model precision is **100% lossless** across all 20 patches:
 | `0018` | `0018-sparknet-and-b12x-oneshot-roce-collectives.patch` | Christopher Owen (`spark-ds41f` / `dgx-spark-networking` `v0.9.4+` + 5 patches) + `b12x.comm.roce` fallback | Integrates `sparknet v0.9.4+` one-shot RDMA RoCE collectives (`all_reduce`, `all_gather`, `reduce_scatter`, fail-stop `failure()`, and `VLLM_SHARE_PYNCCL_COMMS=1` shared PyNCCL communicators) into vLLM's CUDA communicator & CUDA-graph capture lifecycle. |
 | `0019` | `0019-nemochonk-uneven-tp-bf12-trunk-and-fadvise.patch` | `spark-nemochonk` (`packages/spark_nemochonk`) | Hooks `spark_nemochonk.tp_padding` (uneven-TP head/MoE/MLP/MTP + lossless 30-layer Pixtral ViT `16->18` head weight-sharding, water-filling shard permutations, and padded `_shard_eagle_inputs`), `spark_nemochonk.bf12_lossless` (in-place bit-exact lossless `BF12+CSR` trunk packing + parallel offline compilation), `spark_nemochonk.zero_skip` (`TP=1..8` `zero_skip.cu`), and `spark_nemochonk.direct_io` (multi-threaded `O_DIRECT`/`pread` loader + `trim_host_heap()`). |
 | `0020` | `0020-adaptive-mtp3-uniform-decode-dispatch.patch` | `spark-nemochonk` | Recognizes all dynamic speculative-decoding uniform decode query lengths (`MTP=3` `query_len=4` for `1..4` streams and `MTP=2` `query_len=3` for `5+` streams) in `GPUModelRunner.execute_model` CUDA-graph dispatch. |
+| `0021` | `0021-sm121-fused-roce-wideresidual-and-top-tokens.patch` | `spark-nemochonk` (`packages/spark_nemochonk`) + Christopher Owen (`SparknetDirectHandle`) | Wires SM121 PDL-overlapped `SparknetDirectHandle` one-shot RoCEv2 `all_reduce` + 3-stream FP32 `WideResidual` + dual `RMSNorm` (`0-ULP` rank-ordered `r = 0..world-1` FP32 sum) across all 92 sublayer exits and exposes `get_top_tokens` on `MistralLarge5ForCausalLM` / `MistralLarge5ForConditionalGeneration` for GPU-only `cert2_packet_argmax`. |

@@ -581,7 +581,7 @@ __global__ void cert2_scatter_survivors_kernel(
     int count = *reinterpret_cast<const int*>(pkt + 1 + m);
     if (count > s_cap) count = s_cap;
 
-    const int64_t* payload = pkt + 1 + M + m * s_cap;
+    const int64_t* payload = pkt + 1 + M + static_cast<size_t>(m) * s_cap;
     float* row_out = logits_out + static_cast<size_t>(m) * org_vocab_size;
 
     for (int s = threadIdx.x; s < count; s += blockDim.x) {
@@ -594,10 +594,228 @@ __global__ void cert2_scatter_survivors_kernel(
     }
 }
 
+// Device-side overflow-checked survivor scatter: verifies all `tp_size` packet headers
+// and non-empty row survivor counts in-kernel (zero `aten::ne`/`aten::any` launches),
+// writes `any_overflow_out[0]`, and skips partial scatter on overflow.
+__global__ void cert2_scatter_survivors_checked_kernel(
+    const int64_t* __restrict__ gathered_packets,
+    float* __restrict__ logits_out,
+    int32_t* __restrict__ any_overflow_out,
+    int tp_size,
+    int M,
+    int org_vocab_size,
+    int s_cap
+) {
+    const int m = blockIdx.x;
+    const int r = blockIdx.y;
+    if (m >= M || r >= tp_size) return;
+
+    const size_t pkt_stride = static_cast<size_t>(1 + M + M * s_cap);
+    __shared__ int sm_ovf;
+    if (threadIdx.x == 0) {
+        sm_ovf = 0;
+    }
+    __syncthreads();
+
+    int local_bad = 0;
+    for (int r_chk = threadIdx.x; r_chk < tp_size; r_chk += blockDim.x) {
+        const int64_t* p_chk = gathered_packets + static_cast<size_t>(r_chk) * pkt_stride;
+        if (*reinterpret_cast<const int*>(p_chk) != 0) {
+            local_bad = 1;
+        }
+    }
+    for (int m_chk = threadIdx.x; m_chk < M; m_chk += blockDim.x) {
+        int total_m = 0;
+        for (int r_chk = 0; r_chk < tp_size; ++r_chk) {
+            const int64_t* p_chk = gathered_packets + static_cast<size_t>(r_chk) * pkt_stride;
+            int cnt = *reinterpret_cast<const int*>(p_chk + 1 + m_chk);
+            if (cnt < 0 || cnt > s_cap) {
+                local_bad = 1;
+            } else {
+                total_m += cnt;
+            }
+        }
+        if (total_m <= 0) {
+            local_bad = 1;
+        }
+    }
+    if (local_bad != 0) {
+        atomicExch(&sm_ovf, 1);
+    }
+    __syncthreads();
+
+    if (m == 0 && r == 0 && threadIdx.x == 0 && any_overflow_out != nullptr) {
+        *any_overflow_out = sm_ovf;
+    }
+    if (sm_ovf != 0) {
+        return;
+    }
+
+    const int64_t* pkt = gathered_packets + static_cast<size_t>(r) * pkt_stride;
+    int count = *reinterpret_cast<const int*>(pkt + 1 + m);
+    if (count > s_cap) count = s_cap;
+
+    const int64_t* payload = pkt + 1 + M + static_cast<size_t>(m) * s_cap;
+    float* row_out = logits_out + static_cast<size_t>(m) * org_vocab_size;
+
+    for (int s = threadIdx.x; s < count; s += blockDim.x) {
+        const uint64_t entry = static_cast<uint64_t>(payload[s]);
+        const uint32_t gid = static_cast<uint32_t>(entry & 0xFFFFFFFFull);
+        const uint32_t val_bits = static_cast<uint32_t>(entry >> 32);
+        if (gid < static_cast<uint32_t>(org_vocab_size)) {
+            row_out[gid] = __uint_as_float(val_bits);
+        }
+    }
+}
+
+// Pure-GPU 1-CTA (256 threads = 8 warps) argmax directly over gathered CERT=2 packets.
+// Eliminates the 4.2 MiB `[M, 262144]` `-inf` fill + scatter + full-vocab argmax on
+// `get_top_tokens` / greedy `T=0` steps while matching `torch.argmax` 0-ULP with
+// deterministic lowest-global-token-id tie-breaking.
+__global__ void cert2_packet_argmax_kernel(
+    const int64_t* __restrict__ gathered_packets,
+    int64_t* __restrict__ argmax_out,
+    float* __restrict__ max_logit_out,
+    int32_t* __restrict__ any_overflow_out,
+    int tp_size,
+    int M,
+    int org_vocab_size,
+    int s_cap
+) {
+    if (blockIdx.x != 0) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const size_t pkt_stride = static_cast<size_t>(1 + M + M * s_cap);
+
+    __shared__ int sm_ovf;
+    __shared__ float sm_val[8];
+    __shared__ uint32_t sm_gid[8];
+
+    if (tid == 0) {
+        int ovf = 0;
+        for (int r = 0; r < tp_size; ++r) {
+            const int64_t* pkt = gathered_packets + static_cast<size_t>(r) * pkt_stride;
+            if (*reinterpret_cast<const int*>(pkt) != 0) {
+                ovf = 1;
+                break;
+            }
+        }
+        sm_ovf = ovf;
+    }
+    __syncthreads();
+
+    if (sm_ovf != 0) {
+        for (int m = tid; m < M; m += blockDim.x) {
+            argmax_out[m] = -1;
+            if (max_logit_out != nullptr) {
+                max_logit_out[m] = -INFINITY;
+            }
+        }
+        if (tid == 0 && any_overflow_out != nullptr) {
+            *any_overflow_out = 1;
+        }
+        return;
+    }
+
+    int any_invalid_row = 0;
+    for (int m = 0; m < M; ++m) {
+        float best_val = -INFINITY;
+        uint32_t best_gid = 0xFFFFFFFFu;
+        bool bad_count = false;
+
+        for (int r = 0; r < tp_size; ++r) {
+            const int64_t* pkt = gathered_packets + static_cast<size_t>(r) * pkt_stride;
+            const int count = *reinterpret_cast<const int*>(pkt + 1 + m);
+            if (count < 0 || count > s_cap) {
+                bad_count = true;
+                break;
+            }
+            const int64_t* payload = pkt + 1 + M + static_cast<size_t>(m) * s_cap;
+            for (int s = tid; s < count; s += blockDim.x) {
+                const uint64_t entry = static_cast<uint64_t>(payload[s]);
+                const uint32_t gid = static_cast<uint32_t>(entry & 0xFFFFFFFFull);
+                const float val = __uint_as_float(static_cast<uint32_t>(entry >> 32));
+                if (gid < static_cast<uint32_t>(org_vocab_size) && !isnan(val)) {
+                    if (
+                        best_gid == 0xFFFFFFFFu
+                        || (val > best_val)
+                        || (val == best_val && gid < best_gid)
+                    ) {
+                        best_val = val;
+                        best_gid = gid;
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float o_val = __shfl_down_sync(~0u, best_val, off);
+            const uint32_t o_gid = __shfl_down_sync(~0u, best_gid, off);
+            if (o_gid != 0xFFFFFFFFu) {
+                if (
+                    best_gid == 0xFFFFFFFFu
+                    || (o_val > best_val)
+                    || (o_val == best_val && o_gid < best_gid)
+                ) {
+                    best_val = o_val;
+                    best_gid = o_gid;
+                }
+            }
+        }
+
+        if (lane == 0) {
+            sm_val[warp] = best_val;
+            sm_gid[warp] = best_gid;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float v = (lane < 8) ? sm_val[lane] : -INFINITY;
+            uint32_t g = (lane < 8) ? sm_gid[lane] : 0xFFFFFFFFu;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float ov = __shfl_down_sync(~0u, v, off);
+                const uint32_t og = __shfl_down_sync(~0u, g, off);
+                if (og != 0xFFFFFFFFu) {
+                    if (
+                        g == 0xFFFFFFFFu
+                        || (ov > v)
+                        || (ov == v && og < g)
+                    ) {
+                        v = ov;
+                        g = og;
+                    }
+                }
+            }
+            if (lane == 0) {
+                if (bad_count || g == 0xFFFFFFFFu) {
+                    any_invalid_row = 1;
+                    argmax_out[m] = -1;
+                    if (max_logit_out != nullptr) {
+                        max_logit_out[m] = -INFINITY;
+                    }
+                } else {
+                    argmax_out[m] = static_cast<int64_t>(g);
+                    if (max_logit_out != nullptr) {
+                        max_logit_out[m] = v;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0 && any_overflow_out != nullptr) {
+        *any_overflow_out = any_invalid_row;
+    }
+}
+
 }  // namespace
 
 extern "C" int cert2_abi_version() {
-    return 1;
+    return 2;
 }
 
 extern "C" int cert2_pack_weights(
@@ -794,6 +1012,58 @@ extern "C" int cert2_scatter_survivors(
     cert2_scatter_survivors_kernel<<<dim3(M, tp_size), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         gathered_packets,
         logits_out,
+        tp_size,
+        M,
+        org_vocab_size,
+        s_cap
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int cert2_scatter_survivors_checked(
+    const int64_t* gathered_packets,
+    float* logits_out,
+    int32_t* any_overflow_out,
+    int tp_size,
+    int M,
+    int org_vocab_size,
+    int s_cap,
+    void* stream
+) {
+    if (M <= 0 || tp_size <= 0 || org_vocab_size <= 0 || s_cap <= 0) {
+        return -2;
+    }
+    cert2_scatter_survivors_checked_kernel<<<dim3(M, tp_size), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        gathered_packets,
+        logits_out,
+        any_overflow_out,
+        tp_size,
+        M,
+        org_vocab_size,
+        s_cap
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int cert2_packet_argmax(
+    const int64_t* gathered_packets,
+    int64_t* argmax_out,
+    float* max_logit_out,
+    int32_t* any_overflow_out,
+    int tp_size,
+    int M,
+    int org_vocab_size,
+    int s_cap,
+    void* stream
+) {
+    if (M <= 0 || tp_size <= 0 || org_vocab_size <= 0 || s_cap <= 0) {
+        return -2;
+    }
+    cert2_packet_argmax_kernel<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        gathered_packets,
+        argmax_out,
+        max_logit_out,
+        any_overflow_out,
         tp_size,
         M,
         org_vocab_size,

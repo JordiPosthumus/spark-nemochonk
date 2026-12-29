@@ -515,11 +515,15 @@ class TestSparkNemoChonk012(unittest.TestCase):
         self.assertGreater(sum(s[2] for s in taken), 15_900_000)
 
     def test_recipe_012_adaptive_mtp_and_env_settings(self) -> None:
+        import spark_nemochonk
         from scripts import recipe
 
         doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
         resolved = recipe.resolve(doc, "tp3-triangle")
-        self.assertEqual(resolved["container"]["image"], "spark-nemochonk:0.1.2")
+        self.assertEqual(
+            resolved["container"]["image"],
+            f"spark-nemochonk:{spark_nemochonk.__version__}",
+        )
         env = resolved["environment"]
         self.assertEqual(env["VLLM_ML5_GDP_FUSED_DECODE_PREP"], "1")
         self.assertEqual(env["VLLM_ML5_MTP_DRAFT_LMHEAD_BITS"], "3")

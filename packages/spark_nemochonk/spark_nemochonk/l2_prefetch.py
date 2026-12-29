@@ -46,7 +46,7 @@ def is_l2_prefetch_enabled() -> bool:
 
 
 def l2_prefetch_max_tokens() -> int:
-    return int(os.environ.get("VLLM_NEMOCHONK_L2_PREFETCH_MAX_TOKENS", "64"))
+    return int(os.environ.get("VLLM_NEMOCHONK_L2_PREFETCH_MAX_TOKENS", "16"))
 
 
 def _budget_bytes(env_name: str, default_mb: float) -> int:
@@ -298,8 +298,37 @@ def join_all_l2_prefetch() -> None:
         inst.join()
 
 
+def _attach_plan_to_linear(linear_mod: Any, plan: L2PrefetchPlan) -> None:
+    """Attach `L2PrefetchPlan` to `linear_mod` (with fallback forward hook if not BF12-proxied)."""
+    linear_mod._nemochonk_l2pf_plan = plan
+    qm = getattr(linear_mod, "quant_method", None)
+    if (
+        qm is not None
+        and qm.__class__.__name__ == "_BF12QuantMethodProxy"
+    ):
+        return
+    if getattr(linear_mod, "_nemochonk_l2pf_fwd_hooked", False):
+        return
+    reg_fn = getattr(linear_mod, "register_forward_hook", None)
+    if not callable(reg_fn):
+        return
+
+    def _post_linear_hook(mod: Any, inputs: tuple[Any, ...], _output: Any) -> None:
+        cur_plan = getattr(mod, "_nemochonk_l2pf_plan", None)
+        if cur_plan is None or not inputs or torch is None:
+            return
+        x = inputs[0]
+        if not isinstance(x, torch.Tensor) or not x.is_cuda or x.ndim < 1:
+            return
+        num_toks = int(x.reshape(-1, x.shape[-1]).shape[0]) if x.ndim >= 2 else int(x.shape[0])
+        L2Prefetcher.get(x.device).issue(cur_plan, num_toks)
+
+    reg_fn(_post_linear_hook)
+    linear_mod._nemochonk_l2pf_fwd_hooked = True
+
+
 def install_model_l2_prefetch_hooks(model: Any, parent_for_lm_head: Any = None) -> bool:
-    """Lazily wire `FFN` and `NEXT` RoCE-window L2 prefetch hooks onto `MistralLarge5Model` / `MTPModel`."""
+    """Lazily wire `WO`, `FFN`, and `NEXT` L2 prefetch windows onto `MistralLarge5Model` / `MTPModel`."""
     if not is_l2_prefetch_enabled() or getattr(model, "_nemochonk_l2pf_hooked", False):
         return False
     layers_obj = getattr(model, "layers", None)
@@ -317,6 +346,7 @@ def install_model_l2_prefetch_hooks(model: Any, parent_for_lm_head: Any = None) 
             state["built"] = True
             return
 
+        wo_budget = _budget_bytes("VLLM_NEMOCHONK_L2_PREFETCH_WO_MB", 8.0)
         ffn_budget = _budget_bytes("VLLM_NEMOCHONK_L2_PREFETCH_FFN_MB", 16.0)
         next_budget = _budget_bytes("VLLM_NEMOCHONK_L2_PREFETCH_NEXT_MB", 14.0)
 
@@ -329,10 +359,30 @@ def install_model_l2_prefetch_hooks(model: Any, parent_for_lm_head: Any = None) 
             ordered_layers = [layers_obj[i] for i in range(start, end)]
 
         n_Plans = 0
+        n_wo_plans = 0
         for idx, layer in enumerate(ordered_layers):
             attn = getattr(layer, "self_attn", None)
             o_proj = getattr(attn, "o_proj", None) if attn is not None else None
             mlp = getattr(layer, "mlp", None)
+
+            # 0) Mixer `WO` (`self_attn.o_proj`, ~7.22 MiB BF12 shard on the 40 GDP blocks
+            #    and 8 MB head on Sparse-MQA blocks) right before the recurrent GDP / attention core:
+            if attn is not None and o_proj is not None and wo_budget > 0:
+                wo_trigger = None
+                if hasattr(attn, "wqkv_gate"):
+                    wo_trigger = getattr(attn, "wqkv_gate", None)
+                elif hasattr(attn, "qkv_proj"):
+                    ind = getattr(attn, "indexer", None)
+                    ind_wqb = getattr(ind, "wq_b", None) if ind is not None else None
+                    wo_trigger = ind_wqb if ind_wqb is not None else getattr(attn, "qkv_proj", None)
+                if wo_trigger is not None:
+                    wo_segs = extract_linear_segments(f"L{idx}.o_proj", o_proj)
+                    if wo_segs:
+                        wo_plan = L2PrefetchPlan(take_budget(wo_segs, wo_budget), device)
+                        if wo_plan.nseg > 0:
+                            _attach_plan_to_linear(wo_trigger, wo_plan)
+                            n_Plans += 1
+                            n_wo_plans += 1
 
             # Build NEXT segment list (`next_layer` attention entry or `lm_head` on final layer):
             next_segs: list[Segment] = []
@@ -361,7 +411,7 @@ def install_model_l2_prefetch_hooks(model: Any, parent_for_lm_head: Any = None) 
             if mlp is None:
                 # Attention-only GDP block: o_proj's RoCE all_reduce IS the block-exit window -> issue NEXT!
                 if o_proj is not None and next_plan is not None and next_plan.nseg > 0:
-                    o_proj._nemochonk_l2pf_plan = next_plan
+                    _attach_plan_to_linear(o_proj, next_plan)
                     n_Plans += 1
             else:
                 # FFN/MoE block:
@@ -380,23 +430,26 @@ def install_model_l2_prefetch_hooks(model: Any, parent_for_lm_head: Any = None) 
                 if o_proj is not None and ffn_segs and ffn_budget > 0:
                     ffn_plan = L2PrefetchPlan(take_budget(ffn_segs, ffn_budget), device)
                     if ffn_plan.nseg > 0:
-                        o_proj._nemochonk_l2pf_plan = ffn_plan
+                        _attach_plan_to_linear(o_proj, ffn_plan)
                         n_Plans += 1
 
                 # 2) Right before block-exit RoCE all_reduce (`routed_expert_up_proj` / `mlp.w2`), issue NEXT plan!
                 exit_linear = getattr(mlp, "routed_expert_up_proj", None) or getattr(mlp, "w2", None)
                 if exit_linear is not None and next_plan is not None and next_plan.nseg > 0:
-                    exit_linear._nemochonk_l2pf_plan = next_plan
+                    _attach_plan_to_linear(exit_linear, next_plan)
                     n_Plans += 1
 
         state["built"] = True
         if n_Plans > 0:
             logger.info(
-                "[l2_prefetch] Installed %d SM121 paced bulk L2 prefetch windows across %d layers (FFN=%.0fMB, NEXT=%.0fMB).",
+                "[l2_prefetch] Installed %d SM121 paced bulk L2 prefetch windows across %d layers (WO=%d@%.0fMB, FFN=%.0fMB, NEXT=%.0fMB, max_tokens=%d).",
                 n_Plans,
                 len(ordered_layers),
+                n_wo_plans,
+                wo_budget / 1e6,
                 ffn_budget / 1e6,
                 next_budget / 1e6,
+                l2_prefetch_max_tokens(),
             )
 
     orig_forward = model.forward
