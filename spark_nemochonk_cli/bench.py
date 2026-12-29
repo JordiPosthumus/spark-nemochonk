@@ -27,7 +27,11 @@ from .config import (
     sha256_file,
     source_labels,
 )
-from .doctor import offline_problems
+from .doctor import (
+    clock_latch_problems,
+    hardware_clock_write_warnings,
+    offline_problems,
+)
 
 MAX_BENCH_THERMAL_C = 55.0
 BASE_SAMPLE_SEED = 20261228
@@ -57,6 +61,10 @@ echo "DM_LINK=$([ -e /etc/systemd/system/display-manager.service ] && echo prese
 echo "RUNNING=$(docker inspect -f '{{{{.State.Running}}}}' {shlex.quote(cname)} 2>/dev/null || echo false)"
 echo "IMG_ID=$(docker inspect -f '{{{{.Image}}}}' {shlex.quote(cname)} 2>/dev/null || true)"
 echo "LABELS=$(docker inspect -f '{{{{json .Config.Labels}}}}' {shlex.quote(cname)} 2>/dev/null || echo '{{}}')"
+echo "GPU=$(nvidia-smi --query-gpu=clocks.sm,power.draw --format=csv,noheader,nounits 2>/dev/null | head -1)"
+unsync_bit=$(python3 -c 'import ctypes; b = ctypes.create_string_buffer(256); print("" if ctypes.CDLL(None).adjtimex(b) < 0 else (int.from_bytes(b.raw[40:44], "little") >> 6) & 1)' 2>/dev/null || true)
+rtc_devs=$(for r in /sys/class/rtc/rtc*; do [ -e "$r/name" ] && awk '{{print $1}}' "$r/name"; done | paste -sd, -)
+echo "KERNEL_CLOCK=${{unsync_bit}}|${{rtc_devs}}"
 if [ "{1 if is_head else 0}" = "1" ]; then
   ext=$(ss -Htn state established '( sport = :8000 )' 2>/dev/null | awk '$4 !~ /^127\\./ && $4 !~ /^\\[::1\\]/ {{count++}} END {{print count+0}}')
   echo "EXT_CLIENTS=${{ext:-0}}"
@@ -97,6 +105,18 @@ fi
         if kv.get("RUNNING") != "true":
             errs.append(f"{node['name']}: container {cname!r} is not running")
         else:
+            clock_facts = {
+                "gpu": kv.get("GPU", ""),
+                "kernel_clock": kv.get("KERNEL_CLOCK", ""),
+            }
+            latch_errs, latch_warns = clock_latch_problems(
+                node["name"], clock_facts, True
+            )
+            errs.extend(latch_errs)
+            for w in latch_warns + hardware_clock_write_warnings(
+                node["name"], clock_facts
+            ):
+                print(f"preflight warning: {w}", file=sys.stderr)
             try:
                 labels = json.loads(kv.get("LABELS") or "{}") or {}
             except json.JSONDecodeError:
@@ -118,11 +138,15 @@ fi
             )
 
         mem_gib = round(int(kv.get("MEMAVAIL_KB", "0") or 0) / (1024**2), 2)
+        gpu_clock_raw, _, gpu_power_raw = kv.get("GPU", "").partition(",")
         snap = {
             "rank": node["rank"],
             "temp_c": round(temp_c, 1),
             "mem_available_gib": mem_gib,
             "gdm3": gdm_state,
+            "gpu_clock_mhz": float(gpu_clock_raw) if gpu_clock_raw.strip().replace(".", "", 1).isdigit() else None,
+            "gpu_power_w": float(gpu_power_raw) if gpu_power_raw.strip().replace(".", "", 1).isdigit() else None,
+            "kernel_clock": kv.get("KERNEL_CLOCK", ""),
             "image_id": kv.get("IMG_ID", ""),
         }
         return node["name"], errs, snap

@@ -20,6 +20,71 @@ from .config import (
     topology,
 )
 
+HARDWARE_CLOCK_FIX = "sudo scripts/configure-time-sync"
+LATCHED_CLOCK_MHZ = 1400
+
+
+def hardware_clock_write_warnings(
+    node_name: str, facts: dict[str, str]
+) -> list[str]:
+    """Warn when the kernel's periodic hardware-clock write (`CONFIG_RTC_SYSTOHC`) is armed.
+
+    While an NTP daemon clears `STA_UNSYNC`, the Linux kernel writes system time
+    to the hardware clock (`rtc-efi`) after initial sync and every 11 minutes.
+    On GB10, `UEFI SetTime` shares the Embedded Controller mailbox with fan and
+    thermal traffic without locking; a collision can stop EC power-limit updates
+    and latch the GPU clock (`~550–1,020 MHz` at `~10–12 W`) until AC power is
+    physically removed. `chrony` without `rtcsync` keeps `STA_UNSYNC=1`.
+    """
+    value = facts.get("kernel_clock")
+    if value is None:
+        return []
+    unsync, _, devices = value.partition("|")
+    if not devices:
+        return []
+    if unsync not in ("0", "1"):
+        return [
+            f"{node_name}: cannot read the kernel's NTP status (adjtimex through python3)"
+        ]
+    if unsync == "1":
+        return []
+    return [
+        f"{node_name}: the kernel writes the hardware clock ({devices}) at every NTP sync and "
+        "every 11 minutes after; on a GB10 that write can collide with fan and thermal "
+        "traffic in the embedded controller and latch the GPU clock until AC power is "
+        f"removed; run `{HARDWARE_CLOCK_FIX}`"
+    ]
+
+
+def clock_latch_problems(
+    node_name: str,
+    facts: dict[str, str],
+    serving: bool,
+) -> tuple[list[str], list[str]]:
+    """Return `(errors, warnings)` when a serving GB10 GPU is held below `LATCHED_CLOCK_MHZ` (`1400 MHz`).
+
+    With a serving CUDA context active, a healthy GB10 stays in `P0` above
+    `2,150 MHz`. The GB10 EC clock latch clamps SM/graphics clocks onto a
+    `~550–1,020 MHz` (`10–14 W`) plateau with `0x0` throttle reasons until the
+    host is powered off and AC power is unplugged for 60 seconds.
+    """
+    if not serving:
+        return [], []
+    clock, _, power = facts.get("gpu", "").partition(",")
+    try:
+        clock_mhz = float(clock)
+    except ValueError:
+        return [], [f"{node_name}: cannot read the GPU clock"]
+    if clock_mhz >= LATCHED_CLOCK_MHZ:
+        return [], []
+    return (
+        [
+            f"{node_name}: GPU clock is {clock_mhz:.0f} MHz at {power.strip() or '?'} W while serving "
+            f"(< {LATCHED_CLOCK_MHZ} MHz); the GB10 EC clock latch holds it there until poweroff + 60s AC power removal"
+        ],
+        [],
+    )
+
 
 def _check_patch_series(series_rel: str) -> list[str]:
     problems: list[str] = []
@@ -112,6 +177,7 @@ def _probe_live_node(
     warnings: list[str] = []
     snap_host = host_path(cluster, cluster_recipe.model_snapshot(cluster))
     image = cluster["container"]["image"]
+    cname = cluster["container"]["name"]
     node_hcas = topology.hcas(cluster, node)
     hca_list = " ".join(shlex.quote(h) for h in node_hcas)
 
@@ -123,6 +189,11 @@ echo "MEMAVAIL_KB=$(awk '/MemAvailable/{{print $2}}' /proc/meminfo)"
 echo "GDM3=$(systemctl is-enabled gdm3 2>/dev/null || echo absent)"
 echo "DISPLAY_MGR_LINK=$([ -e /etc/systemd/system/display-manager.service ] && echo present || echo absent)"
 echo "MAXTEMP_MC=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -1)"
+echo "RUNNING=$(docker inspect -f '{{{{.State.Running}}}}' {shlex.quote(cname)} 2>/dev/null || echo false)"
+echo "GPU=$(nvidia-smi --query-gpu=clocks.sm,power.draw --format=csv,noheader,nounits 2>/dev/null | head -1)"
+unsync_bit=$(python3 -c 'import ctypes; b = ctypes.create_string_buffer(256); print("" if ctypes.CDLL(None).adjtimex(b) < 0 else (int.from_bytes(b.raw[40:44], "little") >> 6) & 1)' 2>/dev/null || true)
+rtc_devs=$(for r in /sys/class/rtc/rtc*; do [ -e "$r/name" ] && awk '{{print $1}}' "$r/name"; done | paste -sd, -)
+echo "KERNEL_CLOCK=${{unsync_bit}}|${{rtc_devs}}"
 if [ -d {shlex.quote(snap_host)} ]; then
   echo "MODEL_DIR=present"
   [ -f {shlex.quote(snap_host + '/params.json')} ] && echo "PARAMS_JSON=present" || echo "PARAMS_JSON=missing"
@@ -195,6 +266,17 @@ done
     temp_c = int(kv.get("MAXTEMP_MC", "0") or 0) / 1000.0
     if temp_c >= 75.0:
         warnings.append(f"{name}: hottest thermal zone is {temp_c:.1f} C")
+
+    clock_facts = {
+        "gpu": kv.get("GPU", ""),
+        "kernel_clock": kv.get("KERNEL_CLOCK", ""),
+    }
+    warnings.extend(hardware_clock_write_warnings(name, clock_facts))
+    latch_errs, latch_warns = clock_latch_problems(
+        name, clock_facts, kv.get("RUNNING") == "true"
+    )
+    errors.extend(latch_errs)
+    warnings.extend(latch_warns)
 
     if kv.get("MODEL_DIR") != "present":
         errors.append(

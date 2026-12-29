@@ -595,6 +595,50 @@ class TestSparkNemoChonk011(unittest.TestCase):
         finally:
             ctrl.flush()
 
+    def test_gb10_ec_clock_latch_and_sta_unsync_guards(self) -> None:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from spark_nemochonk_cli.doctor import (
+            LATCHED_CLOCK_MHZ,
+            clock_latch_problems,
+            hardware_clock_write_warnings,
+        )
+
+        # Must be 1400 MHz (not 1000 MHz) to catch the ~1,007–1,020 MHz / 11.3 W latched plateau:
+        self.assertEqual(LATCHED_CLOCK_MHZ, 1400)
+
+        # Latched plateau at 1,007 MHz / 11.28 W while serving is a hard error:
+        errs_1007, warns_1007 = clock_latch_problems(
+            "gx10-7000", {"gpu": "1007, 11.28"}, serving=True
+        )
+        self.assertEqual(len(errs_1007), 1)
+        self.assertIn("1007 MHz", errs_1007[0])
+        self.assertEqual(warns_1007, [])
+
+        # Healthy P0 boost at 2,175 MHz / 20.4 W passes cleanly:
+        self.assertEqual(
+            clock_latch_problems("gx10-4417", {"gpu": "2175, 20.40"}, serving=True),
+            ([], []),
+        )
+        # Non-serving idle clock does not trigger a false latch error:
+        self.assertEqual(
+            clock_latch_problems("gx10-6a4e", {"gpu": "420, 4.10"}, serving=False),
+            ([], []),
+        )
+
+        # STA_UNSYNC=0 with rtc-efi warns; STA_UNSYNC=1 or absent RTC passes:
+        w0 = hardware_clock_write_warnings("gx10-6a4e", {"kernel_clock": "0|rtc-efi"})
+        self.assertEqual(len(w0), 1)
+        self.assertIn("sudo scripts/configure-time-sync", w0[0])
+        self.assertEqual(
+            hardware_clock_write_warnings("gx10-6a4e", {"kernel_clock": "1|rtc-efi"}),
+            [],
+        )
+        self.assertEqual(
+            hardware_clock_write_warnings("gx10-6a4e", {"kernel_clock": "0|"}),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
