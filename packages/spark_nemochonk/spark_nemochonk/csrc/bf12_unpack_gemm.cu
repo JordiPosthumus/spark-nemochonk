@@ -265,16 +265,11 @@ BF12UG_HD uint4 ld_stream_u4(const void* ptr) {
 
 BF12UG_HD uint32_t ld_bf12_u32(const void* ptr, int stream_l2_evict) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    (void)stream_l2_evict;
     uint32_t v;
-    if (stream_l2_evict != 0) {
-        asm("ld.global.cs.u32 %0, [%1];"
-            : "=r"(v)
-            : "l"(ptr));
-    } else {
-        asm("ld.global.nc.u32 %0, [%1];"
-            : "=r"(v)
-            : "l"(ptr));
-    }
+    asm("ld.global.cs.u32 %0, [%1];"
+        : "=r"(v)
+        : "l"(ptr));
     return v;
 #elif defined(__CUDA_ARCH__)
     (void)stream_l2_evict;
@@ -1012,7 +1007,7 @@ __device__ __forceinline__ void bf12_tc_substep_j(
     }
 }
 
-__global__ __launch_bounds__(128, 2) void bf12_tc_gemm_m17_128_kernel(
+__global__ __launch_bounds__(128, 3) void bf12_tc_gemm_m17_128_kernel(
     const uint16_t* __restrict__ x_bf16,
     const uint8_t* __restrict__ packed_dense,
     const int32_t* __restrict__ csr_row_ptr,

@@ -67,6 +67,7 @@ class Cert2SamplingContext:
     num_logit_rows: int
     seeds_gpu: Any = None
     pos_gpu: Any = None
+    is_draft: bool = False
 
 
 _ACTIVE_CERT2_CTX: contextvars.ContextVar[Cert2SamplingContext | None] = (
@@ -584,27 +585,42 @@ def try_cert2_screened_get_logits(
         dtype=torch.float32,
         device=dev,
     )
-    err = lib.cert2_scatter_survivors_checked(
-        ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
-        ctypes.c_void_p(logits_out.data_ptr()),
-        ctypes.c_void_p(cert2_w.overflow_gpu.data_ptr()),
-        tp_size,
-        m,
-        org_vocab_size,
-        s_cap,
-        st,
-    )
-    if err != 0:
-        raise RuntimeError(
-            f"cert2_scatter_survivors_checked failed with CUDA error {err}"
+    if ctx.is_draft:
+        err = lib.cert2_scatter_survivors(
+            ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
+            ctypes.c_void_p(logits_out.data_ptr()),
+            tp_size,
+            m,
+            org_vocab_size,
+            s_cap,
+            st,
         )
-    cur_stream = torch.cuda.current_stream(dev)
-    cert2_w.overflow_cpu.copy_(cert2_w.overflow_gpu, non_blocking=True)
-    cert2_w.overflow_event.record(cur_stream)
-    cert2_w.overflow_event.synchronize()
-    if int(cert2_w.overflow_cpu[0]) != 0:
-        # Rank-symmetric overflow (> s_cap survivors on at least one shard): fall back cleanly.
-        return None
+        if err != 0:
+            raise RuntimeError(
+                f"cert2_scatter_survivors failed with CUDA error {err}"
+            )
+    else:
+        err = lib.cert2_scatter_survivors_checked(
+            ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
+            ctypes.c_void_p(logits_out.data_ptr()),
+            ctypes.c_void_p(cert2_w.overflow_gpu.data_ptr()),
+            tp_size,
+            m,
+            org_vocab_size,
+            s_cap,
+            st,
+        )
+        if err != 0:
+            raise RuntimeError(
+                f"cert2_scatter_survivors_checked failed with CUDA error {err}"
+            )
+        cur_stream = torch.cuda.current_stream(dev)
+        cert2_w.overflow_cpu.copy_(cert2_w.overflow_gpu, non_blocking=True)
+        cert2_w.overflow_event.record(cur_stream)
+        cert2_w.overflow_event.synchronize()
+        if int(cert2_w.overflow_cpu[0]) != 0:
+            # Rank-symmetric overflow (> s_cap survivors on at least one shard): fall back cleanly.
+            return None
 
     out = logits_out.reshape(*hidden_states.shape[:-1], org_vocab_size)
     return out.to(out_dtype) if out_dtype != torch.float32 else out
@@ -741,11 +757,13 @@ def try_cert2_get_top_tokens(
     if err != 0:
         raise RuntimeError(f"cert2_packet_argmax failed with CUDA error {err}")
 
-    cert2_w.overflow_cpu.copy_(cert2_w.overflow_gpu, non_blocking=True)
-    cert2_w.overflow_event.record(cur_stream)
-    cert2_w.overflow_event.synchronize()
-    if int(cert2_w.overflow_cpu[0]) != 0:
-        return None
+    active_ctx = _ACTIVE_CERT2_CTX.get()
+    if active_ctx is None or not active_ctx.is_draft:
+        cert2_w.overflow_cpu.copy_(cert2_w.overflow_gpu, non_blocking=True)
+        cert2_w.overflow_event.record(cur_stream)
+        cert2_w.overflow_event.synchronize()
+        if int(cert2_w.overflow_cpu[0]) != 0:
+            return None
     return cert2_w.argmax_buf[:m].clone().reshape(*hidden_states.shape[:-1])
 
 
@@ -1030,6 +1048,16 @@ def _hook_speculator_propose(spec_cls: Any) -> None:
             self._nemochonk_draft_all_greedy = False
             return _call_base_propose(self, *args, **kwargs)
         self._nemochonk_draft_all_greedy = all_greedy
+        if not draft_ctx.is_draft:
+            draft_ctx = Cert2SamplingContext(
+                expanded_idx_mapping=draft_ctx.expanded_idx_mapping,
+                temperature_gpu=draft_ctx.temperature_gpu,
+                min_p_gpu=draft_ctx.min_p_gpu,
+                num_logit_rows=draft_ctx.num_logit_rows,
+                seeds_gpu=draft_ctx.seeds_gpu,
+                pos_gpu=draft_ctx.pos_gpu,
+                is_draft=True,
+            )
         tok = _ACTIVE_CERT2_CTX.set(draft_ctx)
         try:
             return _call_base_propose(self, *args, **kwargs)

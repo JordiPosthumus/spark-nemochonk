@@ -42,7 +42,7 @@ index 6fc8019..46e4f97 100644
      op = _get_or_create_workspace(hidden_size, num_streams)
      if op is None:
          return False
-@@ -284,6 +306,35 @@ def _fused_allreduce_wide_write_read_rms_norm(
+@@ -284,9 +306,40 @@ def _fused_allreduce_wide_write_read_rms_norm(
              quantize2,
          )
  
@@ -78,6 +78,12 @@ index 6fc8019..46e4f97 100644
      op = (
          _get_or_create_workspace(hidden_size, num_streams)
          if (
++            torch.cuda.is_available()
++            and torch.cuda.get_device_capability()[0] == 10
++            and
+             streams.dtype == torch.float32
+             and update.dtype == torch.bfloat16
+             and weight.dtype == torch.bfloat16
 diff --git a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mistral/mistral_large5/nvidia/model.py
 index 899fd3d..e307eeb 100644
 --- a/vllm/models/mistral/mistral_large5/nvidia/model.py

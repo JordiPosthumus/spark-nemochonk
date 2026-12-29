@@ -752,6 +752,9 @@ def ensure_bf12_aot_gemv_cache(
             cur = _AOT_LIVE_CACHE_BY_DENSE_PTR.get(_p)
             if cur is not None and cur[0] is _r:
                 _AOT_LIVE_CACHE_BY_DENSE_PTR.pop(_p, None)
+                _AOT_GEMV_CACHES_BY_PTR.pop(_p, None)
+                _L2_PREFETCHED_PTRS.discard(_p)
+                _L2_PREFETCHED_BYTES_BY_PTR.pop(_p, None)
 
         _AOT_LIVE_CACHE_BY_DENSE_PTR[dense_ptr] = (
             weakref.ref(dense_tensor, _on_dense_dead),
