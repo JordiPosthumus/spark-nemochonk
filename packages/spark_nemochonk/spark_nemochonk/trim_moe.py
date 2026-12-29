@@ -421,6 +421,7 @@ def _update_moe_partition_metadata(
         for attr in (
             "intermediate_size_per_partition",
             "intermediate_size_per_partition_unpadded",
+            "intermediate_size",
         ):
             cur = getattr(obj, attr, None)
             if isinstance(cur, int) and cur == padded_per_rank:
