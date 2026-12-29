@@ -75,8 +75,8 @@ index 507164c..f0c8822 100644
 +    layer_id: int,
 +) -> torch.Tensor:
 +    shared_experts, side_s, fork_ev, done_ev = _OVERLAP_SHARED_REG[layer_id]
-+    main_s = torch.cuda.current_stream(ffn_input.device)
-+    main_s.record_event(fork_ev)
++    # fork_ev is recorded on main stream prior to RoCE all_reduce so all_reduce
++    # claims 1 SM and rings the RDMA doorbell before side_s fills the other SMs.
 +    side_s.wait_event(fork_ev)
 +    with torch.cuda.stream(side_s):
 +        out = shared_experts(ffn_input)
@@ -208,7 +208,7 @@ index 507164c..f0c8822 100644
          if gather_routed is not None:
              router_logits = local_router_logits(self.gate, router_input)
              routed_input, _ = self.routed_expert_down_proj(down_proj_input)
-@@ -296,9 +408,40 @@ class MistralLatentMoE(nn.Module):
+@@ -296,9 +408,41 @@ class MistralLatentMoE(nn.Module):
              router_logits, _ = self.gate(router_input)
              routed_input, _ = self.routed_expert_down_proj(down_proj_input)
          routed_output = self.experts(routed_input, router_logits)
@@ -218,10 +218,11 @@ index 507164c..f0c8822 100644
 +            and gather_routed is None
 +            and isinstance(ffn_input, torch.Tensor)
 +        ):
++            _OVERLAP_SHARED_REG[id(self)][2].record(torch.cuda.current_stream(ffn_input.device))
++            routed_output = tensor_model_parallel_all_reduce(routed_output)
 +            tok = torch.ops.vllm.ml5_shared_experts_fork(
 +                ffn_input, routed_output, id(self)
 +            )
-+            routed_output = tensor_model_parallel_all_reduce(routed_output)
 +            routed_output = self.routed_expert_norm(routed_output)
 +            routed_output, _ = self.routed_expert_up_proj(routed_output)
 +            shared_output = torch.ops.vllm.ml5_shared_experts_join(

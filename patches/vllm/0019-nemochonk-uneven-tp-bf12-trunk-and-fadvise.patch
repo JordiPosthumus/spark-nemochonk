@@ -162,7 +162,7 @@ index 22e3d16..83ef6a4 100644
          self._init_moe_metadata()
 +        from spark_nemochonk.bf12_lossless import install_bf12_trunk_hooks
 +
-+        install_bf12_trunk_hooks(self.model)
++        install_bf12_trunk_hooks(self.model, parent_for_lm_head=self)
  
      def _init_moe_metadata(self) -> None:
          self.expert_weights = []
@@ -254,7 +254,7 @@ index b3c39b8..ea070c8 100644
              vllm_config.quant_config = target_quant_config
 +        from spark_nemochonk.bf12_lossless import install_bf12_trunk_hooks
 +
-+        install_bf12_trunk_hooks(self.model)
++        install_bf12_trunk_hooks(self.model, parent_for_lm_head=self)
  
          # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
          self.lm_head = ParallelLMHead(

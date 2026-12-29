@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-// Multi-TP templated zero-skipping & shared-row expert CUDA kernel for SM121 (GB10).
+// Multi-TP templated zero-skipping & shared-row expert CUDA kernel for SM121 (GB10) — v2.
 //
 // Generalized from getrefined/nemochonk-flash-4x-dgx-spark patches 0120 & 0122
 // (Apache-2.0; column-major zero-skip concept from Basalt, MIT) across all TP1..TP8
-// padded shard widths N in {7168, 3584, 2560, 1792, 1536, 1280, 1024}, including
-// TP=3 (N = 2560, where trailing TP3 zero-padded columns automatically evaluate to
-// relu2(0) == 0 and are skipped at zero runtime cost) and exact BF16 clamped-ReLU2
-// rounding matching Mistral/Humming reference arithmetic.
+// padded shard widths N in {7168, 3584, 2560, 1792, 1536, 1280, 1024}, with v2 SM121 upgrades:
+//   1. Per-(layer, rank) `n_valid` static zero-pad skipping in BOTH `fc1_shared` (`w1`) and
+//      `sparse_w2`/`fc2_shared` (`w2`), eliminating 442.4 KB/expert of padded DRAM reads on
+//      whichever physical rank holds the rotated TP=3 light shard (`n_valid = 2048`).
+//   2. 5-cycle Warp-0 Kogge-Stone `__shfl_up_sync` prefix scan + `T == 0` early exit +
+//      lazy `mask[g] != 0` scale loading.
+//   3. `NT_PAIRS = 3` (`TR_PAIR = 512` rows, 64-bit `uint2` 256B/warp coalesced `w2` loads +
+//      `uint4` register scale caching) in `sparse_w2` (`m == 1` draft), preserving exact
+//      0-ULP FP32 column summation order.
+//   4. 1-pass `128-bit uint4` BF16 activation load in `first_shared` (`K = 1536`) and
+//      bit-exact `(x * scale)` `0-ULP` parenthesization parity in `second_shared` (`m >= 2`).
 //
 // Build:
 //   nvcc -O3 -arch=sm_121 -std=c++17 -shared -Xcompiler -fPIC -cudart shared \
@@ -21,10 +28,12 @@ namespace {
 
 constexpr int K = 1536;
 constexpr int TR = 256;
-constexpr int NT = K / TR;      // 6
-constexpr int KT1 = K / 128;    // 12
+constexpr int NT = K / TR;           // 6
+constexpr int TR_PAIR = 512;
+constexpr int NT_PAIRS = K / TR_PAIR; // 3
+constexpr int KT1 = K / 128;         // 12
 constexpr int MR = 4;
-constexpr size_t COLB = K / 2;  // 768
+constexpr size_t COLB = K / 2;       // 768
 
 struct Slot {
     int id;
@@ -182,13 +191,16 @@ __global__ void tile_cols(const uint8_t* src, uint32_t* dst) {
     for (int i = t; i < 1024; i += 256) ((uint4*)D)[i] = ((uint4*)sm)[i];
 }
 
+// v2 `sparse_w2`: `NT_PAIRS = 3` (`TR_PAIR = 512`), 64-bit `uint2` (`256 B`/warp) coalesced
+// loads, `uint4` register scale cache, Kogge-Stone warp scan, and `n_valid` static pad skip.
 template <int N, class ID, int NW, int U, int P>
 __global__ void sparse_w2(
     const float* inter, const uint8_t* W, const uint8_t* Z, const ID* ids,
-    const float* rw, float* out, int topk, int E, float s, float is
+    const float* rw, float* out, int topk, int E, int n_valid, float s, float is
 ) {
     constexpr int G = N / 32;
     constexpr int GP = G / P;
+    static_assert(GP < 32, "GP must fit in one 32-lane warp scan");
     constexpr int NP = GP * 32;
     constexpr size_t WB = size_t(N) * COLB;
     constexpr size_t SB = size_t(G) * K;
@@ -196,75 +208,97 @@ __global__ void sparse_w2(
     __shared__ uint32_t mask[GP];
     __shared__ int pre[GP + 1];
     __shared__ uint16_t list[NP];
-    __shared__ __align__(16) uint32_t sc[GP][TR / 4];
-    __shared__ float red[NW][TR];
+    __shared__ __align__(16) uint32_t sc[GP][TR_PAIR / 4];
+    __shared__ float red[NW][TR_PAIR];
 
-    const int b = blockIdx.x, part = b % P, tile = (b / P) % NT, r = b / (P * NT);
+    const int b = blockIdx.x, part = b % P, tile_pair = (b / P) % NT_PAIRS, r = b / (P * NT_PAIRS);
     const int t = threadIdx.x, w = t >> 5, l = t & 31, c0 = part * NP;
+    const int gp_valid = min(GP, max(0, (n_valid - c0) >> 5));
+    if (gp_valid <= 0) return;
+
     const long long id = ids[r];
     if (id < 0 || id >= E) return;
 
-    const uint8_t* X = W + size_t(id) * WB;
-    const uint8_t* Y = Z + size_t(id) * SB;
-    for (int i = t; i < GP * 16; i += NW * 32) {
-        *(uint4*)&sc[i >> 4][(i & 15) * 4] =
-            *(const uint4*)(Y + size_t(c0 / 32 + (i >> 4)) * K + tile * TR + (i & 15) * 16);
-    }
-    for (int g = w; g < GP; g += NW) {
+    for (int g = w; g < gp_valid; g += NW) {
         float x = relu2(inter[size_t(r) * N + c0 + g * 32 + l], s, is);
         act[g * 32 + l] = x;
         uint32_t m = __ballot_sync(~0u, x != 0.f);
         if (!l) mask[g] = m;
     }
     __syncthreads();
-    if (t <= GP) {
-        int q = 0;
-        for (int g = 0; g < t; g++) q += __popc(mask[g]);
-        pre[t] = q;
+    if (w == 0) {
+        const int cnt = (l < gp_valid) ? __popc(mask[l]) : 0;
+        int scan = cnt;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int n_up = __shfl_up_sync(~0u, scan, off);
+            if (l >= off) scan += n_up;
+        }
+        if (l <= gp_valid) pre[l] = scan - cnt;
     }
     __syncthreads();
-    for (int g = w; g < GP; g += NW) {
-        uint32_t m = mask[g];
-        if ((m >> l) & 1) list[pre[g] + __popc(m & ((1u << l) - 1))] = g * 32 + l;
+    const int T = pre[gp_valid];
+    if (T == 0) return;
+
+    const uint8_t* X = W + size_t(id) * WB;
+    const uint8_t* Y = Z + size_t(id) * SB;
+    for (int g = w; g < gp_valid; g += NW) {
+        const uint32_t m = mask[g];
+        if (m != 0u) {
+            reinterpret_cast<uint4*>(sc[g])[l] =
+                reinterpret_cast<const uint4*>(Y + size_t(c0 / 32 + g) * K + tile_pair * TR_PAIR)[l];
+            if ((m >> l) & 1u) {
+                list[pre[g] + __popc(m & ((1u << l) - 1u))] = static_cast<uint16_t>(g * 32 + l);
+            }
+        }
     }
     __syncthreads();
-    const int T = pre[GP];
-    const uint8_t* C = X + size_t(c0) * COLB + tile * (TR / 2) + l * 4;
-    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    const uint8_t* C = X + size_t(c0) * COLB + tile_pair * (TR_PAIR / 2) + l * 8;
+    float acc[16] = {};
+    int cur_g = -1;
+    uint4 s4 = make_uint4(0u, 0u, 0u, 0u);
+
     for (int i0 = w * U; i0 < T; i0 += NW * U) {
-        uint32_t v[U];
+        uint2 v[U];
         int c[U];
         #pragma unroll
         for (int u = 0; u < U; u++) {
             bool ok = i0 + u < T;
             c[u] = ok ? list[i0 + u] : -1;
-            v[u] = ok ? __ldg((const uint32_t*)(C + size_t(c[u]) * COLB)) : 0u;
+            v[u] = ok ? __ldg(reinterpret_cast<const uint2*>(C + size_t(c[u]) * COLB)) : make_uint2(0u, 0u);
         }
         #pragma unroll
         for (int u = 0; u < U; u++) {
             if (c[u] >= 0) {
                 float x = act[c[u]];
-                uint32_t s0 = sc[c[u] >> 5][l * 2], s1 = sc[c[u] >> 5][l * 2 + 1];
-                float a[8];
-                dec4(v[u] & 0xFFFF, a[0], a[1], a[2], a[3]);
-                dec4(v[u] >> 16, a[4], a[5], a[6], a[7]);
+                const int g = c[u] >> 5;
+                if (g != cur_g) {
+                    cur_g = g;
+                    s4 = reinterpret_cast<const uint4*>(sc[g])[l];
+                }
+                float a0[8], a1[8];
+                dec4(v[u].x & 0xFFFFu, a0[0], a0[1], a0[2], a0[3]);
+                dec4(v[u].x >> 16,     a0[4], a0[5], a0[6], a0[7]);
+                dec4(v[u].y & 0xFFFFu, a1[0], a1[1], a1[2], a1[3]);
+                dec4(v[u].y >> 16,     a1[4], a1[5], a1[6], a1[7]);
                 #pragma unroll
                 for (int j = 0; j < 4; j++) {
-                    acc[j] += a[j] * (x * __uint_as_float(((s0 >> (8 * j)) & 0xFFu) << 23));
-                    acc[4 + j] += a[4 + j] * (x * __uint_as_float(((s1 >> (8 * j)) & 0xFFu) << 23));
+                    acc[j]      += a0[j]     * (x * __uint_as_float(((s4.x >> (8 * j)) & 0xFFu) << 23));
+                    acc[4 + j]  += a0[4 + j] * (x * __uint_as_float(((s4.y >> (8 * j)) & 0xFFu) << 23));
+                    acc[8 + j]  += a1[j]     * (x * __uint_as_float(((s4.z >> (8 * j)) & 0xFFu) << 23));
+                    acc[12 + j] += a1[4 + j] * (x * __uint_as_float(((s4.w >> (8 * j)) & 0xFFu) << 23));
                 }
             }
         }
     }
     #pragma unroll
-    for (int j = 0; j < 8; j++) red[w][l * 8 + j] = acc[j];
+    for (int j = 0; j < 16; j++) red[w][l * 16 + j] = acc[j];
     __syncthreads();
-    if (T) {
-        for (int i = t; i < TR; i += NW * 32) {
-            float p = 0;
-            for (int k = 0; k < NW; k++) p += red[k][i];
-            atomicAdd(&out[size_t(r / topk) * K + tile * TR + i], p * rw[r]);
-        }
+    for (int i = t; i < TR_PAIR; i += NW * 32) {
+        float p = 0;
+        for (int k = 0; k < NW; k++) p += red[k][i];
+        atomicAdd(&out[size_t(r / topk) * K + tile_pair * TR_PAIR + i], p * rw[r]);
     }
 }
 
@@ -278,12 +312,31 @@ __device__ __forceinline__ void first_shared(
     constexpr size_t S1B = size_t(NT1) * KT1 * 1024;
     constexpr int KP = KT1 / P, C = K / P;
     const int t = threadIdx.x, n8c = t >> 5, r8 = (t >> 2) & 7, cg = t & 3;
-    for (int m = 0; m < M; m++) {
-        const uint32_t* x = (const uint32_t*)(a + size_t(q.r[m] / topk) * K + part * C);
-        for (int i = t; i < C / 2; i += 256) {
-            uint32_t v = x[i];
-            sx[m][2 * i] = __uint_as_float(v << 16);
-            sx[m][2 * i + 1] = __uint_as_float(v & 0xFFFF0000u);
+    if constexpr (C == 1536) {
+        // 1-pass 128-bit `uint4` load (192 threads x 8 BF16s = 1536 elements):
+        if (t < 192) {
+            #pragma unroll
+            for (int m = 0; m < M; m++) {
+                const uint4 v4 = __ldg(reinterpret_cast<const uint4*>(a + size_t(q.r[m] / topk) * K + part * C) + t);
+                const int b8 = t * 8;
+                sx[m][b8 + 0] = __uint_as_float(v4.x << 16);
+                sx[m][b8 + 1] = __uint_as_float(v4.x & 0xFFFF0000u);
+                sx[m][b8 + 2] = __uint_as_float(v4.y << 16);
+                sx[m][b8 + 3] = __uint_as_float(v4.y & 0xFFFF0000u);
+                sx[m][b8 + 4] = __uint_as_float(v4.z << 16);
+                sx[m][b8 + 5] = __uint_as_float(v4.z & 0xFFFF0000u);
+                sx[m][b8 + 6] = __uint_as_float(v4.w << 16);
+                sx[m][b8 + 7] = __uint_as_float(v4.w & 0xFFFF0000u);
+            }
+        }
+    } else {
+        for (int m = 0; m < M; m++) {
+            const uint32_t* x = (const uint32_t*)(a + size_t(q.r[m] / topk) * K + part * C);
+            for (int i = t; i < C / 2; i += 256) {
+                uint32_t v = x[i];
+                sx[m][2 * i] = __uint_as_float(v << 16);
+                sx[m][2 * i + 1] = __uint_as_float(v & 0xFFFF0000u);
+            }
         }
     }
     __syncthreads();
@@ -348,14 +401,15 @@ __device__ __forceinline__ void first_shared(
 template <int N, int P, int UK>
 __global__ void fc1_shared(
     const Slot* slots, const __nv_bfloat16* a, const uint8_t* w1, const uint8_t* sf,
-    float* inter, int topk
+    float* inter, int topk, int n_valid
 ) {
     constexpr int NT1 = N / 256;
     __shared__ __align__(16) float sx[MR][K / P];
     const int b = blockIdx.x;
+    const int nt = (b / P) % NT1, part = b % P;
+    if (nt * 256 >= n_valid) return;
     const Slot q = slots[b / (NT1 * P)];
     if (!q.n) return;
-    const int nt = (b / P) % NT1, part = b % P;
     if (q.n == 1) first_shared<N, 1, P, UK>(q, a, w1, sf, inter, topk, nt, part, sx);
     else if (q.n == 2) first_shared<N, 2, P, UK>(q, a, w1, sf, inter, topk, nt, part, sx);
     else if (q.n == 3) first_shared<N, 3, P, UK>(q, a, w1, sf, inter, topk, nt, part, sx);
@@ -370,6 +424,8 @@ __device__ __forceinline__ void second_shared(
 ) {
     const int t = threadIdx.x, w = t >> 5, l = t & 31;
     float acc[M][8] = {};
+    int cur_g = -1;
+    uint32_t s0 = 0u, s1 = 0u;
     for (int i0 = w * U; i0 < T; i0 += NW * U) {
         uint32_t v[U];
         int c[U];
@@ -382,20 +438,26 @@ __device__ __forceinline__ void second_shared(
         #pragma unroll
         for (int u = 0; u < U; u++) {
             if (c[u] >= 0) {
-                uint32_t s0 = sc[c[u] >> 5][l * 2], s1 = sc[c[u] >> 5][l * 2 + 1];
+                const int g = c[u] >> 5;
+                if (g != cur_g) {
+                    cur_g = g;
+                    const uint2 s2 = reinterpret_cast<const uint2*>(sc[g])[l];
+                    s0 = s2.x;
+                    s1 = s2.y;
+                }
                 float a[8];
                 dec4(v[u] & 0xFFFF, a[0], a[1], a[2], a[3]);
                 dec4(v[u] >> 16, a[4], a[5], a[6], a[7]);
                 #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    a[j] *= __uint_as_float(((s0 >> (8 * j)) & 0xFFu) << 23);
-                    a[4 + j] *= __uint_as_float(((s1 >> (8 * j)) & 0xFFu) << 23);
-                }
-                #pragma unroll
                 for (int m = 0; m < M; m++) {
                     float x = act[m][c[u]];
-                    #pragma unroll
-                    for (int j = 0; j < 8; j++) acc[m][j] += a[j] * x;
+                    if (x != 0.f) {
+                        #pragma unroll
+                        for (int j = 0; j < 4; j++) {
+                            acc[m][j]     += a[j]     * (x * __uint_as_float(((s0 >> (8 * j)) & 0xFFu) << 23));
+                            acc[m][4 + j] += a[4 + j] * (x * __uint_as_float(((s1 >> (8 * j)) & 0xFFu) << 23));
+                        }
+                    }
                 }
             }
         }
@@ -405,13 +467,11 @@ __device__ __forceinline__ void second_shared(
         for (int j = 0; j < 8; j++) red[w][m][l * 8 + j] = acc[m][j];
     }
     __syncthreads();
-    if (T) {
-        for (int m = 0; m < M; m++) {
-            for (int i = t; i < TR; i += NW * 32) {
-                float p = 0;
-                for (int k = 0; k < NW; k++) p += red[k][m][i];
-                atomicAdd(&out[size_t(q.r[m] / topk) * K + tile * TR + i], p * rw[q.r[m]]);
-            }
+    for (int m = 0; m < M; m++) {
+        for (int i = t; i < TR; i += NW * 32) {
+            float p = 0;
+            for (int k = 0; k < NW; k++) p += red[k][m][i];
+            atomicAdd(&out[size_t(q.r[m] / topk) * K + tile * TR + i], p * rw[q.r[m]]);
         }
     }
 }
@@ -419,10 +479,11 @@ __device__ __forceinline__ void second_shared(
 template <int N, int NW, int U, int P>
 __global__ void fc2_shared(
     const Slot* slots, const float* inter, const uint8_t* W, const uint8_t* Z,
-    const float* rw, float* out, int topk, float s, float is
+    const float* rw, float* out, int topk, int n_valid, float s, float is
 ) {
     constexpr int G = N / 32;
     constexpr int GP = G / P;
+    static_assert(GP < 32, "GP must fit in one 32-lane warp scan");
     constexpr int NP = GP * 32;
     constexpr size_t WB = size_t(N) * COLB;
     constexpr size_t SB = size_t(G) * K;
@@ -435,15 +496,13 @@ __global__ void fc2_shared(
 
     const int b = blockIdx.x, part = b % P, tile = (b / P) % NT;
     const int t = threadIdx.x, w = t >> 5, l = t & 31, c0 = part * NP;
+    const int gp_valid = min(GP, max(0, (n_valid - c0) >> 5));
+    if (gp_valid <= 0) return;
+
     const Slot q = slots[b / (P * NT)];
     if (!q.n) return;
 
-    const uint8_t* Y = Z + size_t(q.id) * SB;
-    for (int i = t; i < GP * 16; i += NW * 32) {
-        *(uint4*)&sc[i >> 4][(i & 15) * 4] =
-            *(const uint4*)(Y + size_t(c0 / 32 + (i >> 4)) * K + tile * TR + (i & 15) * 16);
-    }
-    for (int g = w; g < GP; g += NW) {
+    for (int g = w; g < gp_valid; g += NW) {
         bool any = false;
         for (int m = 0; m < q.n; m++) {
             float x = relu2(inter[size_t(q.r[m]) * N + c0 + g * 32 + l], s, is);
@@ -454,18 +513,32 @@ __global__ void fc2_shared(
         if (!l) mask[g] = u;
     }
     __syncthreads();
-    if (t <= GP) {
-        int k = 0;
-        for (int g = 0; g < t; g++) k += __popc(mask[g]);
-        pre[t] = k;
+    if (w == 0) {
+        const int cnt = (l < gp_valid) ? __popc(mask[l]) : 0;
+        int scan = cnt;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int n_up = __shfl_up_sync(~0u, scan, off);
+            if (l >= off) scan += n_up;
+        }
+        if (l <= gp_valid) pre[l] = scan - cnt;
     }
     __syncthreads();
-    for (int g = w; g < GP; g += NW) {
+    const int T = pre[gp_valid];
+    if (T == 0) return;
+
+    const uint8_t* Y = Z + size_t(q.id) * SB;
+    for (int g = w; g < gp_valid; g += NW) {
         uint32_t m = mask[g];
-        if ((m >> l) & 1) list[pre[g] + __popc(m & ((1u << l) - 1))] = g * 32 + l;
+        if (m != 0u) {
+            reinterpret_cast<uint2*>(sc[g])[l] =
+                reinterpret_cast<const uint2*>(Y + size_t(c0 / 32 + g) * K + tile * TR)[l];
+            if ((m >> l) & 1u) {
+                list[pre[g] + __popc(m & ((1u << l) - 1u))] = static_cast<uint16_t>(g * 32 + l);
+            }
+        }
     }
     __syncthreads();
-    const int T = pre[GP];
     const uint8_t* C = W + size_t(q.id) * WB + size_t(c0) * COLB + tile * (TR / 2) + l * 4;
     if (q.n == 1) second_shared<1, NW, U, NP>(q, C, T, act, list, sc, red, rw, out, topk, tile);
     else if (q.n == 2) second_shared<2, NW, U, NP>(q, C, T, act, list, sc, red, rw, out, topk, tile);
@@ -497,18 +570,18 @@ struct Ops {
 
     static int run(
         const void* inter, const void* W, const void* S, const void* ids, int id64,
-        const void* rw, void* sum, void* out, int rt, int topk, int E, float s, cudaStream_t st
+        const void* rw, void* sum, void* out, int rt, int topk, int E, int n_valid, float s, cudaStream_t st
     ) {
-        const int B = rt * NT * P;
+        const int B = rt * NT_PAIRS * P;
         if (id64) {
             sparse_w2<N, int64_t, 4, 8, P><<<B, 128, 0, st>>>(
                 (const float*)inter, (const uint8_t*)W, (const uint8_t*)S,
-                (const int64_t*)ids, (const float*)rw, (float*)sum, topk, E, s, 1.f / s
+                (const int64_t*)ids, (const float*)rw, (float*)sum, topk, E, n_valid, s, 1.f / s
             );
         } else {
             sparse_w2<N, int32_t, 4, 8, P><<<B, 128, 0, st>>>(
                 (const float*)inter, (const uint8_t*)W, (const uint8_t*)S,
-                (const int32_t*)ids, (const float*)rw, (float*)sum, topk, E, s, 1.f / s
+                (const int32_t*)ids, (const float*)rw, (float*)sum, topk, E, n_valid, s, 1.f / s
             );
         }
         int words = rt / topk * K / 2;
@@ -518,26 +591,30 @@ struct Ops {
 
     static int fc1(
         const void* ids, int id64, void* slots, const void* a, const void* w1,
-        const void* sf, void* inter, int rt, int topk, int E, cudaStream_t st
+        const void* sf, void* inter, int rt, int topk, int E, int n_valid, cudaStream_t st
     ) {
         if (rt > 512 || E > 512) return -1;
         if (id64) group_slots<int64_t><<<1, 256, 0, st>>>((const int64_t*)ids, (Slot*)slots, rt, E);
         else group_slots<int32_t><<<1, 256, 0, st>>>((const int32_t*)ids, (Slot*)slots, rt, E);
-        fc1_shared<N, 1, 2><<<rt * NT1, 256, 0, st>>>(
-            (const Slot*)slots, (const __nv_bfloat16*)a, (const uint8_t*)w1,
-            (const uint8_t*)sf, (float*)inter, topk
-        );
+        if (n_valid > 0) {
+            fc1_shared<N, 1, 2><<<rt * NT1, 256, 0, st>>>(
+                (const Slot*)slots, (const __nv_bfloat16*)a, (const uint8_t*)w1,
+                (const uint8_t*)sf, (float*)inter, topk, n_valid
+            );
+        }
         return int(cudaGetLastError());
     }
 
     static int fc2(
         const void* slots, const void* inter, const void* W, const void* S,
-        const void* rw, void* sum, void* out, int rt, int topk, float s, cudaStream_t st
+        const void* rw, void* sum, void* out, int rt, int topk, int n_valid, float s, cudaStream_t st
     ) {
-        fc2_shared<N, 4, 8, P><<<rt * NT * P, 128, 0, st>>>(
-            (const Slot*)slots, (const float*)inter, (const uint8_t*)W,
-            (const uint8_t*)S, (const float*)rw, (float*)sum, topk, s, 1.f / s
-        );
+        if (n_valid > 0) {
+            fc2_shared<N, 4, 8, P><<<rt * NT * P, 128, 0, st>>>(
+                (const Slot*)slots, (const float*)inter, (const uint8_t*)W,
+                (const uint8_t*)S, (const float*)rw, (float*)sum, topk, n_valid, s, 1.f / s
+            );
+        }
         int words = rt / topk * K / 2;
         finish_sums<<<(words + 255) / 256, 256, 0, st>>>((float*)sum, (uint32_t*)out, words);
         return int(cudaGetLastError());
@@ -557,6 +634,10 @@ struct Ops {
         case 1024: return Ops<1024, 4>::CALL; \
         default: return -2; \
     }
+
+extern "C" int zs_abi_version() {
+    return 2;
+}
 
 extern "C" int zs_supported_n(int n) {
     switch (n) {
@@ -600,21 +681,21 @@ extern "C" int zs_tile(const void* W, void* w2, int E, int n, void* st) {
 
 extern "C" int zs_run(
     const void* inter, const void* W, const void* S, const void* ids, int id64,
-    const void* rw, void* sum, void* out, int rt, int topk, int E, int n, float s, void* st
+    const void* rw, void* sum, void* out, int rt, int topk, int E, int n, int n_valid, float s, void* st
 ) {
-    DISPATCH_N(n, run(inter, W, S, ids, id64, rw, sum, out, rt, topk, E, s, (cudaStream_t)st));
+    DISPATCH_N(n, run(inter, W, S, ids, id64, rw, sum, out, rt, topk, E, n_valid, s, (cudaStream_t)st));
 }
 
 extern "C" int zs_fc1(
     const void* ids, int id64, void* slots, const void* a, const void* w1,
-    const void* sf, void* inter, int rt, int topk, int E, int n, void* st
+    const void* sf, void* inter, int rt, int topk, int E, int n, int n_valid, void* st
 ) {
-    DISPATCH_N(n, fc1(ids, id64, slots, a, w1, sf, inter, rt, topk, E, (cudaStream_t)st));
+    DISPATCH_N(n, fc1(ids, id64, slots, a, w1, sf, inter, rt, topk, E, n_valid, (cudaStream_t)st));
 }
 
 extern "C" int zs_fc2(
     const void* slots, const void* inter, const void* W, const void* S,
-    const void* rw, void* sum, void* out, int rt, int topk, int n, float s, void* st
+    const void* rw, void* sum, void* out, int rt, int topk, int n, int n_valid, float s, void* st
 ) {
-    DISPATCH_N(n, fc2(slots, inter, W, S, rw, sum, out, rt, topk, s, (cudaStream_t)st));
+    DISPATCH_N(n, fc2(slots, inter, W, S, rw, sum, out, rt, topk, n_valid, s, (cudaStream_t)st));
 }

@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 
 def register() -> None:
-    """Install Spark NemoChonk 0.1.1 uneven-TP, BF12+CSR, CERT=2, O_DIRECT, RoCE, and zero-skip hooks."""
+    """Install Spark NemoChonk 0.1.2 uneven-TP, BF12+CSR, CERT=2, L2-prefetch, O_DIRECT, RoCE, and zero-skip hooks."""
     from . import is_sm120_family
     from .cert2_lmhead import install_cert2_runner_sample_hook
     from .direct_io import (
@@ -36,4 +36,4 @@ def register() -> None:
         from .zero_skip import maybe_install_multi_tp_zero_skip
 
         maybe_install_multi_tp_zero_skip()
-    logger.debug("Registered spark_nemochonk 0.1.1 plugin.")
+    logger.debug("Registered spark_nemochonk 0.1.2 plugin.")

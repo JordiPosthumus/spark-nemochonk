@@ -149,7 +149,7 @@ def pack_linear_layer_bf12_inplace(
     # Defer M-bucket compilation into the parallel offline CompilePool batch
     # (flushed before profile_run) unless parallel compilation is disabled.
     defer_compile = os.environ.get("VLLM_NEMOCHONK_BF12_PARALLEL_COMPILE", "1") == "1"
-    for m_cap in (8, 16, 24, 32, 48, 64, 96, 128):
+    for m_cap in range(8, min(128, max(8, bf12_max_gemv_rows())) + 1, 8):
         if defer_compile:
             _PENDING_BF12_SPECS.append(
                 (n, k, m_cap, torch.bfloat16, packed.exp_lut, w_contig.device)
@@ -303,13 +303,21 @@ class _BF12QuantMethodProxy:
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bf12_out = apply_bf12_linear_if_packed(layer, x, bias=bias)
-        if bf12_out is not None:
-            return bf12_out
-        return self._inner.apply(layer, x, bias=bias)
+        out = bf12_out if bf12_out is not None else self._inner.apply(layer, x, bias=bias)
+        l2_plan = getattr(layer, "_nemochonk_l2pf_plan", None)
+        if l2_plan is not None and x.is_cuda:
+            from .l2_prefetch import L2Prefetcher
+
+            num_toks = int(x.reshape(-1, x.shape[-1]).shape[0])
+            L2Prefetcher.get(x.device).issue(l2_plan, num_toks)
+        return out
 
 
-def install_bf12_trunk_hooks(root: Any) -> int:
-    """Attach `_BF12QuantMethodProxy` to eligible unquantized BF16 linears under `root`."""
+def install_bf12_trunk_hooks(root: Any, *, parent_for_lm_head: Any = None) -> int:
+    """Attach `_BF12QuantMethodProxy` and SM121 L2 prefetch windows under `root`."""
+    from .l2_prefetch import install_model_l2_prefetch_hooks
+
+    install_model_l2_prefetch_hooks(root, parent_for_lm_head=parent_for_lm_head)
     if not is_bf12_trunk_enabled():
         return 0
     hooked = 0

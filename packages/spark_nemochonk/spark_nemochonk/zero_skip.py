@@ -75,16 +75,20 @@ def maybe_install_multi_tp_zero_skip() -> bool:
 
     ptr, num = ctypes.c_void_p, ctypes.c_int
     lib = ctypes.CDLL(lib_path)
+    if hasattr(lib, "zs_abi_version"):
+        lib.zs_abi_version.restype, lib.zs_abi_version.argtypes = num, []
+        if int(lib.zs_abi_version()) != 2:
+            raise RuntimeError(f"libzskip.so ABI mismatch in {lib_path}: expected 2")
     lib.zs_supported_n.restype, lib.zs_supported_n.argtypes = num, [num]
     lib.zs_bytes.restype, lib.zs_bytes.argtypes = ctypes.c_size_t, [num, num, num]
     lib.zs_slot_bytes.restype, lib.zs_slot_bytes.argtypes = ctypes.c_size_t, [num]
     lib.zs_build.restype, lib.zs_build.argtypes = num, [ptr, ptr, ptr, ptr, num, num, ptr]
     lib.zs_tile.restype, lib.zs_tile.argtypes = num, [ptr, ptr, num, num, ptr]
-    lib.zs_fc1.restype, lib.zs_fc1.argtypes = num, [ptr, num, ptr, ptr, ptr, ptr, ptr, num, num, num, num, ptr]
-    lib.zs_fc2.restype, lib.zs_fc2.argtypes = num, [ptr, ptr, ptr, ptr, ptr, ptr, ptr, num, num, num, ctypes.c_float, ptr]
-    lib.zs_run.restype, lib.zs_run.argtypes = num, [ptr, ptr, ptr, ptr, num, ptr, ptr, ptr, num, num, num, num, ctypes.c_float, ptr]
+    lib.zs_fc1.restype, lib.zs_fc1.argtypes = num, [ptr, num, ptr, ptr, ptr, ptr, ptr, num, num, num, num, num, ptr]
+    lib.zs_fc2.restype, lib.zs_fc2.argtypes = num, [ptr, ptr, ptr, ptr, ptr, ptr, ptr, num, num, num, num, ctypes.c_float, ptr]
+    lib.zs_run.restype, lib.zs_run.argtypes = num, [ptr, ptr, ptr, ptr, num, ptr, ptr, ptr, num, num, num, num, num, ctypes.c_float, ptr]
 
-    scales: dict[int, tuple[torch.Tensor, int]] = {}  # w2 ptr -> (col-scales, n_inter)
+    scales: dict[int, tuple[torch.Tensor, int, int]] = {}  # w2 ptr -> (col-scales, n_inter, n_valid)
     twins: dict[int, Any] = {}
     tiles_by_n: dict[int, torch.Tensor] = {}
     sums: list[torch.Tensor] = []
@@ -169,6 +173,10 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                 stream(),
             )
             need(err == 0, f"zs_build failed: {err}")
+            # Auto-detect active (non-zero-padded) 256-column blocks for this rank's water-filling shard:
+            blk_nz = scratch_tile.view(experts, n // 256, 256 * 768).any(dim=(0, 2))
+            nz_idx = torch.nonzero(blk_nz, as_tuple=False)
+            n_valid = int((int(nz_idx[-1].item()) + 1) * 256) if nz_idx.numel() > 0 else 0
             before = flat[::4097].clone()
             flat.copy_(scratch_tile)
             err = lib.zs_tile(key, scratch_tile.data_ptr(), experts, n, stream())
@@ -177,7 +185,7 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                 torch.equal(scratch_tile[::4097], before),
                 "rebuilt b12x tiles differ from original",
             )
-        scales[key] = (own, n)
+        scales[key] = (own, n, n_valid)
         twins[key] = twin(prepared, key, scratch_tile)
         need(
             twins[key].w2_fp4.data_ptr() == scratch_tile.data_ptr(),
@@ -191,7 +199,7 @@ def maybe_install_multi_tp_zero_skip() -> bool:
         key = convert(prepared)
         small = int(hidden_states.shape[0]) <= rows
         if twins[key] is not None and not small:
-            _, n_inter = scales[key]
+            _, n_inter, _ = scales[key]
             scratch_tile = tiles_by_n[n_inter]
             err = lib.zs_tile(
                 key, scratch_tile.data_ptr(), int(prepared.num_experts), n_inter, stream()
@@ -231,7 +239,7 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                     "scratch tiles entered small-step decode path",
                 )
                 return original(**kw)
-            own, n_inter = entry
+            own, n_inter, n_valid = entry
             m, k, n, topk, experts = (
                 int(kw[x]) for x in ("m", "k", "n", "num_topk", "weight_E")
             )
@@ -270,10 +278,14 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                 topk,
                 experts,
                 n,
+                n_valid,
                 stream(),
             )
             need(err == 0, f"zs_fc1 failed: {err}")
-            if m >= 32:
+            shared_w2_min_m = int(
+                os.environ.get("VLLM_NEMOCHONK_ZERO_SKIP_SHARED_W2_MIN_M", "32")
+            )
+            if m >= shared_w2_min_m:
                 err = lib.zs_fc2(
                     slots[0].data_ptr(),
                     inter.data_ptr(),
@@ -285,6 +297,7 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                     m * topk,
                     topk,
                     n,
+                    n_valid,
                     float(kw["relu2_clamp_scale"]),
                     stream(),
                 )
@@ -302,6 +315,7 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                     topk,
                     experts,
                     n,
+                    n_valid,
                     float(kw["relu2_clamp_scale"]),
                     stream(),
                 )

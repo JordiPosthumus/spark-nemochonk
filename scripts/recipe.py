@@ -389,7 +389,7 @@ def resolve(recipe: dict, shape_name: str) -> dict:
     ]
 
     spec_schedule = (
-        f',\"num_speculative_tokens_per_batch_size\":[[1,4,{drafts}],[5,{max(64, max_seqs)},2]]'
+        f',\"num_speculative_tokens_per_batch_size\":[[1,2,{drafts}],[3,{max(64, max_seqs)},2]]'
         if drafts >= 3
         else ""
     )

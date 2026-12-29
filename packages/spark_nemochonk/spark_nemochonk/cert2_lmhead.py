@@ -68,11 +68,11 @@ def is_free_bf16_lmhead_enabled() -> bool:
 
 
 def cert2_max_rows() -> int:
-    return int(os.environ.get("VLLM_NEMOCHONK_CERT2_MAX_M", "64"))
+    return int(os.environ.get("VLLM_NEMOCHONK_CERT2_MAX_M", "4"))
 
 
 def cert2_survivor_cap() -> int:
-    return int(os.environ.get("VLLM_NEMOCHONK_CERT2_MAX_SURVIVORS", "512"))
+    return int(os.environ.get("VLLM_NEMOCHONK_CERT2_MAX_SURVIVORS", "1024"))
 
 
 def cert2_lib_path() -> str:
