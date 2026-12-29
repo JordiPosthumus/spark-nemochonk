@@ -116,7 +116,7 @@ def load_cert2_lib() -> ctypes.CDLL | None:
 
         lib.cert2_compact_and_eval_bf12.argtypes = [
             vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
-            cu32, cu32, cu32, cu32, vp, ci, ci, ci, ci, ci, ci, vp,
+            cu32, cu32, cu32, cu32, vp, ci, ci, ci, ci, ci, ci, ci, vp,
         ]
         lib.cert2_compact_and_eval_bf12.restype = ci
 
@@ -354,6 +354,12 @@ def try_cert2_screened_get_logits(
     local_pkt = cert2_w.packet_buf[:, :pkt_words]
     lut0, lut1, lut2, lut3 = bf12_w.lut_u32
     exp_idx = ctx.expanded_idx_mapping
+    max_num_reqs = min(
+        int(ctx.temperature_gpu.shape[0]),
+        int(ctx.min_p_gpu.shape[0]),
+    )
+    if int(exp_idx.shape[0]) < m or max_num_reqs <= 0:
+        return None
     if exp_idx.dtype != torch.int64:
         exp_idx = exp_idx.to(torch.int64)
     exp_idx_c = exp_idx[:m].contiguous()
@@ -380,6 +386,7 @@ def try_cert2_screened_get_logits(
         cert2_w.k,
         vocab_start,
         s_cap,
+        max_num_reqs,
         st,
     )
     if err != 0:

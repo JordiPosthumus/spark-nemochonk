@@ -389,13 +389,18 @@ __global__ void cert2_select_survivors_kernel(
     int M,
     int N,
     int N_valid,
-    int s_cap
+    int s_cap,
+    int max_num_reqs
 ) {
     const int m = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (m >= M || i >= N_valid) return;
 
     const int64_t req_idx = expanded_idx_mapping[m];
+    if (req_idx < 0 || req_idx >= max_num_reqs) {
+        atomicExch(reinterpret_cast<int*>(packet_out), 1);
+        return;
+    }
     const float T = temp_gpu[req_idx];
     const float lb_star = global_lb_star[m];
     const float ub = ub_in[static_cast<size_t>(m) * N + i];
@@ -684,9 +689,10 @@ extern "C" int cert2_compact_and_eval_bf12(
     int K,
     int vocab_start,
     int s_cap,
+    int max_num_reqs,
     void* stream
 ) {
-    if (M <= 0 || N <= 0 || (K % GROUP_K) != 0 || s_cap <= 0) {
+    if (M <= 0 || N <= 0 || (K % GROUP_K) != 0 || s_cap <= 0 || max_num_reqs <= 0) {
         return -2;
     }
     cudaStream_t st = static_cast<cudaStream_t>(stream);
@@ -704,7 +710,8 @@ extern "C" int cert2_compact_and_eval_bf12(
         M,
         N,
         N_valid,
-        s_cap
+        s_cap,
+        max_num_reqs
     );
 
     const int eval_blocks = (s_cap + 3) / 4;

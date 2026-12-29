@@ -336,13 +336,40 @@ def install_roce_worker_busy_hook() -> bool:
         wrapped_sample_tokens._spark_nemochonk_roce_hook = True  # type: ignore[attr-defined]
         worker_cls.sample_tokens = wrapped_sample_tokens
 
+    orig_det_mem = getattr(worker_cls, "determine_available_memory", None)
+    if orig_det_mem is not None and not getattr(orig_det_mem, "_spark_nemochonk_roce_hook", False):
+
+        def wrapped_determine_available_memory(self: Any, *args: Any, **kwargs: Any) -> Any:
+            token = ROCE_LEASE.enter("spin")
+            try:
+                return orig_det_mem(self, *args, **kwargs)
+            except Exception as exc:
+                report = _query_tp_roce_failure()
+                if report:
+                    logger.error("SparkNet RoCE collective fail-stop root cause: %s", report)
+                    raise RuntimeError(report) from exc
+                raise
+            finally:
+                ROCE_LEASE.exit(token)
+
+        wrapped_determine_available_memory._spark_nemochonk_roce_hook = True  # type: ignore[attr-defined]
+        worker_cls.determine_available_memory = wrapped_determine_available_memory
+
     orig_warmup = getattr(worker_cls, "compile_or_warm_up_model", None)
     if orig_warmup is not None and not getattr(orig_warmup, "_spark_nemochonk_roce_hook", False):
 
         def wrapped_compile_or_warm_up_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+            token = ROCE_LEASE.enter("spin")
             try:
                 return orig_warmup(self, *args, **kwargs)
+            except Exception as exc:
+                report = _query_tp_roce_failure()
+                if report:
+                    logger.error("SparkNet RoCE collective fail-stop root cause: %s", report)
+                    raise RuntimeError(report) from exc
+                raise
             finally:
+                ROCE_LEASE.exit(token)
                 ROCE_LEASE.flush(sync_stream=True)
                 oneshot = sys.modules.get("sparknet.oneshot")
                 freeze_fn = getattr(oneshot, "freeze_kernel_resolution", None) if oneshot is not None else None
