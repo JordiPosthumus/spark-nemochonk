@@ -53,11 +53,33 @@ def test_all_recipe_shapes_resolve_with_zero_offline_problems() -> None:
         idx = args.index("--limit-mm-per-prompt")
         assert args[idx + 1] == "{}"
 
-        # Enforce spark_nemochonk plugin activation & lossless env invariants.
+        # Enforce spark_nemochonk 0.2.0 Wave-1 image, plugin activation & lossless env invariants.
+        assert cluster["container"]["image"] == "spark-nemochonk:0.2.0"
+        assert (
+            cluster["container"]["expected_labels"][
+                "local.spark-nemochonk.spark_nemochonk.version"
+            ]
+            == "0.2.0"
+        )
+        assert (
+            cluster["container"]["expected_labels"][
+                "local.spark-nemochonk.sparknet.tree"
+            ]
+            == "b0b7e7af830412b30c07bb52340aed065f59792f"
+        )
         env0 = expected_environment(cluster, nodes["nodes"][0])
         assert env0["VLLM_PLUGINS"] == "spark_nemochonk"
+        assert env0["VLLM_HUMMING_BATCH_INVARIANT"] == "1"
         assert env0["VLLM_NEMOCHONK_BF12_TRUNK"] == "1"
         assert env0["VLLM_NEMOCHONK_BF12_VERIFY"] == "1"
+        assert env0["VLLM_NEMOCHONK_FUSED_ROCE_WIDERESIDUAL"] == "1"
+        assert env0["VLLM_NEMOCHONK_L2_PREFETCH_MAX_TOKENS"] == "16"
+        assert env0["VLLM_NEMOCHONK_CERT2_MAX_M"] == "64"
+        assert env0["VLLM_NEMOCHONK_EARNED_DRAFT_DEPTH"] == "1"
+        assert env0["VLLM_NEMOCHONK_EOS_DRAFT_STOP"] == "1"
+        assert env0["VLLM_NEMOCHONK_MTP_SHARED_CERT2"] == "0"
+        assert env0["VLLM_NEMOCHONK_TRIM_PADDED_MOE"] == "1"
+        assert env0["VLLM_NEMOCHONK_DIRECT_SHARD_LOAD"] == "1"
         assert "VLLM_ML5_TRUNK" not in env0  # Never enable lossy MXFP8 trunk!
         assert "VLLM_ML5_DENSE_DECODE_BITS" not in env0  # Never enable lossy 6-bit shadow trunk!
 

@@ -1,21 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
-"""0-ULP Exact `CERT=2` Outward-Rounded 128-Col Group INT8 Screened `lm_head` + Free-BF16 Driver.
+"""0-ULP Exact `CERT=2` Outward-Rounded 128-Col Group INT8 Screened `lm_head` (`M = 1..64` + Coupled Gumbel-Max) + Free-BF16 Driver.
+
+Attribution & Lineage:
+- Modeled on and adapted from **Christopher Owen's** `M = 1..64` `CERT=2` certified
+  two-pass vocabulary screening and Coupled Gumbel-Max Philox4x32-10 sampling in
+  `christopherowen/spark-ds41f`:
+  * `packages/spark_ds41/spark_ds41/tilelang/vocab.py` (`408d19a23`, `32151eb3c`,
+    `03e2d903d`)
+  * `packages/spark_ds41/spark_ds41/sampling/tilelang_sampling.py` (`408d19a23`)
+  * `experiments/2026-12-22-sampled-head-screen-rows/README.md` (`aec4f0959`)
 
 Implements:
 1. Lazy post-drafter packing of untied `lm_head` into `BF12+CSR` (`0-ULP` lossless)
-   plus optional `CERT=2` outward-rounded 128-column group INT8 screening tables,
+   plus `CERT=2` outward-rounded 128-column group INT8 screening tables (`M = 1..64`:
+   persistent SIMT `128-bit int4` `4x __dp4a` for `M <= 4`, and AoT SM121 Tensor-Core
+   `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` for `5 <= M <= 64`),
    followed by freeing the duplicate `0.92 GiB/rank` BF16 `lm_head.weight` tensor
    into a 2-D `(0, K)` placeholder parameter.
 2. `GPUModelRunner.sample` eager sampling-context propagation (`ContextVar`) so
    `LogitsProcessor._get_logits` knows when every request in the step uses greedy
-   (`temperature == 0`) or `min_p > 0` (`temperature > 0, min_p > 0`) without
+   (`temperature == 0`), `min_p > 0` (`temperature > 0, min_p > 0`), or non-speculative
+   Philox4x32-10 Coupled Gumbel-Max (`temperature > 0, min_p == 0`) without
    logprobs, penalties, logit_bias, bad_words, or grammar masks.
 3. Exact survivor-only `BF12+CSR` refinement and compact `(int32 id, float32 logit)`
-   TP `all_gather` (`<256 KiB`, routed through SparkNet one-shot RDMA instead of
-   `4.2–50.4 MiB` NCCL `all_gather`), with rank-symmetric full-vocab `BF12+CSR`
-   fallback whenever any rank exceeds `VLLM_NEMOCHONK_CERT2_MAX_SURVIVORS` (`512`).
-4. A bit-accurate IEEE-754 outward-rounded PyTorch/NumPy CPU reference engine for
-   offline mathematical proof testing on macOS / non-CUDA hosts.
+   TP `all_gather` (sized dynamically inside SparkNet's one-shot RDMA budget across
+   `M = 1..64` instead of `4.2–67.1 MiB` full-vocab `all_gather`), with rank-symmetric
+   full-vocab `BF12+CSR` fallback whenever any rank exceeds `max_survivors`.
+4. A bit-accurate IEEE-754 outward-rounded PyTorch/NumPy CPU reference engine
+   (including Philox4x32-10 Coupled Gumbel-Max) for offline mathematical proof
+   testing on macOS / non-CUDA hosts.
 """
 
 from __future__ import annotations
@@ -52,6 +65,8 @@ class Cert2SamplingContext:
     temperature_gpu: Any
     min_p_gpu: Any
     num_logit_rows: int
+    seeds_gpu: Any = None
+    pos_gpu: Any = None
 
 
 _ACTIVE_CERT2_CTX: contextvars.ContextVar[Cert2SamplingContext | None] = (
@@ -75,11 +90,38 @@ def is_free_bf16_lmhead_enabled() -> bool:
 
 
 def cert2_max_rows() -> int:
-    return int(os.environ.get("VLLM_NEMOCHONK_CERT2_MAX_M", "4"))
+    return int(os.environ.get("VLLM_NEMOCHONK_CERT2_MAX_M", "64"))
 
 
 def cert2_survivor_cap() -> int:
     return int(os.environ.get("VLLM_NEMOCHONK_CERT2_MAX_SURVIVORS", "1024"))
+
+
+def is_cert2_coupled_gumbel_enabled() -> bool:
+    return os.environ.get("VLLM_NEMOCHONK_CERT2_COUPLED_GUMBEL", "1") == "1"
+
+
+def cert2_allgather_max_bytes() -> int:
+    return int(os.environ.get("SPARKNET_ROCE_ALLGATHER_MAX_BYTES", str(2 << 20)))
+
+
+def cert2_effective_survivor_cap(m: int, tp_size: int = 1) -> int:
+    """Effective per-row survivor cap fitting `[tp_size, 1 + m + m * s_cap]` int64 inside SparkNet RDMA."""
+    raw_cap = max(1, cert2_survivor_cap())
+    if tp_size <= 1 or m <= 0:
+        return raw_cap
+    budget_bytes = cert2_allgather_max_bytes()
+    if budget_bytes <= 0:
+        return raw_cap
+    usable_bytes = max(1024, budget_bytes - 4096)
+    max_words_per_rank = usable_bytes // (8 * tp_size)
+    if max_words_per_rank <= 1 + m:
+        return min(raw_cap, 32)
+    rdma_cap = (max_words_per_rank - 1 - m) // m
+    if rdma_cap >= raw_cap:
+        return raw_cap
+    aligned = max(32, (rdma_cap // 32) * 32)
+    return min(raw_cap, aligned)
 
 
 def cert2_lib_path() -> str:
@@ -136,6 +178,21 @@ def load_cert2_lib() -> ctypes.CDLL | None:
         lib.cert2_packet_argmax.argtypes = [vp, vp, vp, vp, ci, ci, ci, ci, vp]
         lib.cert2_packet_argmax.restype = ci
 
+        if hasattr(lib, "cert2_quant_act_and_screen_ex"):
+            lib.cert2_quant_act_and_screen_ex.argtypes = [
+                vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
+                vp, vp, vp, vp, vp, vp, vp, vp,
+                ci, ci, ci, ci, ci, ci, vp,
+            ]
+            lib.cert2_quant_act_and_screen_ex.restype = ci
+
+        if hasattr(lib, "cert2_compact_and_eval_bf12_ex"):
+            lib.cert2_compact_and_eval_bf12_ex.argtypes = [
+                vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
+                cu32, cu32, cu32, cu32, vp, ci, ci, ci, ci, ci, ci, ci, vp,
+            ]
+            lib.cert2_compact_and_eval_bf12_ex.restype = ci
+
         _CERT2_LIB = lib
         return lib
     except OSError as exc:
@@ -156,12 +213,16 @@ class Cert2PackedHead:
     g: int
     # Lazily grown device workspace for M <= cert2_max_rows():
     ws_m_cap: int = 0
+    ws_s_cap: int = 0
     q_x: Any = None
     s_x: Any = None
     norm_x: Any = None
     norm_err_x: Any = None
     ub_buf: Any = None
     local_lb_max: Any = None
+    row_mode_buf: Any = None
+    row_temp_buf: Any = None
+    row_word_seed_buf: Any = None
     survivor_rows: Any = None
     packet_buf: Any = None
     argmax_buf: Any = None
@@ -175,10 +236,13 @@ class Cert2PackedHead:
 
     def ensure_workspace(self, m: int, s_cap: int, device: Any) -> None:
         need_m = max(int(m), self.ws_m_cap)
+        need_s = max(int(s_cap), self.ws_s_cap)
         pkt_words = 1 + m + m * s_cap
         if (
             self.q_x is not None
             and self.ws_m_cap >= m
+            and self.ws_s_cap >= s_cap
+            and self.row_mode_buf is not None
             and self.survivor_rows is not None
             and int(self.survivor_rows.shape[0]) >= m * s_cap
             and self.packet_buf is not None
@@ -187,18 +251,21 @@ class Cert2PackedHead:
             and self.overflow_gpu is not None
         ):
             return
-        cap = max(need_m, 16)
+        cap = max(need_m, 64 if need_m > 16 else 16)
         self.q_x = torch.empty((cap, self.k), dtype=torch.int8, device=device)
         self.s_x = torch.empty((cap, self.g), dtype=torch.float32, device=device)
         self.norm_x = torch.empty((cap, self.g), dtype=torch.float32, device=device)
         self.norm_err_x = torch.empty((cap, self.g), dtype=torch.float32, device=device)
         self.ub_buf = torch.empty((cap, self.n), dtype=torch.float32, device=device)
         self.local_lb_max = torch.empty((cap,), dtype=torch.float32, device=device)
+        self.row_mode_buf = torch.zeros((cap,), dtype=torch.int32, device=device)
+        self.row_temp_buf = torch.zeros((cap,), dtype=torch.float32, device=device)
+        self.row_word_seed_buf = torch.zeros((cap,), dtype=torch.int32, device=device)
         self.survivor_rows = torch.empty(
-            (cap * s_cap,), dtype=torch.int32, device=device
+            (cap * need_s,), dtype=torch.int32, device=device
         )
         self.packet_buf = torch.empty(
-            (1, 1 + cap + cap * s_cap), dtype=torch.int64, device=device
+            (1, 1 + cap + cap * need_s), dtype=torch.int64, device=device
         )
         self.argmax_buf = torch.empty((cap,), dtype=torch.int64, device=device)
         self.max_logit_buf = torch.empty((cap,), dtype=torch.float32, device=device)
@@ -209,6 +276,7 @@ class Cert2PackedHead:
         self.greedy_temp_gpu = torch.zeros((1,), dtype=torch.float32, device=device)
         self.greedy_minp_gpu = torch.zeros((1,), dtype=torch.float32, device=device)
         self.ws_m_cap = cap
+        self.ws_s_cap = need_s
 
 
 def pack_cert2_head_cuda(weight_bf16: Any) -> Cert2PackedHead | None:
@@ -341,35 +409,93 @@ def try_cert2_screened_get_logits(
 
     dev = flat.device
     flat_c = flat.contiguous()
-    s_cap = cert2_survivor_cap()
+    tp_size = int(getattr(lm_head, "tp_size", 1))
+    s_cap = cert2_effective_survivor_cap(m, tp_size)
     cert2_w.ensure_workspace(m, s_cap, dev)
 
     org_vocab_size = int(logits_processor.org_vocab_size)
     shard_indices = getattr(lm_head, "shard_indices", None)
     vocab_start = int(getattr(shard_indices, "org_vocab_start_index", 0))
     n_valid = valid_vocab_rows_on_shard(lm_head, org_vocab_size, cert2_w.n)
-    tp_size = int(getattr(lm_head, "tp_size", 1))
     st = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
 
-    # Stage A + B: quantize activations & compute outward-rounded (UB, local_LB_max).
-    err = lib.cert2_quant_act_and_screen(
-        ctypes.c_void_p(flat_c.data_ptr()),
-        ctypes.c_void_p(cert2_w.q_w.data_ptr()),
-        ctypes.c_void_p(cert2_w.s_w.data_ptr()),
-        ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
-        ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
-        ctypes.c_void_p(cert2_w.q_x.data_ptr()),
-        ctypes.c_void_p(cert2_w.s_x.data_ptr()),
-        ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
-        ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
-        ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
-        ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
-        m,
-        cert2_w.n,
-        n_valid,
-        cert2_w.k,
-        st,
+    exp_idx = ctx.expanded_idx_mapping
+    max_num_reqs = min(
+        int(ctx.temperature_gpu.shape[0]),
+        int(ctx.min_p_gpu.shape[0]),
     )
+    if int(exp_idx.shape[0]) < m or max_num_reqs <= 0:
+        return None
+    if exp_idx.dtype != torch.int64:
+        exp_idx = exp_idx.to(torch.int64)
+    exp_idx_c = exp_idx[:m].contiguous()
+
+    use_coupled_gumbel = (
+        ctx.seeds_gpu is not None
+        and ctx.pos_gpu is not None
+        and hasattr(lib, "cert2_quant_act_and_screen_ex")
+        and hasattr(lib, "cert2_compact_and_eval_bf12_ex")
+    )
+    pos_c = None
+    if use_coupled_gumbel:
+        max_num_reqs = min(max_num_reqs, int(ctx.seeds_gpu.shape[0]))
+        if int(ctx.pos_gpu.shape[0]) < m or max_num_reqs <= 0:
+            return None
+        pos_c = (
+            ctx.pos_gpu[:m].contiguous()
+            if ctx.pos_gpu.dtype == torch.int64
+            else ctx.pos_gpu[:m].to(torch.int64).contiguous()
+        )
+
+    # Stage A + B: quantize activations & compute outward-rounded (UB, local_LB_max).
+    if use_coupled_gumbel and pos_c is not None:
+        err = lib.cert2_quant_act_and_screen_ex(
+            ctypes.c_void_p(flat_c.data_ptr()),
+            ctypes.c_void_p(cert2_w.q_w.data_ptr()),
+            ctypes.c_void_p(cert2_w.s_w.data_ptr()),
+            ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
+            ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
+            ctypes.c_void_p(cert2_w.q_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.s_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
+            ctypes.c_void_p(exp_idx_c.data_ptr()),
+            ctypes.c_void_p(ctx.temperature_gpu.data_ptr()),
+            ctypes.c_void_p(ctx.min_p_gpu.data_ptr()),
+            ctypes.c_void_p(ctx.seeds_gpu.data_ptr()),
+            ctypes.c_void_p(pos_c.data_ptr()),
+            ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.row_temp_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.row_word_seed_buf.data_ptr()),
+            m,
+            cert2_w.n,
+            n_valid,
+            cert2_w.k,
+            vocab_start,
+            max_num_reqs,
+            st,
+        )
+    else:
+        err = lib.cert2_quant_act_and_screen(
+            ctypes.c_void_p(flat_c.data_ptr()),
+            ctypes.c_void_p(cert2_w.q_w.data_ptr()),
+            ctypes.c_void_p(cert2_w.s_w.data_ptr()),
+            ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
+            ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
+            ctypes.c_void_p(cert2_w.q_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.s_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
+            m,
+            cert2_w.n,
+            n_valid,
+            cert2_w.k,
+            st,
+        )
     if err != 0:
         raise RuntimeError(f"cert2_quant_act_and_screen failed with CUDA error {err}")
 
@@ -384,42 +510,60 @@ def try_cert2_screened_get_logits(
     pkt_words = 1 + m + m * s_cap
     local_pkt = cert2_w.packet_buf[:, :pkt_words]
     lut0, lut1, lut2, lut3 = bf12_w.lut_u32
-    exp_idx = ctx.expanded_idx_mapping
-    max_num_reqs = min(
-        int(ctx.temperature_gpu.shape[0]),
-        int(ctx.min_p_gpu.shape[0]),
-    )
-    if int(exp_idx.shape[0]) < m or max_num_reqs <= 0:
-        return None
-    if exp_idx.dtype != torch.int64:
-        exp_idx = exp_idx.to(torch.int64)
-    exp_idx_c = exp_idx[:m].contiguous()
 
-    err = lib.cert2_compact_and_eval_bf12(
-        ctypes.c_void_p(flat_c.data_ptr()),
-        ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
-        ctypes.c_void_p(global_lb_star.data_ptr()),
-        ctypes.c_void_p(exp_idx_c.data_ptr()),
-        ctypes.c_void_p(ctx.temperature_gpu.data_ptr()),
-        ctypes.c_void_p(ctx.min_p_gpu.data_ptr()),
-        ctypes.c_void_p(cert2_w.survivor_rows.data_ptr()),
-        ctypes.c_void_p(bf12_w.packed_dense.data_ptr()),
-        ctypes.c_void_p(bf12_w.csr_row_ptr.data_ptr()),
-        ctypes.c_void_p(bf12_w.csr_col_val.data_ptr()),
-        lut0,
-        lut1,
-        lut2,
-        lut3,
-        ctypes.c_void_p(local_pkt.data_ptr()),
-        m,
-        cert2_w.n,
-        n_valid,
-        cert2_w.k,
-        vocab_start,
-        s_cap,
-        max_num_reqs,
-        st,
-    )
+    if use_coupled_gumbel and pos_c is not None:
+        err = lib.cert2_compact_and_eval_bf12_ex(
+            ctypes.c_void_p(flat_c.data_ptr()),
+            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+            ctypes.c_void_p(global_lb_star.data_ptr()),
+            ctypes.c_void_p(exp_idx_c.data_ptr()),
+            ctypes.c_void_p(ctx.temperature_gpu.data_ptr()),
+            ctypes.c_void_p(ctx.min_p_gpu.data_ptr()),
+            ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.survivor_rows.data_ptr()),
+            ctypes.c_void_p(bf12_w.packed_dense.data_ptr()),
+            ctypes.c_void_p(bf12_w.csr_row_ptr.data_ptr()),
+            ctypes.c_void_p(bf12_w.csr_col_val.data_ptr()),
+            lut0,
+            lut1,
+            lut2,
+            lut3,
+            ctypes.c_void_p(local_pkt.data_ptr()),
+            m,
+            cert2_w.n,
+            n_valid,
+            cert2_w.k,
+            vocab_start,
+            s_cap,
+            max_num_reqs,
+            st,
+        )
+    else:
+        err = lib.cert2_compact_and_eval_bf12(
+            ctypes.c_void_p(flat_c.data_ptr()),
+            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+            ctypes.c_void_p(global_lb_star.data_ptr()),
+            ctypes.c_void_p(exp_idx_c.data_ptr()),
+            ctypes.c_void_p(ctx.temperature_gpu.data_ptr()),
+            ctypes.c_void_p(ctx.min_p_gpu.data_ptr()),
+            ctypes.c_void_p(cert2_w.survivor_rows.data_ptr()),
+            ctypes.c_void_p(bf12_w.packed_dense.data_ptr()),
+            ctypes.c_void_p(bf12_w.csr_row_ptr.data_ptr()),
+            ctypes.c_void_p(bf12_w.csr_col_val.data_ptr()),
+            lut0,
+            lut1,
+            lut2,
+            lut3,
+            ctypes.c_void_p(local_pkt.data_ptr()),
+            m,
+            cert2_w.n,
+            n_valid,
+            cert2_w.k,
+            vocab_start,
+            s_cap,
+            max_num_reqs,
+            st,
+        )
     if err != 0:
         raise RuntimeError(f"cert2_compact_and_eval_bf12 failed with CUDA error {err}")
 
@@ -506,14 +650,14 @@ def try_cert2_get_top_tokens(
 
     dev = flat.device
     flat_c = flat.contiguous()
-    s_cap = cert2_survivor_cap()
+    tp_size = int(getattr(lm_head, "tp_size", 1))
+    s_cap = cert2_effective_survivor_cap(m, tp_size)
     cert2_w.ensure_workspace(m, s_cap, dev)
 
     org_vocab_size = int(logits_processor.org_vocab_size)
     shard_indices = getattr(lm_head, "shard_indices", None)
     vocab_start = int(getattr(shard_indices, "org_vocab_start_index", 0))
     n_valid = valid_vocab_rows_on_shard(lm_head, org_vocab_size, cert2_w.n)
-    tp_size = int(getattr(lm_head, "tp_size", 1))
     cur_stream = torch.cuda.current_stream(dev)
     st = ctypes.c_void_p(cur_stream.cuda_stream)
 
@@ -667,7 +811,28 @@ def _is_batch_cert2_eligible(runner: Any, input_batch: Any, grammar_output: Any)
     states = sampler.sampling_states
     temps = states.temperature.np[idx_np]
     min_ps = states.min_p.np[idx_np]
-    return bool(np.all((temps == 0.0) | ((temps > 0.0) & (min_ps > 0.0))))
+    if bool(np.all((temps == 0.0) | ((temps > 0.0) & (min_ps > 0.0)))):
+        return True
+
+    # Non-speculative Coupled Gumbel-Max (`T > 0, min_p == 0`, no `top_k` / `top_p`, FP32 Gumbel):
+    if not is_cert2_coupled_gumbel_enabled():
+        return False
+    if int(getattr(input_batch, "num_draft_tokens", 0)) != 0:
+        return False
+    if bool(getattr(sampler, "use_fp64_gumbel", False)):
+        return False
+    seeds_obj = getattr(states, "seeds", None)
+    if seeds_obj is None or getattr(seeds_obj, "gpu", None) is None:
+        return False
+    if getattr(input_batch, "positions", None) is None or getattr(input_batch, "logits_indices", None) is None:
+        return False
+    top_k_obj = getattr(states, "top_k", None)
+    if top_k_obj is not None and hasattr(top_k_obj, "np") and bool(np.any(top_k_obj.np[idx_np] > 0)):
+        return False
+    top_p_obj = getattr(states, "top_p", None)
+    if top_p_obj is not None and hasattr(top_p_obj, "np") and bool(np.any(top_p_obj.np[idx_np] < 1.0)):
+        return False
+    return bool(np.all(temps >= 0.0))
 
 
 _RUNNER_SAMPLE_HOOK_INSTALLED = False
@@ -748,6 +913,12 @@ def install_mtp_shared_cert2_hook() -> bool:
     if orig_spec_propose is not None and not getattr(
         orig_spec_propose, "_spark_nemochonk_shared_cert2_propose", False
     ):
+        own_propose = "propose" in spec_cls.__dict__
+
+        def _call_base_propose(self: Any, *args: Any, **kwargs: Any) -> Any:
+            if own_propose:
+                return orig_spec_propose(self, *args, **kwargs)
+            return super(spec_cls, self).propose(*args, **kwargs)
 
         def wrapped_spec_propose(self: Any, *args: Any, **kwargs: Any) -> Any:
             draft_ctx = getattr(self, "_nemochonk_draft_cert2_ctx", None)
@@ -756,10 +927,10 @@ def install_mtp_shared_cert2_hook() -> bool:
             if len(args) >= 12:
                 dummy_run = dummy_run or bool(args[11])
             if draft_ctx is None or dummy_run or not is_mtp_shared_cert2_enabled():
-                return orig_spec_propose(self, *args, **kwargs)
+                return _call_base_propose(self, *args, **kwargs)
             tok = _ACTIVE_CERT2_CTX.set(draft_ctx)
             try:
-                return orig_spec_propose(self, *args, **kwargs)
+                return _call_base_propose(self, *args, **kwargs)
             finally:
                 _ACTIVE_CERT2_CTX.reset(tok)
 
@@ -938,11 +1109,32 @@ def install_cert2_runner_sample_hook() -> bool:
 
             num_logit_rows = int(input_batch.logits_indices.shape[0])
             states = self.sampler.sampling_states
+            idx_np = input_batch.idx_mapping_np
+            temps_np = states.temperature.np[idx_np]
+            min_ps_np = states.min_p.np[idx_np]
+            needs_coupled_gumbel = bool(np.any((temps_np > 0.0) & (min_ps_np <= 0.0)))
+            seeds_gpu = None
+            pos_gpu = None
+            if needs_coupled_gumbel:
+                seeds_obj = getattr(states, "seeds", None)
+                seeds_gpu = getattr(seeds_obj, "gpu", None) if seeds_obj is not None else None
+                positions = getattr(input_batch, "positions", None)
+                if seeds_gpu is None or positions is None:
+                    self._nemochonk_draft_cert2_ctx = None
+                    if spec is not None:
+                        spec._nemochonk_draft_cert2_ctx = None
+                    return orig_sample(
+                        self, hidden_states, input_batch, grammar_output, *args, **kwargs
+                    )
+                pos_gpu = positions[input_batch.logits_indices]
+
             ctx = Cert2SamplingContext(
                 expanded_idx_mapping=input_batch.expanded_idx_mapping,
                 temperature_gpu=states.temperature.gpu,
                 min_p_gpu=states.min_p.gpu,
                 num_logit_rows=num_logit_rows,
+                seeds_gpu=seeds_gpu,
+                pos_gpu=pos_gpu,
             )
             if is_mtp_shared_cert2_enabled() and getattr(input_batch, "idx_mapping", None) is not None:
                 draft_ctx = Cert2SamplingContext(
@@ -1085,7 +1277,13 @@ def reference_pack_cert2_shard(
     wg = w_f32.reshape(n, g, GROUP_K)
 
     amax = np.max(np.abs(wg), axis=-1)
-    raw_div_ru = _ulps_up_f32(amax / np.float32(127.0), 1)
+    q_div_f64 = amax.astype(np.float64) / 127.0
+    raw_div_ru = q_div_f64.astype(np.float32)
+    raw_div_ru = np.where(
+        raw_div_ru.astype(np.float64) < q_div_f64,
+        _ulps_up_f32(raw_div_ru, 1),
+        raw_div_ru,
+    )
     s_w = trunc16_ru_np(raw_div_ru)  # [N, G]
 
     qf = np.rint(wg / s_w[:, :, None])
@@ -1099,7 +1297,7 @@ def reference_pack_cert2_shard(
     whd = w_hat.astype(np.float64)
     ed = wd - whd
 
-    u_fp32 = 2.0**-24
+    u_fp32 = 2.0**-23  # 1.1920928955078125e-7 (FLT_EPSILON, matching csrc/cert2_lmhead.cu)
     ku = float(k) * u_fp32
     gamma_k = ku / (1.0 - ku)
 
@@ -1356,17 +1554,206 @@ def reference_cert2_packet_argmax(
     return argmax_out, max_val_out, any_invalid
 
 
+def reference_philox_randint64(seed: int, offset: int) -> np.uint32:
+    """Bit-exact Triton 3.5/3.7 `tl.randint(int64_seed, int64_offset)` (10-round Philox4x32)."""
+    key = int(seed) & 0xFFFFFFFFFFFFFFFF
+    off = int(offset) & 0xFFFFFFFFFFFFFFFF
+    c0 = np.uint32(off & 0xFFFFFFFF)
+    c1 = np.uint32((off >> 32) & 0xFFFFFFFF)
+    c2 = np.uint32(0)
+    c3 = np.uint32(0)
+    k0 = np.uint32(key & 0xFFFFFFFF)
+    k1 = np.uint32((key >> 32) & 0xFFFFFFFF)
+    m0 = np.uint64(0xCD9E8D57)
+    m1 = np.uint64(0xD2511F53)
+    w0 = np.uint32(0x9E3779B9)
+    w1 = np.uint32(0xBB67AE85)
+    for _ in range(10):
+        a = np.uint64(c0)
+        b = np.uint64(c2)
+        p0 = m0 * b
+        p1 = m1 * a
+        c0 = np.uint32((p0 >> np.uint64(32)) ^ np.uint64(c1) ^ np.uint64(k0))
+        c2 = np.uint32((p1 >> np.uint64(32)) ^ np.uint64(c3) ^ np.uint64(k1))
+        c1 = np.uint32(p0 & np.uint64(0xFFFFFFFF))
+        c3 = np.uint32(p1 & np.uint64(0xFFFFFFFF))
+        k0 = np.uint32((np.uint64(k0) + np.uint64(w0)) & np.uint64(0xFFFFFFFF))
+        k1 = np.uint32((np.uint64(k1) + np.uint64(w1)) & np.uint64(0xFFFFFFFF))
+    return c0
+
+
+def reference_philox_randint32_vec(word_seed: np.uint32, cols: np.ndarray) -> np.ndarray:
+    """Vectorized Triton `tl.randint(uint32_word_seed, int32_cols)` (10-round Philox4x32)."""
+    c0 = np.asarray(cols, dtype=np.uint32).copy()
+    c1 = np.zeros_like(c0, dtype=np.uint32)
+    c2 = np.zeros_like(c0, dtype=np.uint32)
+    c3 = np.zeros_like(c0, dtype=np.uint32)
+    k0 = np.uint64(np.uint32(word_seed))
+    k1 = np.uint64(0)
+    m0 = np.uint64(0xCD9E8D57)
+    m1 = np.uint64(0xD2511F53)
+    w0 = np.uint64(0x9E3779B9)
+    w1 = np.uint64(0xBB67AE85)
+    mask32 = np.uint64(0xFFFFFFFF)
+    for _ in range(10):
+        a = c0.astype(np.uint64)
+        b = c2.astype(np.uint64)
+        p0 = m0 * b
+        p1 = m1 * a
+        c0 = (((p0 >> np.uint64(32)) ^ c1.astype(np.uint64) ^ k0) & mask32).astype(
+            np.uint32
+        )
+        c2 = (((p1 >> np.uint64(32)) ^ c3.astype(np.uint64) ^ k1) & mask32).astype(
+            np.uint32
+        )
+        c1 = (p0 & mask32).astype(np.uint32)
+        c3 = (p1 & mask32).astype(np.uint32)
+        k0 = (k0 + w0) & mask32
+        k1 = (k1 + w1) & mask32
+    return c0
+
+
+def reference_philox_gumbel_noise(
+    word_seed: np.uint32, cols: np.ndarray
+) -> np.ndarray:
+    """Vectorized FP32 Gumbel noise `-log(-log1p(-u))` matching `gumbel.py`."""
+    words = reference_philox_randint32_vec(word_seed, cols).view(np.int32)
+    x = np.where(words < 0, -words - np.int32(1), words).astype(np.float32)
+    scale = np.uint32(0x2FFFFFFF).view(np.float32)  # 4.6566127342e-10f
+    u = np.maximum((x * scale).astype(np.float32), scale)
+    return (-np.log(-np.log1p(-u.astype(np.float64)))).astype(np.float32)
+
+
+def reference_coupled_gumbel_screen_and_gather_tp(
+    x_bf16: Any,
+    shards: Sequence[ReferenceCert2Shard],
+    temps: Sequence[float],
+    seeds: Sequence[int],
+    positions: Sequence[int],
+    *,
+    org_vocab_size: int,
+    s_cap: int = 512,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Run multi-rank Coupled Gumbel-Max (`T > 0, min_p == 0`) `CERT=2` screening on CPU.
+
+    Returns `(logits_out, sampled_winners, stats)`.
+    """
+    _, ub_raw, lb_raw, _ = reference_screen_and_gather_tp(
+        x_bf16,
+        shards,
+        [0.0] * len(temps),
+        [0.0] * len(temps),
+        org_vocab_size=org_vocab_size,
+        s_cap=org_vocab_size,
+    )
+    x_f32 = x_bf16.to(torch.float32).cpu().numpy()
+    m = x_f32.shape[0]
+    eps16 = np.float32(16.0 * (2.0**-24))
+    pad_floor = np.float32(1.0e-5)
+
+    word_seeds = [
+        reference_philox_randint64(int(seeds[r]), int(positions[r]))
+        for r in range(m)
+    ]
+
+    local_lb_maxes: list[np.ndarray] = []
+    shard_s_hi: list[np.ndarray] = []
+    col_offset = 0
+    for sh in shards:
+        n_v = sh.n_valid
+        s_hi_mat = np.full((m, n_v), -np.inf, dtype=np.float32)
+        s_lo_max = np.full((m,), -np.inf, dtype=np.float32)
+        gids = np.arange(sh.vocab_start, sh.vocab_start + n_v, dtype=np.int32)
+        valid_gids = gids < org_vocab_size
+        u_slice = ub_raw[:, col_offset : col_offset + n_v]
+        l_slice = lb_raw[:, col_offset : col_offset + n_v]
+        for row_m in range(m):
+            t_val = np.float32(temps[row_m])
+            if t_val <= 0.0:
+                s_hi_mat[row_m, valid_gids] = u_slice[row_m, valid_gids]
+                if np.any(valid_gids):
+                    s_lo_max[row_m] = np.max(l_slice[row_m, valid_gids])
+            else:
+                g_noise = reference_philox_gumbel_noise(word_seeds[row_m], gids)
+                q_hi = _ulps_up_f32(u_slice[row_m] / t_val, 2)
+                pad_hi = eps16 * np.maximum(np.abs(u_slice[row_m]), np.abs(q_hi)) + pad_floor
+                pad_g = eps16 * np.abs(g_noise) + pad_floor
+                hi_row = _ulps_up_f32((q_hi + pad_hi) + g_noise + pad_g, 2)
+
+                q_lo = _ulps_down_f32(l_slice[row_m] / t_val, 2)
+                pad_lo = eps16 * np.maximum(np.abs(l_slice[row_m]), np.abs(q_lo)) + pad_floor
+                lo_row = _ulps_down_f32((q_lo - pad_lo) + g_noise - pad_g, 2)
+
+                s_hi_mat[row_m, valid_gids] = hi_row[valid_gids]
+                if np.any(valid_gids):
+                    s_lo_max[row_m] = np.max(lo_row[valid_gids])
+        shard_s_hi.append(s_hi_mat)
+        local_lb_maxes.append(s_lo_max)
+        col_offset += n_v
+
+    global_lb_star = np.max(np.stack(local_lb_maxes, axis=0), axis=0)
+
+    overflow = False
+    total_survivors = 0
+    logits_out = np.full((m, org_vocab_size), -np.inf, dtype=np.float32)
+
+    for sh, s_hi_mat in zip(shards, shard_s_hi):
+        w_exact = sh.w_bf16.to(torch.float32).cpu().numpy()
+        for row_m in range(m):
+            idxs = np.flatnonzero(s_hi_mat[row_m] >= global_lb_star[row_m])
+            total_survivors += int(idxs.size)
+            if idxs.size > s_cap:
+                overflow = True
+            elif idxs.size > 0:
+                exact_vals = reference_exact_fp32_dots(x_f32[row_m], w_exact[idxs])
+                for i_loc, val in zip(idxs, exact_vals):
+                    gid = sh.vocab_start + int(i_loc)
+                    if gid < org_vocab_size:
+                        logits_out[row_m, gid] = np.float32(val)
+
+    if overflow:
+        full_parts = [
+            reference_exact_fp32_dots(x_f32, sh.w_bf16.to(torch.float32).cpu().numpy())
+            for sh in shards
+        ]
+        logits_out = np.concatenate(full_parts, axis=-1)[:, :org_vocab_size]
+
+    all_gids = np.arange(org_vocab_size, dtype=np.int32)
+    winners = np.empty((m,), dtype=np.int64)
+    for row_m in range(m):
+        t_val = np.float32(temps[row_m])
+        if t_val <= 0.0:
+            winners[row_m] = int(np.argmax(logits_out[row_m]))
+        else:
+            g_noise = reference_philox_gumbel_noise(word_seeds[row_m], all_gids)
+            scores = (logits_out[row_m] / t_val + g_noise).astype(np.float32)
+            winners[row_m] = int(np.argmax(scores))
+
+    return (
+        logits_out,
+        winners,
+        {
+            "overflow": overflow,
+            "total_survivors": total_survivors,
+            "mean_survivors_per_row": total_survivors / max(1, m),
+        },
+    )
+
+
 __all__ = [
     "Cert2PackedHead",
     "Cert2SamplingContext",
     "GROUP_K",
     "ReferenceCert2Shard",
+    "cert2_allgather_max_bytes",
+    "cert2_effective_survivor_cap",
     "cert2_lib_path",
     "cert2_max_rows",
     "cert2_survivor_cap",
     "install_cert2_logits_processor_hook",
     "install_cert2_runner_sample_hook",
     "install_mtp_shared_cert2_hook",
+    "is_cert2_coupled_gumbel_enabled",
     "is_cert2_lmhead_enabled",
     "is_free_bf16_lmhead_enabled",
     "is_mtp_shared_cert2_enabled",
@@ -1374,9 +1761,13 @@ __all__ = [
     "maybe_free_untied_lm_head_weight",
     "pack_cert2_head_cuda",
     "reference_cert2_packet_argmax",
+    "reference_coupled_gumbel_screen_and_gather_tp",
     "reference_exact_fp32_dots",
     "reference_pack_cert2_shard",
     "reference_pack_gathered_packets",
+    "reference_philox_gumbel_noise",
+    "reference_philox_randint32_vec",
+    "reference_philox_randint64",
     "reference_screen_and_gather_tp",
     "trunc16_ru_np",
     "try_cert2_get_top_tokens",

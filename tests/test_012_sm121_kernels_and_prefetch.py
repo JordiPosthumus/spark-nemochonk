@@ -494,7 +494,7 @@ class TestSparkNemoChonk012(unittest.TestCase):
         old_m = os.environ.pop("VLLM_NEMOCHONK_CERT2_MAX_M", None)
         old_s = os.environ.pop("VLLM_NEMOCHONK_CERT2_MAX_SURVIVORS", None)
         try:
-            self.assertEqual(cert2_max_rows(), 4)
+            self.assertEqual(cert2_max_rows(), 64)
             self.assertEqual(cert2_survivor_cap(), 1024)
         finally:
             if old_m is not None:
@@ -527,7 +527,8 @@ class TestSparkNemoChonk012(unittest.TestCase):
         env = resolved["environment"]
         self.assertEqual(env["VLLM_ML5_GDP_FUSED_DECODE_PREP"], "1")
         self.assertEqual(env["VLLM_ML5_MTP_DRAFT_LMHEAD_BITS"], "3")
-        self.assertEqual(env["VLLM_NEMOCHONK_CERT2_MAX_M"], "4")
+        self.assertEqual(env["VLLM_NEMOCHONK_CERT2_MAX_M"], "64")
+        self.assertEqual(env["VLLM_NEMOCHONK_EARNED_DRAFT_DEPTH"], "1")
         self.assertEqual(env["VLLM_NEMOCHONK_L2_PREFETCH"], "1")
         self.assertEqual(env["VLLM_NEMOCHONK_ZERO_SKIP_SHARED_W2_MIN_M"], "32")
         spec_idx = resolved["serve_args"].index("--speculative-config") + 1

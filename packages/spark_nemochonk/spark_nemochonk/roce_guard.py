@@ -63,6 +63,22 @@ def _host_mem_available_gib() -> float | None:
     return None
 
 
+def _maybe_enable_sparknet_host_wake(oneshot_mod: Any, lib: Any) -> None:
+    """Enable event-driven proxy futex parking via `roce_set_host_wake(1)` when `SPARKNET_ROCE_HOST_WAKE` is on."""
+    raw = os.environ.get("SPARKNET_ROCE_HOST_WAKE", "1").strip().lower()
+    if raw in ("0", "false", "off", "no", ""):
+        return
+    set_fn = getattr(oneshot_mod, "set_host_wake", None) if oneshot_mod is not None else None
+    if callable(set_fn):
+        with contextlib.suppress(Exception):
+            set_fn(True)
+            return
+    c_set = getattr(lib, "roce_set_host_wake", None) if lib is not None else None
+    if callable(c_set):
+        with contextlib.suppress(Exception):
+            c_set(1)
+
+
 def _resolve_roce_busy_api() -> tuple[Callable[[], Any], Callable[[], Any], Callable[[], Any], Callable[[], Any]] | None:
     """Resolve `(spin_enter, spin_exit, poll_enter, poll_exit)` from loaded `sparknet.oneshot`."""
     global _ROCE_BUSY_CACHE
@@ -70,21 +86,27 @@ def _resolve_roce_busy_api() -> tuple[Callable[[], Any], Callable[[], Any], Call
         return _ROCE_BUSY_CACHE
 
     oneshot = sys.modules.get("sparknet.oneshot")
+    proxy_mod = sys.modules.get("sparknet.oneshot._proxy")
+    lib = getattr(proxy_mod, "_LIB", None) if proxy_mod is not None else None
+
     if oneshot is not None:
         spin_enter = getattr(oneshot, "host_busy_enter", None)
         spin_exit = getattr(oneshot, "host_busy_exit", None)
         if callable(spin_enter) and callable(spin_exit):
+            # Only cache once `_LIB` is loaded so `set_host_wake(True)` is applied to the live C proxy.
+            if lib is not None:
+                _maybe_enable_sparknet_host_wake(oneshot, lib)
             poll_enter = getattr(oneshot, "host_poll_busy_enter", None)
             poll_exit = getattr(oneshot, "host_poll_busy_exit", None)
             if not (callable(poll_enter) and callable(poll_exit)):
                 poll_enter, poll_exit = spin_enter, spin_exit
-            _ROCE_BUSY_CACHE = (spin_enter, spin_exit, poll_enter, poll_exit)
-            return _ROCE_BUSY_CACHE
+            if lib is not None:
+                _ROCE_BUSY_CACHE = (spin_enter, spin_exit, poll_enter, poll_exit)
+            return (spin_enter, spin_exit, poll_enter, poll_exit)
 
-    proxy_mod = sys.modules.get("sparknet.oneshot._proxy")
-    lib = getattr(proxy_mod, "_LIB", None) if proxy_mod is not None else None
     if lib is None:
         return None
+    _maybe_enable_sparknet_host_wake(oneshot, lib)
     spin_enter = getattr(lib, "roce_host_busy_enter", None)
     spin_exit = getattr(lib, "roce_host_busy_exit", None)
     if spin_enter is None or spin_exit is None:

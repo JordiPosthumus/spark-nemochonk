@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "captured_at": "2026-12-28",
-  "generated_from_baseline": "spark-nemochonk-0.1.3",
+  "generated_from_baseline": "spark-nemochonk-0.2.0",
   "architecture_lineage": {
     "recipe_design": "https://github.com/christopherowen/spark-ds41f",
     "recipe_release_base": "spark-ds41f-1214",
@@ -19,8 +19,8 @@
     "spark_nemochonk": {
       "kind": "local",
       "path": "packages/spark_nemochonk",
-      "version": "0.1.3",
-      "role": "standalone Spark NemoChonk runtime wheel: uneven-TP (TP=3..8) head/MoE/MLP/MTP/ViT weight-sharding, deterministic water-filling shard placement, bit-exact lossless BF12+CSR trunk & CERT=2 outward-rounded screened lm_head, multi-TP templated clamped-ReLU2 zero-skipping CUDA kernel, RoCE proxy busy-lease & parallel CompilePool warmup, and parallel O_DIRECT/pread zero-page-cache loader"
+      "version": "0.2.0",
+      "role": "standalone Spark NemoChonk 0.2.0 Wave-1 runtime wheel: uneven-TP (TP=3..8) head/MoE/MLP/MTP/ViT weight-sharding, deterministic water-filling shard placement, TP-shard-only O_DIRECT + io_uring mlock-before-cudaHostRegister bounce-ring safetensors loader (DirectShardSession ABI v2), load-time uneven-TP trim_padded_moe (+4.88 GiB/rank & -20% light-shard compute on TP=3), bit-exact lossless BF12+CSR trunk, SM121 Tensor-Core + int4 SIMT 0-ULP outward-rounded CERT=2 vocabulary screening across M=1..64 + Philox4x32-10 Coupled Gumbel-Max + GPU cert2_packet_argmax, scheduler-picked earned MTP DraftDepth (2->3) & EOS early draft stop, 256-row chunked prompt_logprobs workspace cap, SM121 PDL coherent ld.global fused RoCE+WideResidual+RMSNorm, 4-CTA strided L2 bulk prefetch (ABI v2), multi-TP templated clamped-ReLU2 zero-skipping CUDA kernel (N=7168..768), and RoCE proxy busy-lease & parallel CompilePool warmup"
     },
     "nccl": {
       "kind": "git",
@@ -41,9 +41,9 @@
       "revision_url": "https://github.com/christopherowen/dgx-spark-networking/commit/6838c9b796f3ad38044fdf71eb7baf6b8021b04f",
       "version": "0.9.4",
       "patch_series": "patches/sparknet/series",
-      "patch_count": 5,
-      "expected_tree": "252987a9963576dc3f83dd6deb49fadb2b75361b",
-      "role": "Christopher Owen's switchless RoCE one-shot RDMA collectives v0.9.4 + 5 promoted CX7/GB10 patches (L2-cached UMA slab, lockless CX7 Thread Domains + 956B CQ_EX inline, single-CTA doorbell fence, oneshot-direct / oneshot-ring4 / oneshot-switched, sliced all-gather, and isolated DirectMesh/proxy CPU affinity)"
+      "patch_count": 13,
+      "expected_tree": "b0b7e7af830412b30c07bb52340aed065f59792f",
+      "role": "Christopher Owen's switchless RoCE one-shot RDMA collectives v0.9.4 + 13 promoted CX7/GB10 performance & hardening patches (LockedHostMemory mlock + MADV_DONTFORK UMA slab, lockless CX7 Thread Domains + 956B CQ_EX inline, single-CTA doorbell fence, DirectMesh timeout/relay/worker fail-stop & setup cleanup, cross-rank routing vote, oneshot-direct / oneshot-ring4 / oneshot-switched, always-on sliced all-gather, and isolated DirectMesh/proxy CPU affinity)"
     },
     "tilelang": {
       "kind": "git",

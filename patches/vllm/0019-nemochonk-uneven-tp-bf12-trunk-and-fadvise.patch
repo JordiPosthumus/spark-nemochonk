@@ -1,19 +1,27 @@
 # Wire spark_nemochonk uneven-TP (TP=3..8) config/weight padding (trunk, MTP, and
 # 30-layer Pixtral ViT weight-sharding), deterministic water-filling shard placement,
-# bit-exact BF12+CSR trunk hooks, multi-TP zero-skipping MoE, and O_DIRECT loader.
+# load-time uneven-TP trim_padded_moe (+4.88 GiB/rank & -20% light-shard compute on TP=3),
+# 256-row chunked prompt_logprobs cap, bit-exact BF12+CSR trunk hooks, multi-TP
+# zero-skipping MoE, and O_DIRECT loader.
 diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
 index b774a80..a042713 100644
 --- a/vllm/model_executor/models/config.py
 +++ b/vllm/model_executor/models/config.py
-@@ -2080,6 +2080,13 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
+@@ -2080,6 +2080,19 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
  
      @staticmethod
      def verify_and_update_config(vllm_config: "VllmConfig") -> None:
 +        from spark_nemochonk.direct_io import install_fadvise_safetensors_hook
++        from spark_nemochonk.prompt_logprobs import (
++            install_chunked_prompt_logprobs_hook,
++        )
 +        from spark_nemochonk.tp_padding import apply_tp_padding_to_vllm_config
++        from spark_nemochonk.trim_moe import install_trim_padded_moe_hook
 +        from spark_nemochonk.zero_skip import maybe_install_multi_tp_zero_skip
 +
 +        install_fadvise_safetensors_hook()
++        install_trim_padded_moe_hook()
++        install_chunked_prompt_logprobs_hook()
 +        maybe_install_multi_tp_zero_skip()
 +        apply_tp_padding_to_vllm_config(vllm_config)
          HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
@@ -166,7 +174,7 @@ index 22e3d16..83ef6a4 100644
  
      def _init_moe_metadata(self) -> None:
          self.expert_weights = []
-@@ -1011,4 +1019,21 @@ class MistralLarge5ForConditionalGeneration(
+@@ -1011,4 +1019,25 @@ class MistralLarge5ForConditionalGeneration(
          self._sync_moe_metadata_from_language_model()
  
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -188,7 +196,11 @@ index 22e3d16..83ef6a4 100644
 +            getattr(self.config, "vision_config", None),
 +            hybrid_layer_pattern=pattern,
 +        )
-+        return super().load_weights(mapped)
++        loaded = super().load_weights(mapped)
++        from spark_nemochonk.trim_moe import trim_padded_moe_model
++
++        trim_padded_moe_model(self)
++        return loaded
 diff --git a/vllm/models/mistral/mistral_large5/nvidia/mtp.py b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
 index b3c39b8..ea070c8 100644
 --- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py
@@ -258,3 +270,12 @@ index b3c39b8..ea070c8 100644
  
          # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
          self.lm_head = ParallelLMHead(
+@@ -425,5 +430,8 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
+         )
+         loader = AutoWeightsLoader(self)
+         loaded = loader.load_weights(prepared, mapper=self._packed_weights_mapper())
++        from spark_nemochonk.trim_moe import trim_padded_moe_model
++
++        trim_padded_moe_model(self)
+         # embed_tokens and lm_head are shared from the target by `load_eagle_model`.
+         return loaded | {"model.embed_tokens.weight", "lm_head.weight"}

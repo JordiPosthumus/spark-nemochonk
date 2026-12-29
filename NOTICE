@@ -22,30 +22,39 @@ component retains its original copyright and license:
   manifests/frozen/candidate-<N>.json freezes), host baseline and GB10 Embedded
   Controller RTC write immunization (scripts/configure-time-sync, STA_UNSYNC=1, and
   1400 MHz clock-latch refusal), systemd memory guards (memguard), zero-page-cache
-  O_DIRECT safetensors loading and libc10 mi_collect / glibc malloc_trim(0) UMA
-  reclamation, uneven-TP padding and deterministic per-layer water-filling shard
-  placement (extended here to 92 Mistral 5 Flash sublayers + MTP + weight-sharded
-  30-layer Pixtral ViT), bit-exact packed BF16/BF12+CSR serving methodology, 0-ULP
-  outward-rounded CERT=2 128-column group INT8 vocabulary survivor screening, SM121
+  O_DIRECT + io_uring registered mlock-before-cudaHostRegister bounce-ring
+  safetensors loading (direct_io/_bounce.c, _batch.c, _checkpoint.py @ 408d19a23,
+  fix/2026-12-29-lock-bounce-rings @ 29250b971), pinned-KV profile_run bypass
+  (7deaa6a65), pre-start Hugetlb nr_hugepages=0 release guard (e8097166a),
+  mapped-safetensors-to-CUDA guard (9363b8a81), libc10 mi_collect / glibc
+  malloc_trim(0) UMA reclamation, uneven-TP padding, load-time uneven-TP
+  trim_padded_moe (trim_moe.py @ 408d19a23), and deterministic per-layer
+  water-filling shard placement (extended here to 92 Mistral 5 Flash sublayers +
+  MTP + weight-sharded 30-layer Pixtral ViT), bit-exact packed BF16/BF12+CSR
+  serving methodology, 0-ULP outward-rounded CERT=2 128-column group INT8
+  vocabulary survivor screening across M = 1..64 and Philox4x32-10 Coupled
+  Gumbel-Max sampling (vocab.py, tilelang_sampling.py), scheduler-picked earned
+  draft depth and stop-drafts-at-end (scheduler/draft_depth.py), 256-row chunked
+  prompt_logprobs workspace cap (patches/vllm/0009), SM121
   cp.async.bulk.prefetch.L2 (L2::evict_last) 4-CTA strided burst-paced trunk weight
   prefetching (`l2_prefetch_kernel.py` @ `489e71f58`) with
   cuCtxResetPersistingL2Cache() prefill demotion, SM121 PDL coherent `ld.global`
   memory-ordering invariant across `griddepcontrol.wait` boundaries
-  (`2026-12-28-early-constant-reads`), mandatory `mlock()` before
-  `cudaHostRegister()` / `munlock()` after `cudaHostUnregister()` on GB10 R580 64 KiB
-  page kernels (`fix/2026-12-29-lock-bounce-rings` @ `29250b971`), and NCCL
-  switchless-ring patches 0002-0004.
+  (`2026-12-28-early-constant-reads`), and NCCL switchless-ring patches 0002-0004.
 
 - christopherowen/dgx-spark-networking ("sparknet", Apache-2.0, Copyright 2026 Christopher Owen)
   https://github.com/christopherowen/dgx-spark-networking
   One-shot RoCEv2 RDMA all-reduce, all-gather, and reduce-scatter collectives
   (oneshot-direct for 3-node switchless triangles, oneshot-ring4 for 4-node
-  switchless rings, and oneshot-switched), L2-cached mmap + cudaHostRegister UMA
-  ping-pong exchange slab (v0.9.4+), event-driven futex C proxy parking and
-  RoceBusyLeaseController idle/spin coordination, direct RDMA staging handles
-  (SparknetDirectHandle), LLDP/subnet GID topology discovery, and measured NCCL
-  profiles. Derived from the RoCEnante module of b12x (Copyright Luke Alonso and
-  Local Inference Lab contributors, Apache-2.0).
+  switchless rings, and oneshot-switched), L2-cached mmap + LockedHostMemory mlock
+  + MADV_DONTFORK + cudaHostRegister UMA ping-pong exchange slab (v0.9.4+ + 13
+  CX7/GB10 patches 0001..0013: DirectMesh timeout/relay/worker fail-stop & setup
+  cleanup, non-overlapping split-gather chunks, cross-rank routing vote, lockless
+  CX7 Thread Domains + 956B CQ_EX inline, and single-CTA doorbell fence),
+  event-driven futex C proxy parking and RoceBusyLeaseController idle/spin
+  coordination, direct RDMA staging handles (SparknetDirectHandle), LLDP/subnet GID
+  topology discovery, and measured NCCL profiles. Derived from the RoCEnante module
+  of b12x (Copyright Luke Alonso and Local Inference Lab contributors, Apache-2.0).
 
 - christopherowen/Sonar (Apache-2.0, Copyright 2026 Christopher Owen)
   https://github.com/christopherowen/Sonar

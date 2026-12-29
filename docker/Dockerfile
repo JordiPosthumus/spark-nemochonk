@@ -105,9 +105,9 @@ ARG NCCL_TREE=bae6b6ad4d6c885814fc36115821dbd5232c4217
 ARG NCCL_VERSION_CODE=23203
 ARG TILELANG_REVISION=640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1
 ARG SPARKNET_REVISION=6838c9b796f3ad38044fdf71eb7baf6b8021b04f
-ARG SPARKNET_TREE=252987a9963576dc3f83dd6deb49fadb2b75361b
+ARG SPARKNET_TREE=b0b7e7af830412b30c07bb52340aed065f59792f
 ARG B12X_REVISION=84fa0d61
-ARG SPARK_NEMOCHONK_VERSION=0.1.3
+ARG SPARK_NEMOCHONK_VERSION=0.2.0
 
 LABEL org.opencontainers.image.source="https://github.com/JordiPosthumus/spark-nemochonk" \
       org.opencontainers.image.revision="${DEPLOYMENT_COMMIT}" \
@@ -171,6 +171,9 @@ COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libcert2_lmhead.so /opt
 COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libl2_prefetch.so /opt/spark-nemochonk/libl2_prefetch.so
 COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libfused_roce_wideresidual.so /opt/spark-nemochonk/libfused_roce_wideresidual.so
 COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libdirect_pread.so /opt/spark-nemochonk/libdirect_pread.so
+COPY scripts/probe_sm121_wave1.py /workspace/probe_sm121_wave1.py
+COPY scripts/probe_sm121_wave1.py /opt/spark-nemochonk/probe_sm121_wave1.py
+RUN chmod 0755 /workspace/probe_sm121_wave1.py /opt/spark-nemochonk/probe_sm121_wave1.py
 RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/tilelang-wheels \
     --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/sparknet-wheels \
     --mount=type=bind,from=spark-nemochonk-builder,source=/opt/spark-nemochonk-wheels,target=/tmp/nemochonk-wheels \
@@ -209,33 +212,37 @@ import spark_nemochonk
 from spark_nemochonk import (
     cert2_lmhead,
     direct_io,
+    draft_depth,
     fused_roce_wideresidual,
     l2_prefetch,
+    prompt_logprobs,
     roce_guard,
+    trim_moe,
 )
 from spark_nemochonk.tp_padding import compute_tp_geometry, compute_vit_tp_geometry
 from spark_nemochonk.bf12_lossless import is_eligible_bf12_shape
 
 zskip = ctypes.CDLL("/opt/spark-nemochonk/libzskip.so")
 assert zskip.zs_abi_version() == 2, "libzskip ABI mismatch"
-for shard_n in (7168, 3584, 2560, 1792, 1536, 1280, 1024):
+for shard_n in (7168, 3584, 2560, 2048, 1792, 1536, 1280, 1024, 768):
     assert zskip.zs_supported_n(shard_n) == 1, f"libzskip missing shard N={shard_n}"
 
 cert2 = ctypes.CDLL("/opt/spark-nemochonk/libcert2_lmhead.so")
 assert cert2.cert2_abi_version() == 2, "libcert2_lmhead ABI mismatch"
 
 l2pf = ctypes.CDLL("/opt/spark-nemochonk/libl2_prefetch.so")
-assert l2pf.l2pf_abi_version() == 1, "libl2_prefetch ABI mismatch"
+assert l2pf.l2pf_abi_version() == 2, "libl2_prefetch ABI mismatch"
 
 frwr = ctypes.CDLL("/opt/spark-nemochonk/libfused_roce_wideresidual.so")
 assert frwr.frwr_abi_version() == 1, "libfused_roce_wideresidual ABI mismatch"
 
 dpread = ctypes.CDLL("/opt/spark-nemochonk/libdirect_pread.so")
 assert dpread.dp_abi_version() == 1, "libdirect_pread ABI mismatch"
+assert dpread.dp_bounce_abi_version() == 2, "libdirect_pread bounce-ring ABI mismatch"
 
 from sparknet.oneshot._proxy import load as load_sparknet_proxy
 abi = load_sparknet_proxy().roce_abi_version()
 assert abi >= 10, f"expected sparknet v0.9.4+ proxy ABI >= 10, got {abi}"
 print("sparknet RoCE proxy ABI:", abi)
-print("spark-nemochonk 0.1.3 runtime image verification passed")
+print("spark-nemochonk 0.2.0 runtime image verification passed")
 PY

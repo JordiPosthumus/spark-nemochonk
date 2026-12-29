@@ -33,7 +33,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_INTERMEDIATE_SHARDS = frozenset({7168, 3584, 2560, 1792, 1536, 1280, 1024})
+SUPPORTED_INTERMEDIATE_SHARDS = frozenset(
+    {7168, 3584, 2560, 2048, 1792, 1536, 1280, 1024, 768}
+)
 _INSTALLED = False
 
 
@@ -90,7 +92,9 @@ def maybe_install_multi_tp_zero_skip() -> bool:
 
     scales: dict[int, tuple[torch.Tensor, int, int]] = {}  # w2 ptr -> (col-scales, n_inter, n_valid)
     twins: dict[int, Any] = {}
+    prepared_by_key: dict[int, Any] = {}
     tiles_by_n: dict[int, torch.Tensor] = {}
+    tile_arena: list[torch.Tensor] = []
     sums: list[torch.Tensor] = []
     slots: list[torch.Tensor] = []
     calls = [0]
@@ -157,9 +161,18 @@ def maybe_install_multi_tp_zero_skip() -> bool:
             if not sums:
                 sums.append(torch.zeros(rows * k, dtype=torch.float32, device=w2.device))
                 slots.append(torch.empty(lib.zs_slot_bytes(512), dtype=torch.uint8, device=w2.device))
+            if not tile_arena or int(tile_arena[0].numel()) < size:
+                new_arena = torch.empty(size, dtype=torch.uint8, device=w2.device)
+                tile_arena[:] = [new_arena]
+                for prev_n in list(tiles_by_n):
+                    prev_sz = int(lib.zs_bytes(experts, 0, prev_n))
+                    tiles_by_n[prev_n] = new_arena[:prev_sz]
+                for prev_k, prev_prep in list(prepared_by_key.items()):
+                    _, prev_n, _ = scales[prev_k]
+                    twins[prev_k] = twin(prev_prep, prev_k, tiles_by_n[prev_n])
             scratch_tile = tiles_by_n.get(n)
             if scratch_tile is None:
-                scratch_tile = torch.empty(size, dtype=torch.uint8, device=w2.device)
+                scratch_tile = tile_arena[0][:size]
                 tiles_by_n[n] = scratch_tile
             own = torch.empty(lib.zs_bytes(experts, 1, n), dtype=torch.uint8, device=w2.device)
             flat = w2.view(torch.uint8).reshape(-1)
@@ -186,6 +199,7 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                 "rebuilt b12x tiles differ from original",
             )
         scales[key] = (own, n, n_valid)
+        prepared_by_key[key] = prepared
         twins[key] = twin(prepared, key, scratch_tile)
         need(
             twins[key].w2_fp4.data_ptr() == scratch_tile.data_ptr(),
@@ -222,10 +236,12 @@ def maybe_install_multi_tp_zero_skip() -> bool:
             old_ptr = int(self._prepared_experts.w2_fp4.data_ptr())
             scales.pop(old_ptr, None)
             twins.pop(old_ptr, None)
+            prepared_by_key.pop(old_ptr, None)
         orig_load(self, layer)
         new_ptr = int(self._prepared().w2_fp4.data_ptr())
         scales.pop(new_ptr, None)
         twins.pop(new_ptr, None)
+        prepared_by_key.pop(new_ptr, None)
 
     vllm_b12x.B12xExperts.process_weights_after_loading = reload
 

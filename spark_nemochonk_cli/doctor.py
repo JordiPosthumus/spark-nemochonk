@@ -21,7 +21,53 @@ from .config import (
 )
 
 HARDWARE_CLOCK_FIX = "sudo scripts/configure-time-sync"
+HUGEPAGES_RELEASE_FIX = (
+    "sudo sh -c 'for k in 524288 32768 2048; do "
+    "p=/sys/kernel/mm/hugepages/hugepages-${k}kB/nr_hugepages; "
+    "[ -w \"$p\" ] && echo 0 > \"$p\"; done'"
+)
 LATCHED_CLOCK_MHZ = 1400
+
+
+def hugepage_reservation_problems(
+    node_name: str, facts: dict[str, str]
+) -> tuple[list[str], list[str]]:
+    """Refuse/flag lingering Hugetlb reservations on GB10 UMA (`christopherowen/spark-ds41f` `e8097166a`).
+
+    If a memory-ordering / buddy-compaction pass timed out or `vm.nr_hugepages` was
+    left non-zero on the host, those huge pages remain pinned outside the normal
+    page allocator and starve CUDA + KV-cache unified-memory allocations at startup.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    worker_state = (facts.get("order_free_mem_worker") or "").strip()
+    pools_raw = (facts.get("nr_hugepages_pools") or "").strip().strip(",")
+    raw_total = (facts.get("hugepages_total") or "").strip()
+
+    hp_total = 0
+    if raw_total:
+        try:
+            hp_total = int(raw_total)
+        except ValueError:
+            warnings.append(
+                f"{node_name}: cannot parse HugePages_Total={raw_total!r} from /proc/meminfo"
+            )
+
+    if worker_state == "active":
+        errors.append(
+            f"{node_name}: lingering `--spark-order-free-memory` worker is still running "
+            f"(HugePages_Total={hp_total}); terminate it and release huge pages via `{HUGEPAGES_RELEASE_FIX}`"
+        )
+    elif hp_total > 0 or pools_raw:
+        detail = f"HugePages_Total={hp_total}"
+        if pools_raw:
+            detail += f" ({pools_raw})"
+        errors.append(
+            f"{node_name}: non-zero Hugetlb reservation ({detail}) locks unified memory away "
+            f"from CUDA/KV-cache startup; reset huge pages to 0 via `{HUGEPAGES_RELEASE_FIX}`"
+        )
+    return errors, warnings
 
 
 def hardware_clock_write_warnings(
@@ -190,6 +236,10 @@ set -u
 echo "KERNEL=$(uname -r)"
 echo "PAGESIZE=$(getconf PAGESIZE)"
 echo "MEMAVAIL_KB=$(awk '/MemAvailable/{{print $2}}' /proc/meminfo)"
+echo "HUGEPAGES_TOTAL=$(awk '/^HugePages_Total:/{{print $2}}' /proc/meminfo 2>/dev/null || echo 0)"
+hp_pools=$(for _k in 524288 32768 2048; do p="/sys/kernel/mm/hugepages/hugepages-${{_k}}kB/nr_hugepages"; if [ -r "$p" ]; then v=$(cat "$p" 2>/dev/null || echo 0); if [ "${{v:-0}}" != "0" ]; then printf '%skB=%s,' "$_k" "$v"; fi; fi; done)
+echo "NR_HUGEPAGES_POOLS=${{hp_pools}}"
+echo "ORDER_FREE_MEM_WORKER=$(pgrep -f 'python3 - --spark-order-free-memory' >/dev/null 2>&1 && echo active || echo none)"
 echo "GDM3=$(systemctl is-enabled gdm3 2>/dev/null || echo absent)"
 echo "DISPLAY_MGR_LINK=$([ -e /etc/systemd/system/display-manager.service ] && echo present || echo absent)"
 echo "MAXTEMP_MC=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -1)"
@@ -281,6 +331,17 @@ done
     )
     errors.extend(latch_errs)
     warnings.extend(latch_warns)
+
+    hp_errs, hp_warns = hugepage_reservation_problems(
+        name,
+        {
+            "hugepages_total": kv.get("HUGEPAGES_TOTAL", ""),
+            "nr_hugepages_pools": kv.get("NR_HUGEPAGES_POOLS", ""),
+            "order_free_mem_worker": kv.get("ORDER_FREE_MEM_WORKER", ""),
+        },
+    )
+    errors.extend(hp_errs)
+    warnings.extend(hp_warns)
 
     if kv.get("MODEL_DIR") != "present":
         errors.append(

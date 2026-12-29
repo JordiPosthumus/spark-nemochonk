@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Lossless uneven-TP (TP=3..8) configuration & tensor padding for NemoChonk-Flash.
 
+Attribution & Lineage:
+- Uneven-TP deterministic water-filling shard placement and zero-copy TP-shard-only
+  `DirectShardSession` meta-tensor routing modeled on Christopher Owen's design in
+  `christopherowen/spark-ds41f` (`direct_io/_checkpoint.py` @ `408d19a23`, Apache-2.0).
+
 Mistral 5 Flash (`mistralai/NemoChonk-Flash-422B-A24B-Preview`) has native head
 and FFN dimensions designed for power-of-two TP (TP=4 / TP=8):
 - `linear_num_key_heads = linear_num_value_heads = 40` (GDP mixers, `head_v_dim = 64`)
@@ -24,18 +29,20 @@ triangle (`TP=3`) — this module:
      (`7,552 = 59 * 128` per rank);
    - MTP `eagle_linear` input: `round_up(2 * hidden_size, tp_size * 128)` -> `11,520`
      on `TP=3` (`3,840 = 30 * 128` per rank);
-   - Pixtral ViT: defaults `mm_encoder_tp_mode = "data"` when `16 % tp_size != 0` so
-     each rank runs native unpadded 16-head ViT data-parallel without collectives.
-2. Pads checkpoint tensors on the fly during weight loading (filling MXFP4 UE8M0
-   scale padding bytes with `0x7F` = `2^0 = 1.0`, never `0` or `255`) and reorders
-   their `tp_size` shards according to Christopher Owen's deterministic per-layer
-   water-filling permutation (`placement.py`) so every rank contributes exact
-   zero for dummy channels and load is balanced across Rank 0 and workers.
+   - Pixtral ViT: weight-shards `16 -> 18` heads on `TP=3` (or switches to `"data"`
+     mode when `VLLM_NEMOCHONK_VIT_TP_WEIGHTS=0`).
+2. Routes checkpoint tensors during weight loading (filling MXFP4 UE8M0 scale
+   padding bytes with `0x7F` = `2^0 = 1.0`, never `0` or `255`) and reorders their
+   `tp_size` shards according to Christopher Owen's deterministic per-layer
+   water-filling permutation (`placement.py`). When `DirectShardSession` is active,
+   `_pad_and_permute_dim` and `_pad_and_permute_sections` operate purely on virtual
+   `meta` descriptors (`0` full-tensor CPU allocations/copies, reading only `1/tp_size`
+   from NVMe straight into CUDA shards), with lossless fallback on any custom shape.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 import inspect
 import logging
@@ -49,6 +56,11 @@ try:
 except ImportError:  # pragma: no cover - controller hosts without PyTorch
     torch = None  # type: ignore[assignment]
 
+from .direct_io import (
+    VirtualSectionSpec,
+    try_register_multisection_meta_tensor,
+    try_register_padded_meta_tensor,
+)
 from .placement import (
     compute_nemochonk_shard_plan,
     is_balanced_placement_enabled,
@@ -62,6 +74,10 @@ UE8M0_UNIT_SCALE = 127
 
 _LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
 _EXPERT_RE = re.compile(r"^mlp\.experts\.\d+\.(w1|w2)\.(weight|weight_scale)$")
+_STACKED_EXPERT_RE = re.compile(
+    r"^mlp\.experts\.(w13_weight|w13_weight_scale|w1\.weight|w1\.weight_scale|"
+    r"w2_weight|w2_weight_scale|w2\.weight|w2\.weight_scale)$"
+)
 _VIT_LAYER_RE = re.compile(
     r"^(?:vision_encoder|vision_tower)\.transformer\.layers\.(\d+)\.(attention|feed_forward)\.(\w+)\.weight$"
 )
@@ -140,6 +156,7 @@ class NemoChonkTPGeometry:
     orig_dsa_heads: int
     padded_dsa_heads: int
     dsa_head_dim: int
+    dsa_kv_heads: int
     orig_moe_inter: int
     padded_moe_inter: int
     orig_mlp_inter: int
@@ -188,6 +205,7 @@ def compute_tp_geometry(text_config: Any, tp_size: int) -> NemoChonkTPGeometry:
         )
     )
     dsa_head_dim = int(getattr(text_config, "head_dim", 256))
+    dsa_kv_heads = int(getattr(text_config, "num_key_value_heads", 1) or 1)
 
     orig_moe = int(
         getattr(
@@ -224,6 +242,7 @@ def compute_tp_geometry(text_config: Any, tp_size: int) -> NemoChonkTPGeometry:
             orig_dsa_heads=orig_dsa,
             padded_dsa_heads=orig_dsa,
             dsa_head_dim=dsa_head_dim,
+            dsa_kv_heads=dsa_kv_heads,
             orig_moe_inter=orig_moe,
             padded_moe_inter=orig_moe,
             orig_mlp_inter=orig_mlp,
@@ -272,6 +291,7 @@ def compute_tp_geometry(text_config: Any, tp_size: int) -> NemoChonkTPGeometry:
         orig_dsa_heads=orig_dsa,
         padded_dsa_heads=padded_dsa,
         dsa_head_dim=dsa_head_dim,
+        dsa_kv_heads=dsa_kv_heads,
         orig_moe_inter=orig_moe,
         padded_moe_inter=padded_moe,
         orig_mlp_inter=orig_mlp,
@@ -481,7 +501,6 @@ def apply_tp_padding_to_vllm_config(vllm_config: Any) -> NemoChonkTPGeometry | N
             text_config, tp_size, preserve_pattern=pattern
         )
 
-    # Propagate identical TP padding to the sequential MTP draft config.
     spec_cfg = getattr(vllm_config, "speculative_config", None)
     if (
         spec_cfg is not None
@@ -540,16 +559,42 @@ def _pad_and_permute_dim(
     fill_value: int | float = 0,
 ) -> Any:
     """Pad ``tensor`` along ``dim`` from ``orig_size`` to ``padded_size`` and permute ``tp_size`` chunks."""
+    if dim >= len(tensor.shape) or -dim > len(tensor.shape):
+        return tensor
     actual = int(tensor.shape[dim])
     if actual == padded_size and (
         perm is None or tp_size <= 1 or perm == tuple(range(tp_size))
     ):
         return tensor
     if actual not in (orig_size, padded_size):
-        raise ValueError(
-            f"Unexpected tensor shape {tuple(tensor.shape)} on dim {dim}: "
-            f"expected {orig_size} (or already-padded {padded_size})"
+        # Clean lossless passthrough on unexpected/custom tensor shapes.
+        logger.debug(
+            "Skipping uneven-TP pad/permute on custom shape %s (dim=%d: actual=%d, expected=%d/%d).",
+            tuple(tensor.shape),
+            dim,
+            actual,
+            orig_size,
+            padded_size,
         )
+        return tensor
+
+    # Zero-copy virtual meta-tensor fast path when `DirectShardSession` is active:
+    if (
+        torch is not None
+        and isinstance(tensor, torch.Tensor)
+        and tensor.device.type == "meta"
+    ):
+        virtual = try_register_padded_meta_tensor(
+            tensor,
+            dim=dim,
+            orig_size=actual,
+            padded_size=padded_size,
+            tp_size=tp_size,
+            perm=perm,
+            fill_value=fill_value,
+        )
+        if virtual is not None:
+            return virtual
 
     if torch is None or not isinstance(tensor, torch.Tensor):
         import numpy as np
@@ -582,6 +627,102 @@ def _pad_and_permute_dim(
         out = torch.cat([chunks[perm[r]] for r in range(tp_size)], dim=dim)
 
     return out.contiguous()
+
+
+def _pad_and_permute_sections(
+    tensor: Any,
+    dim: int,
+    sections: Sequence[VirtualSectionSpec],
+) -> Any:
+    """Pad & water-fill permute an already-fused multi-section projection along ``dim``."""
+    if dim >= len(tensor.shape) or -dim > len(tensor.shape):
+        return tensor
+    actual = int(tensor.shape[dim])
+    total_orig = sum(int(s.orig_size) for s in sections)
+    total_padded = sum(int(s.padded_size) for s in sections)
+    if actual == total_padded and all(
+        (not s.sharded or s.tp_size <= 1 or s.perm is None or s.perm == tuple(range(s.tp_size)))
+        for s in sections
+    ):
+        return tensor
+    if actual not in (total_orig, total_padded):
+        logger.debug(
+            "Skipping multi-section pad/permute on custom shape %s (dim=%d: actual=%d, expected=%d/%d).",
+            tuple(tensor.shape),
+            dim,
+            actual,
+            total_orig,
+            total_padded,
+        )
+        return tensor
+
+    eff_sections = (
+        tuple(sections)
+        if actual == total_orig
+        else tuple(
+            VirtualSectionSpec(
+                orig_size=s.padded_size,
+                padded_size=s.padded_size,
+                tp_size=s.tp_size,
+                perm=s.perm,
+                fill_value=s.fill_value,
+                sharded=s.sharded,
+            )
+            for s in sections
+        )
+    )
+
+    if (
+        torch is not None
+        and isinstance(tensor, torch.Tensor)
+        and tensor.device.type == "meta"
+    ):
+        virtual = try_register_multisection_meta_tensor(
+            tensor,
+            dim=dim,
+            sections=eff_sections,
+        )
+        if virtual is not None:
+            return virtual
+
+    if torch is None or not isinstance(tensor, torch.Tensor):
+        import numpy as np
+
+        arr = np.asarray(tensor)
+        split_pts = []
+        acc = 0
+        for s in eff_sections[:-1]:
+            acc += s.orig_size
+            split_pts.append(acc)
+        parts = np.split(arr, split_pts, axis=dim)
+        out_parts = [
+            _pad_and_permute_dim(
+                part,
+                dim=dim,
+                orig_size=s.orig_size,
+                padded_size=s.padded_size,
+                tp_size=s.tp_size if s.sharded else 1,
+                perm=s.perm if s.sharded else None,
+                fill_value=s.fill_value,
+            )
+            for part, s in zip(parts, eff_sections)
+        ]
+        return np.ascontiguousarray(np.concatenate(out_parts, axis=dim))
+
+    parts_t = torch.split(tensor, [s.orig_size for s in eff_sections], dim=dim)
+    out_parts_t = [
+        _pad_and_permute_dim(
+            part,
+            dim=dim,
+            orig_size=s.orig_size,
+            padded_size=s.padded_size,
+            tp_size=s.tp_size if s.sharded else 1,
+            perm=s.perm if s.sharded else None,
+            fill_value=s.fill_value,
+        )
+        for part, s in zip(parts_t, eff_sections)
+    ]
+    return torch.cat(out_parts_t, dim=dim).contiguous()
 
 
 def pad_and_permute_nemochonk_weight(
@@ -648,27 +789,114 @@ def pad_and_permute_nemochonk_weight(
     moe_perm = plan["moe"].get(block_idx) if plan is not None else None
     mlp_perm = plan["mlp"].get(block_idx) if plan is not None else None
 
-    # 2. Sequence mixers: GDP vs DSA Sparse MQA.
+    # 2. Sequence mixers: GDP vs DSA Sparse MQA (both separate and fused projections).
     if rest.startswith("self_attn."):
         sub = rest.removeprefix("self_attn.")
-        # GDP-exclusive tensors
+
+        # Already-fused GDP multi-section projections:
+        if sub == "wqkv_gate.weight":
+            factors = (
+                geom.gdp_k_dim,
+                geom.gdp_householder * geom.gdp_k_dim,
+                geom.gdp_householder * geom.gdp_v_dim,
+                geom.gdp_v_dim,
+            )
+            return _pad_and_permute_sections(
+                tensor,
+                dim=0,
+                sections=[
+                    VirtualSectionSpec(
+                        orig_size=geom.orig_gdp_heads * f,
+                        padded_size=geom.padded_gdp_heads * f,
+                        tp_size=resolved_tp,
+                        perm=gdp_perm,
+                    )
+                    for f in factors
+                ],
+            )
+        if sub == "w_decay_beta.weight":
+            factors_db = (1, geom.gdp_householder)
+            return _pad_and_permute_sections(
+                tensor,
+                dim=0,
+                sections=[
+                    VirtualSectionSpec(
+                        orig_size=geom.orig_gdp_heads * f,
+                        padded_size=geom.padded_gdp_heads * f,
+                        tp_size=resolved_tp,
+                        perm=gdp_perm,
+                    )
+                    for f in factors_db
+                ],
+            )
+        if sub == "conv1d.weight":
+            factors_conv = (
+                geom.gdp_k_dim,
+                geom.gdp_householder * geom.gdp_k_dim,
+                geom.gdp_householder * geom.gdp_v_dim,
+            )
+            return _pad_and_permute_sections(
+                tensor,
+                dim=0,
+                sections=[
+                    VirtualSectionSpec(
+                        orig_size=geom.orig_gdp_heads * f,
+                        padded_size=geom.padded_gdp_heads * f,
+                        tp_size=resolved_tp,
+                        perm=gdp_perm,
+                    )
+                    for f in factors_conv
+                ],
+            )
+        if sub == "qkv_proj.weight":
+            kv_dim = geom.dsa_kv_heads * geom.dsa_head_dim
+            kv_sharded = (geom.dsa_kv_heads >= resolved_tp) and (
+                geom.dsa_kv_heads % resolved_tp == 0
+            )
+            return _pad_and_permute_sections(
+                tensor,
+                dim=0,
+                sections=[
+                    VirtualSectionSpec(
+                        orig_size=geom.orig_dsa_heads * geom.dsa_head_dim,
+                        padded_size=geom.padded_dsa_heads * geom.dsa_head_dim,
+                        tp_size=resolved_tp,
+                        perm=dsa_perm,
+                        sharded=True,
+                    ),
+                    VirtualSectionSpec(
+                        orig_size=kv_dim,
+                        padded_size=kv_dim,
+                        tp_size=resolved_tp if kv_sharded else 1,
+                        perm=None,
+                        sharded=kv_sharded,
+                    ),
+                    VirtualSectionSpec(
+                        orig_size=kv_dim,
+                        padded_size=kv_dim,
+                        tp_size=resolved_tp if kv_sharded else 1,
+                        perm=None,
+                        sharded=kv_sharded,
+                    ),
+                ],
+            )
+
         gdp_dim0_factors: dict[str, int] = {
-            "wk.weight": geom.gdp_householder * geom.gdp_k_dim,  # 3 * 128 = 384 -> 15360
-            "wv.weight": geom.gdp_householder * geom.gdp_v_dim,  # 3 * 64  = 192 -> 7680
-            "wo_gate.weight": geom.gdp_v_dim,  # 64 -> 2560
-            "w_decay.weight": 1,  # 1 -> 40
-            "w_beta.weight": geom.gdp_householder,  # 3 -> 120
-            "q_conv1d.weight": geom.gdp_k_dim,  # 128 -> 5120
-            "k_conv1d.weight": geom.gdp_householder * geom.gdp_k_dim,  # 384 -> 15360
-            "v_conv1d.weight": geom.gdp_householder * geom.gdp_v_dim,  # 192 -> 7680
+            "wk.weight": geom.gdp_householder * geom.gdp_k_dim,
+            "wv.weight": geom.gdp_householder * geom.gdp_v_dim,
+            "wo_gate.weight": geom.gdp_v_dim,
+            "w_decay.weight": 1,
+            "w_beta.weight": geom.gdp_householder,
+            "q_conv1d.weight": geom.gdp_k_dim,
+            "k_conv1d.weight": geom.gdp_householder * geom.gdp_k_dim,
+            "v_conv1d.weight": geom.gdp_householder * geom.gdp_v_dim,
             "A_log": 1,
             "dt_bias": 1,
             "o_norm.weight": geom.gdp_v_dim,
         }
         if sub in gdp_dim0_factors and not (
-            # Distinguish DSA wk [256, 5632] / wv [256, 5632] from GDP wk [15360, 5632] / wv [7680, 5632].
             sub in ("wk.weight", "wv.weight")
-            and tensor.shape[0] == geom.dsa_head_dim
+            and int(tensor.shape[0]) == geom.dsa_kv_heads * geom.dsa_head_dim
         ):
             factor = gdp_dim0_factors[sub]
             return _pad_and_permute_dim(
@@ -681,9 +909,9 @@ def pad_and_permute_nemochonk_weight(
             )
 
         if sub == "wq.weight":
-            gdp_q = geom.orig_gdp_heads * geom.gdp_k_dim  # 5120
-            dsa_q = geom.orig_dsa_heads * geom.dsa_head_dim  # 8192
-            if tensor.shape[0] in (gdp_q, geom.padded_gdp_heads * geom.gdp_k_dim):
+            gdp_q = geom.orig_gdp_heads * geom.gdp_k_dim
+            dsa_q = geom.orig_dsa_heads * geom.dsa_head_dim
+            if int(tensor.shape[0]) in (gdp_q, geom.padded_gdp_heads * geom.gdp_k_dim):
                 return _pad_and_permute_dim(
                     tensor,
                     dim=0,
@@ -692,7 +920,7 @@ def pad_and_permute_nemochonk_weight(
                     tp_size=resolved_tp,
                     perm=gdp_perm,
                 )
-            if tensor.shape[0] in (dsa_q, geom.padded_dsa_heads * geom.dsa_head_dim):
+            if int(tensor.shape[0]) in (dsa_q, geom.padded_dsa_heads * geom.dsa_head_dim):
                 return _pad_and_permute_dim(
                     tensor,
                     dim=0,
@@ -702,10 +930,10 @@ def pad_and_permute_nemochonk_weight(
                     perm=dsa_perm,
                 )
 
-        if sub == "o_proj.weight":
-            gdp_o = geom.orig_gdp_heads * geom.gdp_v_dim  # 2560
-            dsa_o = geom.orig_dsa_heads * geom.dsa_head_dim  # 8192
-            if tensor.shape[1] in (gdp_o, geom.padded_gdp_heads * geom.gdp_v_dim):
+        if sub == "o_proj.weight" and len(tensor.shape) >= 2:
+            gdp_o = geom.orig_gdp_heads * geom.gdp_v_dim
+            dsa_o = geom.orig_dsa_heads * geom.dsa_head_dim
+            if int(tensor.shape[1]) in (gdp_o, geom.padded_gdp_heads * geom.gdp_v_dim):
                 return _pad_and_permute_dim(
                     tensor,
                     dim=1,
@@ -714,7 +942,7 @@ def pad_and_permute_nemochonk_weight(
                     tp_size=resolved_tp,
                     perm=gdp_perm,
                 )
-            if tensor.shape[1] in (dsa_o, geom.padded_dsa_heads * geom.dsa_head_dim):
+            if int(tensor.shape[1]) in (dsa_o, geom.padded_dsa_heads * geom.dsa_head_dim):
                 return _pad_and_permute_dim(
                     tensor,
                     dim=1,
@@ -725,7 +953,7 @@ def pad_and_permute_nemochonk_weight(
                 )
         return tensor
 
-    # 3. Shared experts & routed MXFP4 experts (`mlp.shared_experts.*`, `mlp.experts.*`).
+    # 3. Shared experts & routed MXFP4 experts (both 2D per-expert and 3D [E, N, K] stacked).
     if rest == "mlp.shared_experts.w1.weight":
         return _pad_and_permute_dim(
             tensor,
@@ -735,7 +963,21 @@ def pad_and_permute_nemochonk_weight(
             tp_size=resolved_tp,
             perm=moe_perm,
         )
-    if rest == "mlp.shared_experts.w2.weight":
+    if rest == "mlp.shared_experts.gate_up_proj.weight":
+        return _pad_and_permute_sections(
+            tensor,
+            dim=0,
+            sections=[
+                VirtualSectionSpec(
+                    orig_size=geom.orig_moe_inter,
+                    padded_size=geom.padded_moe_inter,
+                    tp_size=resolved_tp,
+                    perm=moe_perm,
+                )
+                for _ in range(2)
+            ],
+        )
+    if rest in ("mlp.shared_experts.w2.weight", "mlp.shared_experts.down_proj.weight"):
         return _pad_and_permute_dim(
             tensor,
             dim=1,
@@ -769,7 +1011,6 @@ def pad_and_permute_nemochonk_weight(
                 fill_value=UE8M0_UNIT_SCALE,
             )
         if which == "w2" and kind == "weight":
-            # Packed MXFP4 stores 2 FP4 nibbles per uint8 along dim=1.
             return _pad_and_permute_dim(
                 tensor,
                 dim=1,
@@ -780,7 +1021,6 @@ def pad_and_permute_nemochonk_weight(
                 fill_value=0,
             )
         if which == "w2" and kind == "weight_scale":
-            # UE8M0 microscaling stores 1 byte per 32 FP4 values along dim=1.
             return _pad_and_permute_dim(
                 tensor,
                 dim=1,
@@ -791,7 +1031,51 @@ def pad_and_permute_nemochonk_weight(
                 fill_value=UE8M0_UNIT_SCALE,
             )
 
-    # 4. Plain dense clamped-ReLU2 MLPs (`mlp.w1.weight`, `mlp.w2.weight`).
+    stacked_m = _STACKED_EXPERT_RE.match(rest)
+    if stacked_m is not None and len(tensor.shape) == 3:
+        leaf = stacked_m.group(1)
+        if leaf in ("w13_weight", "w1.weight"):
+            return _pad_and_permute_dim(
+                tensor,
+                dim=1,
+                orig_size=geom.orig_moe_inter,
+                padded_size=geom.padded_moe_inter,
+                tp_size=resolved_tp,
+                perm=moe_perm,
+                fill_value=0,
+            )
+        if leaf in ("w13_weight_scale", "w1.weight_scale"):
+            return _pad_and_permute_dim(
+                tensor,
+                dim=1,
+                orig_size=geom.orig_moe_inter,
+                padded_size=geom.padded_moe_inter,
+                tp_size=resolved_tp,
+                perm=moe_perm,
+                fill_value=UE8M0_UNIT_SCALE,
+            )
+        if leaf in ("w2_weight", "w2.weight"):
+            return _pad_and_permute_dim(
+                tensor,
+                dim=2,
+                orig_size=geom.orig_moe_inter // 2,
+                padded_size=geom.padded_moe_inter // 2,
+                tp_size=resolved_tp,
+                perm=moe_perm,
+                fill_value=0,
+            )
+        if leaf in ("w2_weight_scale", "w2.weight_scale"):
+            return _pad_and_permute_dim(
+                tensor,
+                dim=2,
+                orig_size=geom.orig_moe_inter // 32,
+                padded_size=geom.padded_moe_inter // 32,
+                tp_size=resolved_tp,
+                perm=moe_perm,
+                fill_value=UE8M0_UNIT_SCALE,
+            )
+
+    # 4. Plain dense clamped-ReLU2 MLPs (`mlp.w1.weight`, `mlp.w2.weight`, `mlp.gate_up_proj.weight`).
     if rest == "mlp.w1.weight":
         return _pad_and_permute_dim(
             tensor,
@@ -801,7 +1085,21 @@ def pad_and_permute_nemochonk_weight(
             tp_size=resolved_tp,
             perm=mlp_perm,
         )
-    if rest == "mlp.w2.weight":
+    if rest == "mlp.gate_up_proj.weight":
+        return _pad_and_permute_sections(
+            tensor,
+            dim=0,
+            sections=[
+                VirtualSectionSpec(
+                    orig_size=geom.orig_mlp_inter,
+                    padded_size=geom.padded_mlp_inter,
+                    tp_size=resolved_tp,
+                    perm=mlp_perm,
+                )
+                for _ in range(2)
+            ],
+        )
+    if rest in ("mlp.w2.weight", "mlp.down_proj.weight"):
         return _pad_and_permute_dim(
             tensor,
             dim=1,
@@ -923,6 +1221,20 @@ def pad_and_permute_nemochonk_vision_weight(
 
     if block_kind == "attention" and pad_h != orig_h:
         perm = plan["vit_attn"].get(layer_idx) if plan is not None else None
+        if proj_name == "qkv_proj":
+            return _pad_and_permute_sections(
+                tensor,
+                dim=0,
+                sections=[
+                    VirtualSectionSpec(
+                        orig_size=orig_h * h_dim,
+                        padded_size=pad_h * h_dim,
+                        tp_size=resolved_tp,
+                        perm=perm,
+                    )
+                    for _ in range(3)
+                ],
+            )
         if proj_name in ("wq", "wk", "wv", "q_proj", "k_proj", "v_proj"):
             return _pad_and_permute_dim(
                 tensor,
@@ -945,6 +1257,20 @@ def pad_and_permute_nemochonk_vision_weight(
 
     if block_kind == "feed_forward" and pad_i != orig_i:
         perm = plan["vit_mlp"].get(layer_idx) if plan is not None else None
+        if proj_name == "gate_up_proj":
+            return _pad_and_permute_sections(
+                tensor,
+                dim=0,
+                sections=[
+                    VirtualSectionSpec(
+                        orig_size=orig_i,
+                        padded_size=pad_i,
+                        tp_size=resolved_tp,
+                        perm=perm,
+                    )
+                    for _ in range(2)
+                ],
+            )
         if proj_name in ("w1", "w3", "gate_proj", "up_proj"):
             return _pad_and_permute_dim(
                 tensor,
@@ -988,8 +1314,18 @@ def pad_and_permute_nemochonk_vision_weights(
         yield name, tensor
 
 
+from .trim_moe import (
+    TrimMoEReport,
+    install_trim_padded_moe_hook,
+    is_trim_padded_moe_enabled,
+    resolve_moe_rank_extent,
+    trim_padded_moe_layer,
+    trim_padded_moe_model,
+)
+
 __all__ = [
     "NemoChonkTPGeometry",
+    "TrimMoEReport",
     "UE8M0_UNIT_SCALE",
     "apply_tp_padding_to_model_config",
     "apply_tp_padding_to_text_config",
@@ -998,10 +1334,15 @@ __all__ = [
     "compute_tp_geometry",
     "compute_vit_tp_geometry",
     "install_tp_padding_model_config_hook",
+    "install_trim_padded_moe_hook",
     "install_vocab_parallel_tp_padding_hook",
+    "is_trim_padded_moe_enabled",
     "is_vit_tp_weights_enabled",
     "pad_and_permute_nemochonk_vision_weight",
     "pad_and_permute_nemochonk_vision_weights",
     "pad_and_permute_nemochonk_weight",
+    "resolve_moe_rank_extent",
     "shard_padded_eagle_inputs",
+    "trim_padded_moe_layer",
+    "trim_padded_moe_model",
 ]

@@ -1492,26 +1492,26 @@ class TestSparkNemoChonk013Candidate2Offline(unittest.TestCase):
                     os.environ[k] = v
 
     def test_mtp_shared_cert2_toggle_top_tokens_hook_and_patch_stack_0021(self) -> None:
-        """Verify `VLLM_NEMOCHONK_MTP_SHARED_CERT2` A/B toggle, `get_top_tokens` / `propose_draft_token_ids` hooks, `0.1.3` recipe, and zero-fuzz patch 0021."""
+        """Verify `VLLM_NEMOCHONK_MTP_SHARED_CERT2` A/B toggle, `get_top_tokens` / `propose_draft_token_ids` hooks, `0.2.0` recipe, and zero-fuzz patch 0021."""
         import types
         import spark_nemochonk.cert2_lmhead as c2
         from scripts import recipe
 
-        # 1. Version `0.1.3` & recipe environment invariants:
-        self.assertEqual(spark_nemochonk.__version__, "0.1.3")
+        # 1. Version `0.2.0` & recipe environment invariants:
+        self.assertEqual(spark_nemochonk.__version__, "0.2.0")
         self.assertTrue(is_fused_roce_wideresidual_enabled())
         self.assertEqual(fused_roce_max_tokens(), 184)
 
         cluster_doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
         upstreams_doc = json.loads((REPO_ROOT / "upstreams.lock.json").read_text(encoding="utf-8"))
-        self.assertEqual(upstreams_doc["generated_from_baseline"], "spark-nemochonk-0.1.3")
-        self.assertEqual(upstreams_doc["sources"]["spark_nemochonk"]["version"], "0.1.3")
+        self.assertEqual(upstreams_doc["generated_from_baseline"], "spark-nemochonk-0.2.0")
+        self.assertEqual(upstreams_doc["sources"]["spark_nemochonk"]["version"], "0.2.0")
 
         resolved = recipe.resolve(cluster_doc, "tp3-triangle")
-        self.assertEqual(resolved["container"]["image"], "spark-nemochonk:0.1.3")
+        self.assertEqual(resolved["container"]["image"], "spark-nemochonk:0.2.0")
         self.assertEqual(
             resolved["container"]["expected_labels"]["local.spark-nemochonk.spark_nemochonk.version"],
-            "0.1.3",
+            "0.2.0",
         )
         env = resolved["environment"]
         self.assertEqual(env["VLLM_NEMOCHONK_FUSED_ROCE_WIDERESIDUAL"], "1")

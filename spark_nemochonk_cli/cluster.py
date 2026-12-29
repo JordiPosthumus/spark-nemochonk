@@ -28,6 +28,40 @@ from .config import (
 )
 from .doctor import offline_problems
 
+# Pre-start Hugetlb release & fail-closed guard modeled on Christopher Owen's
+# `christopherowen/spark-ds41f` commit `e8097166a` ("Refuse cluster start if
+# timed-out memory ordering still holds huge pages").
+PRE_START_HUGEPAGES_GUARD_SNIPPET = """
+if pgrep -f 'python3 - --spark-order-free-memory' >/dev/null 2>&1 || [ "$(awk '/^HugePages_Total:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)" != "0" ]; then
+  sudo -n sh -c '
+    pkill -TERM -f "python3 - --spark-order-free-memory" 2>/dev/null || true
+    for _w in 1 2 3 4; do
+      pgrep -f "python3 - --spark-order-free-memory" >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+    pkill -KILL -f "python3 - --spark-order-free-memory" 2>/dev/null || true
+    for _k in 524288 32768 2048; do
+      p="/sys/kernel/mm/hugepages/hugepages-${_k}kB/nr_hugepages"
+      if [ -w "$p" ]; then echo 0 > "$p" 2>/dev/null || true; fi
+    done
+    for _w in $(seq 1 20); do
+      held=$(awk "/^HugePages_Total:/{print \\$2}" /proc/meminfo 2>/dev/null || echo 1)
+      if [ "${held:-1}" = "0" ]; then exit 0; fi
+      for _k in 524288 32768 2048; do
+        p="/sys/kernel/mm/hugepages/hugepages-${_k}kB/nr_hugepages"
+        if [ -w "$p" ]; then echo 0 > "$p" 2>/dev/null || true; fi
+      done
+      sleep 0.5
+    done
+  ' 2>/dev/null || true
+  held_now=$(awk '/^HugePages_Total:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  if [ "${held_now:-0}" != "0" ]; then
+    echo "ERROR: $(hostname): HugePages_Total=${held_now} still held; refusing start while unified memory is trapped in huge pages" >&2
+    exit 1
+  fi
+fi
+""".strip()
+
 
 def command_render(args: argparse.Namespace) -> int:
     cluster, nodes, upstreams = configuration(args)
@@ -244,6 +278,7 @@ def command_cluster_start(args: argparse.Namespace) -> int:
 set -euo pipefail
 mkdir -p {shlex.quote(cache_dir)}
 {replace_snippet}
+{PRE_START_HUGEPAGES_GUARD_SNIPPET}
 {docker_cmd} >/dev/null
 if [ -x {shlex.quote(repo_dir + '/scripts/memguard-start.sh')} ]; then
   {shlex.quote(repo_dir + '/scripts/memguard-start.sh')} \

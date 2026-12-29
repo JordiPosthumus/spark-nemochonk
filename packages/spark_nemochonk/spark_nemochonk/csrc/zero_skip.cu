@@ -2,8 +2,11 @@
 // Multi-TP templated zero-skipping & shared-row expert CUDA kernel for SM121 (GB10) — v2.
 //
 // Generalized from getrefined/nemochonk-flash-4x-dgx-spark patches 0120 & 0122
-// (Apache-2.0; column-major zero-skip concept from Basalt, MIT) across all TP1..TP8
-// padded shard widths N in {7168, 3584, 2560, 1792, 1536, 1280, 1024}, with v2 SM121 upgrades:
+// (Apache-2.0; column-major zero-skip concept from Basalt, MIT) and uneven-TP
+// load-time `trim_padded_moe` geometry from Christopher Owen's
+// `christopherowen/spark-ds41f` (`408d19a23`, Apache-2.0) across all TP1..TP8
+// full and trimmed shard widths N in {7168, 3584, 2560, 2048, 1792, 1536, 1280, 1024, 768},
+// with v2 SM121 upgrades:
 //   1. Per-(layer, rank) `n_valid` static zero-pad skipping in BOTH `fc1_shared` (`w1`) and
 //      `sparse_w2`/`fc2_shared` (`w2`), eliminating 442.4 KB/expert of padded DRAM reads on
 //      whichever physical rank holds the rotated TP=3 light shard (`n_valid = 2048`).
@@ -627,11 +630,13 @@ struct Ops {
     switch (N_VAL) { \
         case 7168: return Ops<7168, 16>::CALL; \
         case 3584: return Ops<3584, 8>::CALL; \
-        case 2560: return Ops<2560, 4>::CALL; \
+        case 2560: return Ops<2560, 5>::CALL; \
+        case 2048: return Ops<2048, 4>::CALL; \
         case 1792: return Ops<1792, 4>::CALL; \
-        case 1536: return Ops<1536, 4>::CALL; \
-        case 1280: return Ops<1280, 4>::CALL; \
+        case 1536: return Ops<1536, 6>::CALL; \
+        case 1280: return Ops<1280, 5>::CALL; \
         case 1024: return Ops<1024, 4>::CALL; \
+        case 768:  return Ops<768, 3>::CALL; \
         default: return -2; \
     }
 
@@ -644,10 +649,12 @@ extern "C" int zs_supported_n(int n) {
         case 7168:
         case 3584:
         case 2560:
+        case 2048:
         case 1792:
         case 1536:
         case 1280:
         case 1024:
+        case 768:
             return 1;
         default:
             return 0;
@@ -658,11 +665,13 @@ extern "C" size_t zs_bytes(int E, int scales, int n) {
     switch (n) {
         case 7168: return Ops<7168, 16>::bytes(E, scales);
         case 3584: return Ops<3584, 8>::bytes(E, scales);
-        case 2560: return Ops<2560, 4>::bytes(E, scales);
+        case 2560: return Ops<2560, 5>::bytes(E, scales);
+        case 2048: return Ops<2048, 4>::bytes(E, scales);
         case 1792: return Ops<1792, 4>::bytes(E, scales);
-        case 1536: return Ops<1536, 4>::bytes(E, scales);
-        case 1280: return Ops<1280, 4>::bytes(E, scales);
+        case 1536: return Ops<1536, 6>::bytes(E, scales);
+        case 1280: return Ops<1280, 5>::bytes(E, scales);
         case 1024: return Ops<1024, 4>::bytes(E, scales);
+        case 768:  return Ops<768, 3>::bytes(E, scales);
         default: return 0;
     }
 }

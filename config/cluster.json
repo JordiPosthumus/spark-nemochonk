@@ -20,14 +20,14 @@
   },
   "container": {
     "name": "spark-nemochonk",
-    "image": "spark-nemochonk:0.1.3",
+    "image": "spark-nemochonk:0.2.0",
     "expected_labels": {
       "local.spark-nemochonk.nccl.tree": "bae6b6ad4d6c885814fc36115821dbd5232c4217",
       "local.spark-nemochonk.sparknet.revision": "6838c9b796f3ad38044fdf71eb7baf6b8021b04f",
-      "local.spark-nemochonk.sparknet.tree": "252987a9963576dc3f83dd6deb49fadb2b75361b",
+      "local.spark-nemochonk.sparknet.tree": "b0b7e7af830412b30c07bb52340aed065f59792f",
       "local.spark-nemochonk.tilelang.revision": "640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1",
       "local.spark-nemochonk.b12x.revision": "84fa0d61",
-      "local.spark-nemochonk.spark_nemochonk.version": "0.1.3"
+      "local.spark-nemochonk.spark_nemochonk.version": "0.2.0"
     },
     "docker_run_args": [
       "--network=host",
@@ -119,9 +119,18 @@
     "VLLM_NEMOCHONK_BF12_MAX_M": "128",
     "VLLM_NEMOCHONK_BF12_TRUNK": "1",
     "VLLM_NEMOCHONK_BF12_VERIFY": "1",
-    "VLLM_NEMOCHONK_CERT2_MAX_M": "4",
+    "VLLM_NEMOCHONK_CERT2_COUPLED_GUMBEL": "1",
+    "VLLM_NEMOCHONK_CERT2_MAX_M": "64",
     "VLLM_NEMOCHONK_CERT2_MAX_SURVIVORS": "1024",
+    "VLLM_NEMOCHONK_CHUNK_PROMPT_LOGPROBS": "1",
     "VLLM_NEMOCHONK_DIRECT_LOADER": "1",
+    "VLLM_NEMOCHONK_DIRECT_SHARD_LOAD": "1",
+    "VLLM_NEMOCHONK_EARNED_DRAFT_DEPTH": "1",
+    "VLLM_NEMOCHONK_EARNED_DRAFT_LONG": "3",
+    "VLLM_NEMOCHONK_EARNED_DRAFT_MAX_REQS": "2",
+    "VLLM_NEMOCHONK_EARNED_DRAFT_SHORT": "2",
+    "VLLM_NEMOCHONK_EARNED_DRAFT_STREAK": "2",
+    "VLLM_NEMOCHONK_EOS_DRAFT_STOP": "1",
     "VLLM_NEMOCHONK_FADVISE_DONTNEED": "1",
     "VLLM_NEMOCHONK_FREE_BF16_LM_HEAD": "1",
     "VLLM_NEMOCHONK_FUSED_ROCE_WIDERESIDUAL": "1",
@@ -132,6 +141,9 @@
     "VLLM_NEMOCHONK_L2_PREFETCH_WO_MB": "8",
     "VLLM_NEMOCHONK_LM_HEAD_CERT2": "1",
     "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
+    "VLLM_NEMOCHONK_SHARD_DIRECT_LOADER": "1",
+    "VLLM_NEMOCHONK_SKIP_PINNED_KV_PROFILE": "1",
+    "VLLM_NEMOCHONK_TRIM_PADDED_MOE": "1",
     "VLLM_NEMOCHONK_VIT_TP_WEIGHTS": "1",
     "VLLM_NEMOCHONK_ZERO_SKIP_ROWS": "48",
     "VLLM_NEMOCHONK_ZERO_SKIP_SHARED_W2_MIN_M": "32",
@@ -215,7 +227,7 @@
   "default_shape": "tp3-triangle",
   "shapes": {
     "tp3-triangle": {
-      "notes": "Three DGX Sparks cabled in a switchless triangle (two ConnectX-7 paths per pair, sparknet v0.9.4+ oneshot-direct). Lossless native-weight TP=3 geometry (GDP 40->42, DSA Q 32->33, vocab 262144->262272, MoE 7168->7680, MLP 22528->22656, eagle_linear 11264->11520, Pixtral 30L ViT weight-sharded 16->18 heads / 2048 MLP), water-filling shard placement, in-place bit-exact BF12+CSR trunk & free-BF16 CERT=2 0-ULP screened lm_head, parallel O_DIRECT safetensors loader, multi-TP clamped-ReLU2 zero-skipping (N=2560), adaptive MTP=3 (1..4 streams) / MTP=2 (5..16 streams), 1M context, 16 concurrent streams, 2,048 chunked-prefill tokens, and 8.625 GiB native FP8 hybrid KV pool (~1.06M tokens, >1.01x 1M ctx).",
+      "notes": "Three DGX Sparks cabled in a switchless triangle (two ConnectX-7 paths per pair, sparknet v0.9.4+ oneshot-direct with 13 CX7/GB10 patches & LockedHostMemory mlock). Lossless native-weight TP=3 geometry (GDP 40->42, DSA Q 32->33, vocab 262144->262272, MoE 7168->7680 trimmed at load to 2560/2048 freeing +4.88 GiB/rank & -20% light-shard compute, MLP 22528->22656, eagle_linear 11264->11520, Pixtral 30L ViT weight-sharded 16->18 heads / 2048 MLP), water-filling shard placement, TP-shard-only O_DIRECT + io_uring mlock bounce-ring loader (DirectShardSession), in-place bit-exact BF12+CSR trunk, SM121 Tensor-Core + int4 CERT=2 0-ULP screened lm_head across M=1..64 + Coupled Gumbel-Max, earned MTP DraftDepth (2->3) & EOS stop, 256-row chunked prompt_logprobs cap, SM121 PDL coherent ld.global fused RoCE+WideResidual+RMSNorm, 4-CTA strided L2 prefetch, multi-TP clamped-ReLU2 zero-skipping (N=2560/2048), 1M context, 16 concurrent streams, 2,048 chunked-prefill tokens, and 8.625 GiB native FP8 hybrid KV pool (~1.06M tokens, >1.01x 1M ctx).",
       "nodes": 3,
       "nodes_config": "config/nodes.json",
       "fabric": {
