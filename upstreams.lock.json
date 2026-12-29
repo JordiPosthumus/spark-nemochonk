@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "captured_at": "2026-12-28",
-  "generated_from_baseline": "spark-nemochonk-0.2.0",
+  "generated_from_baseline": "spark-nemochonk-0.2.1",
   "architecture_lineage": {
     "recipe_design": "https://github.com/christopherowen/spark-ds41f",
     "recipe_release_base": "spark-ds41f-1214",
@@ -19,8 +19,8 @@
     "spark_nemochonk": {
       "kind": "local",
       "path": "packages/spark_nemochonk",
-      "version": "0.2.0",
-      "role": "standalone Spark NemoChonk 0.2.0 Wave-1 runtime wheel: uneven-TP (TP=3..8) head/MoE/MLP/MTP/ViT weight-sharding, deterministic water-filling shard placement, TP-shard-only O_DIRECT + io_uring mlock-before-cudaHostRegister bounce-ring safetensors loader (DirectShardSession ABI v2), load-time uneven-TP trim_padded_moe (+4.88 GiB/rank & -20% light-shard compute on TP=3), bit-exact lossless BF12+CSR trunk, SM121 Tensor-Core + int4 SIMT 0-ULP outward-rounded CERT=2 vocabulary screening across M=1..64 + Philox4x32-10 Coupled Gumbel-Max + GPU cert2_packet_argmax, scheduler-picked earned MTP DraftDepth (2->3) & EOS early draft stop, 256-row chunked prompt_logprobs workspace cap, SM121 PDL coherent ld.global fused RoCE+WideResidual+RMSNorm, 4-CTA strided L2 bulk prefetch (ABI v2), multi-TP templated clamped-ReLU2 zero-skipping CUDA kernel (N=7168..768), and RoCE proxy busy-lease & parallel CompilePool warmup"
+      "version": "0.2.1",
+      "role": "standalone Spark NemoChonk 0.2.1 Wave-2 runtime wheel: uneven-TP (TP=3..8) head/MoE/MLP/MTP/ViT weight-sharding, deterministic water-filling shard placement, construction-time pre-trimmed MoE (2048 vs 2560 on TP=3 light shards saving 4.88-5.32 GiB/rank -> 12.00 GiB KV pool & 24 seqs) + idempotent load-time trim_padded_moe, TP-shard-only O_DIRECT + io_uring mlock-before-cudaHostRegister bounce-ring safetensors loader (DirectShardSession ABI v2), bit-exact lossless BF12+CSR trunk + AoT SM121 fast unpack + fused Clamped-ReLU2 BF12ColSkipWeight w2 zero-skip, AoT SM121 KPool + BlockMax-32 Lightning Indexer & fixed-(64,2) 0-ULP Sparse MQA, AoT SM121 40-layer GDP single-read w_decay_beta prep + 16-warp recurrent Householder + fused RMSNormGated, SM121 Tensor-Core + int4 SIMT 0-ULP outward-rounded CERT=2 vocabulary screening across M=1..64 + Philox4x32-10 Coupled Gumbel-Max + GPU cert2_packet_argmax, scheduler-picked earned MTP DraftDepth (2->3) & EOS early draft stop, 256-row chunked prompt_logprobs workspace cap, SM121 PDL coherent ld.global fused RoCE+WideResidual+RMSNorm, 4-CTA strided L2 bulk prefetch (ABI v2), multi-TP templated clamped-ReLU2 zero-skipping v3 CUDA kernel (ABI v3, N=7168..768, MIN_M=2), and RoCE proxy busy-lease & parallel CompilePool warmup"
     },
     "nccl": {
       "kind": "git",

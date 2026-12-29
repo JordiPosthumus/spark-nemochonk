@@ -77,10 +77,12 @@ def maybe_install_multi_tp_zero_skip() -> bool:
 
     ptr, num = ctypes.c_void_p, ctypes.c_int
     lib = ctypes.CDLL(lib_path)
+    abi = 2
     if hasattr(lib, "zs_abi_version"):
         lib.zs_abi_version.restype, lib.zs_abi_version.argtypes = num, []
-        if int(lib.zs_abi_version()) != 2:
-            raise RuntimeError(f"libzskip.so ABI mismatch in {lib_path}: expected 2")
+        abi = int(lib.zs_abi_version())
+        if abi not in (2, 3):
+            raise RuntimeError(f"libzskip.so ABI mismatch in {lib_path}: expected 2 or 3, got {abi}")
     lib.zs_supported_n.restype, lib.zs_supported_n.argtypes = num, [num]
     lib.zs_bytes.restype, lib.zs_bytes.argtypes = ctypes.c_size_t, [num, num, num]
     lib.zs_slot_bytes.restype, lib.zs_slot_bytes.argtypes = ctypes.c_size_t, [num]
@@ -89,6 +91,25 @@ def maybe_install_multi_tp_zero_skip() -> bool:
     lib.zs_fc1.restype, lib.zs_fc1.argtypes = num, [ptr, num, ptr, ptr, ptr, ptr, ptr, num, num, num, num, num, ptr]
     lib.zs_fc2.restype, lib.zs_fc2.argtypes = num, [ptr, ptr, ptr, ptr, ptr, ptr, ptr, num, num, num, num, ctypes.c_float, ptr]
     lib.zs_run.restype, lib.zs_run.argtypes = num, [ptr, ptr, ptr, ptr, num, ptr, ptr, ptr, num, num, num, num, num, ctypes.c_float, ptr]
+    has_v3_fastpath = (
+        abi >= 3
+        and hasattr(lib, "zs_sum_floats")
+        and hasattr(lib, "zs_m1")
+        and hasattr(lib, "zs_fc1_act")
+        and hasattr(lib, "zs_fc2_preact")
+    )
+    if has_v3_fastpath:
+        lib.zs_sum_floats.restype, lib.zs_sum_floats.argtypes = ctypes.c_size_t, [num]
+        lib.zs_m1.restype, lib.zs_m1.argtypes = num, [
+            ptr, num, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr,
+            num, num, num, num, num, ctypes.c_float, ptr,
+        ]
+        lib.zs_fc1_act.restype, lib.zs_fc1_act.argtypes = num, [
+            ptr, num, ptr, ptr, ptr, ptr, ptr, num, num, num, num, num, ctypes.c_float, ptr,
+        ]
+        lib.zs_fc2_preact.restype, lib.zs_fc2_preact.argtypes = num, [
+            ptr, ptr, ptr, ptr, ptr, ptr, ptr, num, num, num, num, ctypes.c_float, ptr,
+        ]
 
     scales: dict[int, tuple[torch.Tensor, int, int]] = {}  # w2 ptr -> (col-scales, n_inter, n_valid)
     twins: dict[int, Any] = {}
@@ -159,7 +180,8 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                 "UE8M0 scale is 0 or 255 (padded scales must use 0x7F unit scale)",
             )
             if not sums:
-                sums.append(torch.zeros(rows * k, dtype=torch.float32, device=w2.device))
+                sum_elems = int(lib.zs_sum_floats(512)) if has_v3_fastpath else (rows * k)
+                sums.append(torch.zeros(sum_elems, dtype=torch.float32, device=w2.device))
                 slots.append(torch.empty(lib.zs_slot_bytes(512), dtype=torch.uint8, device=w2.device))
             if not tile_arena or int(tile_arena[0].numel()) < size:
                 new_arena = torch.empty(size, dtype=torch.uint8, device=w2.device)
@@ -282,27 +304,51 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                 ids.is_contiguous() and weights.is_contiguous() and m * topk <= 512,
                 "expert ids non-contiguous or m * topk > 512",
             )
-            err = lib.zs_fc1(
-                ids.data_ptr(),
-                wide,
-                slots[0].data_ptr(),
-                a.data_ptr(),
-                kw["w1_storage"].data_ptr(),
-                kw["w1_scale_storage"].data_ptr(),
-                inter.data_ptr(),
-                m * topk,
-                topk,
-                experts,
-                n,
-                n_valid,
-                stream(),
-            )
-            need(err == 0, f"zs_fc1 failed: {err}")
+            clamp_s = float(kw["relu2_clamp_scale"])
             shared_w2_min_m = int(
-                os.environ.get("VLLM_NEMOCHONK_ZERO_SKIP_SHARED_W2_MIN_M", "32")
+                os.environ.get("VLLM_NEMOCHONK_ZERO_SKIP_SHARED_W2_MIN_M", "2")
             )
-            if m >= shared_w2_min_m:
-                err = lib.zs_fc2(
+            st = stream()
+            if has_v3_fastpath and m == 1 and m < shared_w2_min_m:
+                err = lib.zs_m1(
+                    ids.data_ptr(),
+                    wide,
+                    a.data_ptr(),
+                    kw["w1_storage"].data_ptr(),
+                    kw["w1_scale_storage"].data_ptr(),
+                    inter.data_ptr(),
+                    key,
+                    own.data_ptr(),
+                    weights.data_ptr(),
+                    sums[0].data_ptr(),
+                    out.data_ptr(),
+                    m * topk,
+                    topk,
+                    experts,
+                    n,
+                    n_valid,
+                    clamp_s,
+                    st,
+                )
+            elif has_v3_fastpath and m >= shared_w2_min_m:
+                err = lib.zs_fc1_act(
+                    ids.data_ptr(),
+                    wide,
+                    slots[0].data_ptr(),
+                    a.data_ptr(),
+                    kw["w1_storage"].data_ptr(),
+                    kw["w1_scale_storage"].data_ptr(),
+                    inter.data_ptr(),
+                    m * topk,
+                    topk,
+                    experts,
+                    n,
+                    n_valid,
+                    clamp_s,
+                    st,
+                )
+                need(err == 0, f"zs_fc1_act failed: {err}")
+                err = lib.zs_fc2_preact(
                     slots[0].data_ptr(),
                     inter.data_ptr(),
                     key,
@@ -314,27 +360,60 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                     topk,
                     n,
                     n_valid,
-                    float(kw["relu2_clamp_scale"]),
-                    stream(),
+                    clamp_s,
+                    st,
                 )
             else:
-                err = lib.zs_run(
-                    inter.data_ptr(),
-                    key,
-                    own.data_ptr(),
+                err = lib.zs_fc1(
                     ids.data_ptr(),
                     wide,
-                    weights.data_ptr(),
-                    sums[0].data_ptr(),
-                    out.data_ptr(),
+                    slots[0].data_ptr(),
+                    a.data_ptr(),
+                    kw["w1_storage"].data_ptr(),
+                    kw["w1_scale_storage"].data_ptr(),
+                    inter.data_ptr(),
                     m * topk,
                     topk,
                     experts,
                     n,
                     n_valid,
-                    float(kw["relu2_clamp_scale"]),
-                    stream(),
+                    st,
                 )
+                need(err == 0, f"zs_fc1 failed: {err}")
+                if m >= shared_w2_min_m:
+                    err = lib.zs_fc2(
+                        slots[0].data_ptr(),
+                        inter.data_ptr(),
+                        key,
+                        own.data_ptr(),
+                        weights.data_ptr(),
+                        sums[0].data_ptr(),
+                        out.data_ptr(),
+                        m * topk,
+                        topk,
+                        n,
+                        n_valid,
+                        clamp_s,
+                        st,
+                    )
+                else:
+                    err = lib.zs_run(
+                        inter.data_ptr(),
+                        key,
+                        own.data_ptr(),
+                        ids.data_ptr(),
+                        wide,
+                        weights.data_ptr(),
+                        sums[0].data_ptr(),
+                        out.data_ptr(),
+                        m * topk,
+                        topk,
+                        experts,
+                        n,
+                        n_valid,
+                        clamp_s,
+                        st,
+                    )
             need(err == 0, f"w2 zero-skip kernel failed: {err}")
             calls[0] += 1
             return None

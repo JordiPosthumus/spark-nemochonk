@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 
 def register() -> None:
-    """Install Spark NemoChonk 0.2.0 Wave-1 uneven-TP, trim_moe, BF12+CSR, CERT=2 (M=1..64), Earned DraftDepth, chunked prompt_logprobs, fused RoCE WideResidual, L2-prefetch, io_uring/O_DIRECT shard loader, and zero-skip hooks."""
+    """Install Spark NemoChonk 0.2.1 Wave-1 & Wave-2 uneven-TP, pretrim_moe, trim_moe, BF12+CSR + AoT unpack + BF12ColSkipWeight, CERT=2 (M=1..64), Earned DraftDepth, chunked prompt_logprobs, SM121 DSA/Indexer, SM121 GDP, fused RoCE WideResidual, L2-prefetch, io_uring/O_DIRECT shard loader, and zero-skip v3 hooks."""
     from . import is_sm120_family
     from .cert2_lmhead import (
         install_cert2_logits_processor_hook,
@@ -24,8 +24,11 @@ def register() -> None:
     )
     from .draft_depth import install_earned_draft_depth_hooks
     from .fused_roce_wideresidual import install_fused_roce_wideresidual_hook
+    from .pretrim_moe import install_pretrim_moe_hook
     from .prompt_logprobs import install_chunked_prompt_logprobs_hook
     from .roce_guard import install_roce_worker_busy_hook
+    from .sm121_dsa import install_sm121_dsa_hooks
+    from .sm121_gdp import install_sm121_gdp_hook
     from .tp_padding import (
         install_tp_padding_model_config_hook,
         install_vocab_parallel_tp_padding_hook,
@@ -34,6 +37,7 @@ def register() -> None:
 
     install_tp_padding_model_config_hook()
     install_vocab_parallel_tp_padding_hook()
+    install_pretrim_moe_hook()
     install_trim_padded_moe_hook()
     install_fadvise_safetensors_hook()
     install_kv_profile_empty_cache_hook()
@@ -46,8 +50,10 @@ def register() -> None:
     install_cert2_runner_sample_hook()
     install_chunked_prompt_logprobs_hook()
     install_fused_roce_wideresidual_hook()
+    install_sm121_dsa_hooks()
+    install_sm121_gdp_hook()
     if is_sm120_family():
         from .zero_skip import maybe_install_multi_tp_zero_skip
 
         maybe_install_multi_tp_zero_skip()
-    logger.debug("Registered spark_nemochonk 0.2.0 plugin.")
+    logger.debug("Registered spark_nemochonk 0.2.1 plugin.")

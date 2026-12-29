@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: Apache-2.0
+// SM121 (GB10) Lossless `0-ULP` DSA Lightning Indexer (`KPool` Multi-Row + `BlockMax-32`)
+// and Fixed-`(64, 2)` Segment-Tree Batch-Invariant Sparse MQA Core Math Header.
+//
+// Architectural Attribution & Lineage:
+// - Adapted from Christopher Owen's released SM121 Sparse Attention & Lightning Indexer
+//   designs in `christopherowen/spark-ds41f` (Apache-2.0, Copyright 2026 Christopher Owen):
+//   1. `packages/spark_ds41/spark_ds41/tilelang/indexer.py` @ `408d19a23`
+//   2. `experiments/2026-11-21-decode-indexer-multirow-kpool/README.md` @ `408d19a23`
+//      (request-aligned `row_group = 3 / 4` multi-row `KPool` reuse + 1-register
+//      `loaded_page` fallback deduplication + 48-SM wave-aligned `144 / 288` CTA grids)
+//   3. `experiments/2026-11-21-indexer-blockmax-pruning/README.md` @ `408d19a23`
+//      (pigeonhole-exact `BlockMax-32` two-stage pruning via hardware `redux.sync.max.u32`
+//      order-preserving keys + deterministic lowest-index tie-breaking radix compaction)
+//   4. `packages/spark_ds41/spark_ds41/tilelang/sparse_mla.py` @ `408d19a23` and
+//      `one-attention-kernel` (`5a37dc20f` / `9cc6b88bb`): fixed `(BLOCK_I, SEG_CHUNKS)`
+//      segment-tree online-softmax reduction folded in deterministic segment order
+//      `0, 1, ..., num_segments - 1` across both multi-CTA split-`I` `decode` and
+//      single-CTA `extend`, guaranteeing strict `0-ULP` batch invariance across all `M`
+//      and uneven `TP` head counts (`BLOCK_H = 16` covering `TP=3` 11 heads & `TP=4` 8 heads).
+// - Adapted to Mistral 5 Flash (`mistralai/NemoChonk-Flash-422B-A24B-Preview`, vLLM PR #75326
+//   and `getrefined/nemochonk-flash-4x-dgx-spark`):
+//   - `MistralLarge5Indexer`: `n_heads = 8` (padded up to `64` supported), `head_dim = 128`,
+//     `topk = 2048`, planar paged FP8 cache `[num_pages, page_size, 132]` (`page_size * 128`
+//     E4M3FN bytes + `page_size * 4` FP32 or UE8M0x4 scale bytes, arbitrary `page_stride_bytes`).
+//   - `MistralSparseMQAAttention`: `head_dim = v_head_dim = 256`, `n_kv_heads = 1`,
+//     `fp8_ds_mla` 528-byte rows (`[K0(128) | K1(128) | V0(128) | V1(128) | 4 fp32 scales]`)
+//     and `bfloat16` 512-element rows (`[K(256) | V(256)]`).
+
+#ifndef SPARK_NEMOCHONK_SM121_DSA_COMMON_CUH_
+#define SPARK_NEMOCHONK_SM121_DSA_COMMON_CUH_
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#ifdef __CUDACC__
+#define DSA_HD __host__ __device__ __forceinline__
+#define DSA_UNROLL _Pragma("unroll")
+#else
+#define DSA_HD static inline
+#define DSA_UNROLL
+#endif
+
+namespace spark_nemochonk_dsa {
+
+// Mistral 5 Flash DSA Indexer constants:
+constexpr int kIndexerHeadDim = 128;
+constexpr int kIndexerHeadTile = 8;
+constexpr int kIndexerSuperblock = 32;
+constexpr int kIndexerBlockMaxThreshold = 32768;
+constexpr int kIndexerDefaultTopK = 2048;
+constexpr int kIndexerMaxTopK = 4096;
+constexpr int kIndexerTopKThreads = 512;
+constexpr int kIndexerScoreThreads = 128;
+
+// Mistral 5 Flash Sparse MQA fixed `0-ULP` segment-tree constants:
+constexpr int kMqaHeadDim = 256;
+constexpr int kMqaGroupSize = 128;
+constexpr int kMqaFp8RowBytes = 528;
+constexpr int kMqaFp8SmemStride = 544;   // 34 * 16B (32-bank conflict-free row stride)
+constexpr int kMqaBf16HalfBytes = 512;   // 256 * 2B (K half or V half of 1 row)
+constexpr int kMqaBf16SmemStride = 528;  // 33 * 16B (odd 32-bit bank stride -> conflict-free)
+constexpr int kMqaBlockH = 16;
+constexpr int kMqaBlockI = 64;
+constexpr int kMqaSegChunks = 2;
+constexpr int kMqaSegmentKeys = kMqaBlockI * kMqaSegChunks;  // 128 keys/segment
+constexpr int kMqaCtaThreads = 256;                          // 8 warps x 32 lanes
+constexpr int kMqaDefaultDecodeMaxM = 7;                     // M < 8 -> decode, M >= 8 -> extend
+
+// Base-2 <-> natural-log conversion constants matching `vllm.triton_utils` (`LOG2E`, `LOGE2`):
+constexpr float kLog2Ef = 1.4426950408889634f;
+constexpr float kLogE2f = 0.6931471805599453f;
+
+// Order-preserving uint32 key of IEEE-754 `-INFINITY` (`0xFF800000u -> ~0xFF800000u = 0x007FFFFFu`).
+// Every finite float32 value in `[-FLT_MAX, +FLT_MAX]` maps strictly above `kDsaOrdNegInf`.
+constexpr uint32_t kDsaOrdNegInf = 0x007FFFFFu;
+
+DSA_HD uint32_t dsa_f32_to_u32(float f) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &f, sizeof(uint32_t));
+    return u;
+}
+
+DSA_HD float dsa_u32_to_f32(uint32_t u) {
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+DSA_HD float dsa_neg_inf() {
+    return dsa_u32_to_f32(0xFF800000u);
+}
+
+DSA_HD float dsa_pos_inf() {
+    return dsa_u32_to_f32(0x7F800000u);
+}
+
+// Explicit IEEE-754 round-to-nearest-even FP32 operations preventing compiler FMA contraction drift:
+DSA_HD float dsa_fadd_rn(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    return __fadd_rn(a, b);
+#else
+    return a + b;
+#endif
+}
+
+DSA_HD float dsa_fsub_rn(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    return __fsub_rn(a, b);
+#else
+    return a - b;
+#endif
+}
+
+DSA_HD float dsa_fmul_rn(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    return __fmul_rn(a, b);
+#else
+    return a * b;
+#endif
+}
+
+DSA_HD float dsa_fdiv_rn(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    return __fdiv_rn(a, b);
+#else
+    return a / b;
+#endif
+}
+
+DSA_HD float dsa_fmaf_rn(float a, float b, float c) {
+#if defined(__CUDA_ARCH__)
+    return __fmaf_rn(a, b, c);
+#else
+    return std::fma(a, b, c);
+#endif
+}
+
+DSA_HD float dsa_fmax(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    return fmaxf(a, b);
+#else
+    return (a >= b || std::isnan(b)) ? a : b;
+#endif
+}
+
+DSA_HD float dsa_exp2f(float x) {
+#if defined(__CUDA_ARCH__)
+    return exp2f(x);
+#else
+    return std::exp2(x);
+#endif
+}
+
+DSA_HD float dsa_log2f(float x) {
+#if defined(__CUDA_ARCH__)
+    return log2f(x);
+#else
+    return std::log2(x);
+#endif
+}
+
+// Exact IEEE-754 round-to-nearest-even binary32 -> bfloat16 matching SM121 `cvt.rn.bf16.f32`.
+DSA_HD uint16_t dsa_f32_to_bf16_rn(float f) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint16_t out;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(out) : "f"(f));
+    return out;
+#else
+    uint32_t bits = dsa_f32_to_u32(f);
+    if ((bits & 0x7FFFFFFFu) <= 0x7F800000u) {
+        uint32_t lsb = (bits >> 16) & 1u;
+        bits += 0x7FFFu + lsb;
+        return static_cast<uint16_t>(bits >> 16);
+    }
+    return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+#endif
+}
+
+DSA_HD float dsa_bf16_to_f32(uint16_t b) {
+    return dsa_u32_to_f32(static_cast<uint32_t>(b) << 16);
+}
+
+DSA_HD float dsa_round_bf16_f32(float f) {
+    return dsa_bf16_to_f32(dsa_f32_to_bf16_rn(f));
+}
+
+// Exact OCP `float8_e4m3fn` -> IEEE-754 `float32` (0-ULP across all 256 byte values).
+DSA_HD float dsa_fp8_e4m3fn_to_f32(uint8_t b) {
+    const uint32_t sign = (static_cast<uint32_t>(b) & 0x80u) << 24;
+    const uint32_t exp  = (static_cast<uint32_t>(b) >> 3) & 0x0Fu;
+    const uint32_t mant = static_cast<uint32_t>(b) & 0x07u;
+    if (exp == 15u && mant == 7u) {
+        return dsa_u32_to_f32(sign | 0x7FC00000u);
+    }
+    if (exp == 0u) {
+        if (mant == 0u) {
+            return dsa_u32_to_f32(sign);
+        }
+        const float mag = static_cast<float>(mant) * (1.0f / 512.0f);
+        return (sign != 0u) ? -mag : mag;
+    }
+    return dsa_u32_to_f32(sign | ((exp + 120u) << 23) | (mant << 20));
+}
+
+// Order-preserving bijection over IEEE-754 float32 scores (`-0.0f` and `+0.0f` canonicalized
+// to `0x80000000u` so IEEE-equal zeros tie identically and break ties by lowest token index).
+DSA_HD uint32_t dsa_f32_to_ord_u32(float s) {
+    if (s == 0.0f) {
+        return 0x80000000u;
+    }
+    const uint32_t bits = dsa_f32_to_u32(s);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+        return kDsaOrdNegInf;
+    }
+    return (bits & 0x80000000u) ? (~bits) : (bits | 0x80000000u);
+}
+
+// Decode planar 4-byte scale word in `MistralIndexerCache` (FP32 scale or packed UE8M0x4):
+DSA_HD float dsa_decode_k_scale(uint32_t raw_word, int use_mx_scale) {
+    if (use_mx_scale != 0) {
+        return dsa_u32_to_f32((raw_word & 0xFFu) << 23);
+    }
+    return dsa_u32_to_f32(raw_word);
+}
+
+// Resolve `(batch_row, causal_seq_len)` for query row `global_row` across:
+// 1. Flattened decode (`row_to_batch == nullptr && cu_seq_lens == nullptr && batch_group_div <= 1`)
+// 2. Unflattened 2D `[B, next_n]` decode (`batch_group_div == next_n`)
+// 3. Explicit `row_to_batch` mapping
+// 4. Prefill chunk (`cu_seq_lens [num_reqs + 1]`, `cu_seqlen_ks [M]`, `cu_seqlen_ke [M]`) via
+//    upper-bound binary search (`O(log num_reqs)`, zero KV gather copy!).
+DSA_HD void dsa_resolve_row_meta(
+    int global_row,
+    const int32_t* seq_lens,
+    const int32_t* row_to_batch,
+    int batch_group_div,
+    const int32_t* cu_seq_lens,
+    int num_reqs,
+    const int32_t* cu_seqlen_ks,
+    const int32_t* cu_seqlen_ke,
+    int max_width,
+    int& out_batch_row,
+    int& out_extent
+) {
+    if (cu_seq_lens != nullptr && cu_seqlen_ks != nullptr && cu_seqlen_ke != nullptr) {
+        const int ks = cu_seqlen_ks[global_row];
+        const int ke = cu_seqlen_ke[global_row];
+        int ext = ke - ks;
+        if (ext <= 0 || num_reqs <= 0) {
+            out_batch_row = 0;
+            out_extent = 0;
+            return;
+        }
+        if (ext > max_width) ext = max_width;
+        int lo = 0;
+        int hi = num_reqs;
+        while (lo + 1 < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (cu_seq_lens[mid] <= ks) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        out_batch_row = lo;
+        out_extent = ext;
+        return;
+    }
+
+    int ext = (seq_lens != nullptr) ? seq_lens[global_row] : 0;
+    if (ext < 0) ext = 0;
+    if (ext > max_width) ext = max_width;
+    out_extent = ext;
+
+    if (row_to_batch != nullptr) {
+        out_batch_row = row_to_batch[global_row];
+    } else if (batch_group_div > 1) {
+        out_batch_row = global_row / batch_group_div;
+    } else {
+        out_batch_row = global_row;
+    }
+}
+
+// Exact deterministic 8-head indexer score combine matching the 4-warp pair reduction:
+// Warp `w in 0..3` sums heads `(2*w, 2*w+1)`: `pair_w = relu(dot_{2w}) * w_{2w} + relu(dot_{2w+1}) * w_{2w+1}`,
+// then reduces `((pair_0 + pair_1) + (pair_2 + pair_3))` (summed over 8-head blocks if `h_q > 8`),
+// and scales once by `k_scale`.
+DSA_HD float dsa_indexer_relu_weighted(float dot, float w) {
+    const float r = (dot > 0.0f) ? dot : 0.0f;
+    return dsa_fmul_rn(r, w);
+}
+
+DSA_HD float dsa_indexer_tree_sum4(float p0, float p1, float p2, float p3) {
+    return dsa_fadd_rn(dsa_fadd_rn(p0, p1), dsa_fadd_rn(p2, p3));
+}
+
+// Exact `0-ULP` segment fold step used identically in `extend` and `decode_merge`:
+DSA_HD void dsa_mqa_fold_segment_8(
+    float& M_acc,
+    float& L_acc,
+    float O_acc[8],
+    float m_seg,
+    float l_seg,
+    const float O_seg[8]
+) {
+    const float ninf = dsa_neg_inf();
+    if (m_seg == ninf || !(l_seg > 0.0f)) {
+        return;
+    }
+    if (M_acc == ninf) {
+        M_acc = m_seg;
+        L_acc = l_seg;
+        DSA_UNROLL
+        for (int v = 0; v < 8; ++v) {
+            O_acc[v] = O_seg[v];
+        }
+        return;
+    }
+    const float M_new = dsa_fmax(M_acc, m_seg);
+    const float a = dsa_exp2f(dsa_fsub_rn(M_acc, M_new));
+    const float b = dsa_exp2f(dsa_fsub_rn(m_seg, M_new));
+    L_acc = dsa_fmaf_rn(l_seg, b, dsa_fmul_rn(L_acc, a));
+    M_acc = M_new;
+    DSA_UNROLL
+    for (int v = 0; v < 8; ++v) {
+        O_acc[v] = dsa_fmaf_rn(O_seg[v], b, dsa_fmul_rn(O_acc[v], a));
+    }
+}
+
+// Exact `0-ULP` final normalization -> BF16 RNE output + natural-log `lse` (`+inf` when empty) & `max_logits`:
+DSA_HD void dsa_mqa_finalize_8(
+    float M_acc,
+    float L_acc,
+    const float O_acc[8],
+    uint16_t out_bf16[8],
+    float& out_max_logit,
+    float& out_lse
+) {
+    const float ninf = dsa_neg_inf();
+    if (L_acc > 0.0f && M_acc != ninf) {
+        DSA_UNROLL
+        for (int v = 0; v < 8; ++v) {
+            out_bf16[v] = dsa_f32_to_bf16_rn(dsa_fdiv_rn(O_acc[v], L_acc));
+        }
+        out_lse = dsa_fmul_rn(dsa_fadd_rn(M_acc, dsa_log2f(L_acc)), kLogE2f);
+        out_max_logit = dsa_fmul_rn(M_acc, kLogE2f);
+    } else {
+        DSA_UNROLL
+        for (int v = 0; v < 8; ++v) {
+            out_bf16[v] = 0u;
+        }
+        out_lse = dsa_pos_inf();  // +inf on empty rows matching MLADCPManager
+        out_max_logit = ninf;
+    }
+}
+
+}  // namespace spark_nemochonk_dsa
+
+#endif  // SPARK_NEMOCHONK_SM121_DSA_COMMON_CUH_

@@ -1,42 +1,61 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bit-exact lossless BF12+CSR packing for NemoChonk-Flash's BF16 trunk & LM head.
+"""Bit-exact lossless BF12+CSR packing, AoT SM121 fast unpack, and fused Clamped-ReLU2 w2 zero-skip.
 
 In `mistralai/NemoChonk-Flash-422B-A24B-Preview`, the 405.9B routed experts are
 4-bit MXFP4 (83% of disk, 12% of single-user decode memory traffic), whereas the
 ~16.2B dense trunk + LM head parameters are 16-bit BF16 (10% of disk, **79%** of
 single-user decode memory traffic).
 
-Following Christopher Owen's lossless packed-BF16 design (`spark-ds41f` patch
-`0028`) and `b12x.gemm.bf12_csr_gemv`, this module packs eligible unquantized BF16
-`LinearBase` weights in place into 12-bit dense tiles (1 sign+mantissa byte +
-4-bit exponent LUT code) plus a CSR list of exact out-of-window BF16 outliers:
+Following Christopher Owen's lossless packed-BF16 design (`christopherowen/spark-ds41f`
+patch `0028`, Apache-2.0), Luke Alonso's `local-inference-lab/b12x`
+(`b12x.gemm.bf12_csr_gemv`, Apache-2.0), Alaistair Jerrom-Smith's
+`getrefined/nemochonk-flash-4x-dgx-spark` (Apache-2.0), and Basalt's column-major
+zero-skipping concept (MIT), this module packs eligible unquantized BF16 `LinearBase`
+weights in place into 12-bit representations plus exact CSR BF16 outliers:
 
-- **100% Bit-Exact Lossless:** Every packed tensor is verified bitwise against
-  the original BF16 tensor via `unpack_bf12_csr_weight` at load time; startup
-  aborts if a single bit differs.
+- **100% Bit-Exact Lossless (`0-ULP`):** Every packed tensor (`BF12CSRWeight` or
+  `BF12ColSkipWeight`) is verified bitwise against the original BF16 tensor at load
+  time; startup aborts if a single bit differs.
 - **25% Lower Decode Bandwidth & ~2.2 GiB/Rank Lower RAM on TP=3:** Eliminates
   a second copy of the BF16 trunk by replacing `layer.weight` with an empty
-  0-byte placeholder after packing.
-- **Full cuBLAS Prefill Speed:** Small steps (`M <= VLLM_NEMOCHONK_BF12_MAX_M`,
-  default `128`) run `bf12_csr_gemv` directly on Tensor Cores; large prompt
-  chunks (`M > 128`) unpack one layer at a time into a single shared BF16
-  scratch buffer on GPU and execute cuBLAS `F.linear`, adding zero per-layer
-  memory overhead.
+  0-byte placeholder after packing (`1.5 Bytes/weight` + CSR).
+- **AoT SM121 Zero-Alloc Fast Prefill Unpack (`libbf12_unpack_gemm.so`):** Large
+  prompt chunks (`M > VLLM_NEMOCHONK_BF12_MAX_M`) unpack one layer at a time via
+  `bf12ug_unpack_csr_to_bf16` directly into a stream-keyed shared BF16 scratch
+  buffer (`3.5 B/weight` coalesced traffic, `0` temporary GPU allocations, `0`
+  CPU->GPU H2D LUT syncs) before executing cuBLAS `F.linear`.
+- **Fused `Clamped-ReLU^2` + Per-Column `BF12ColSkipWeight` Zero-Skip (`41` `w2`
+  Projections):** Packs all `36` trunk `shared_experts.w2` + `4` dense `mlp.w2` +
+  `1` MTP `shared_experts.w2` projections into contiguous per-column `BF12ColSkipWeight`
+  (`[K_inter, N_hidden]`, `0` extra RAM), fusing `clamped_relu2` (`-43` Triton
+  kernel launches/step) and skipping `~77%` (`M=1`) to `~55%` (`M=3..4`) of zero
+  intermediate columns with `0-ULP` FP32/BF16 bit-identity.
 
 Controls:
 - `VLLM_NEMOCHONK_BF12_TRUNK=1` (default `1` on SM12x): pack eligible BF16 trunk
   linears (`K >= 512`, `N >= 256`, `N % 16 == 0`, `K % 128 == 0`) in place.
-- `VLLM_NEMOCHONK_BF12_MAX_M=128`: row threshold above which prefill unpacks into
-  the shared BF16 scratch buffer and calls cuBLAS `F.linear`.
+- `VLLM_NEMOCHONK_BF12_MAX_M=128`: row threshold above which standard `BF12CSRWeight`
+  linears unpack into the shared BF16 scratch buffer and call cuBLAS `F.linear`.
+- `VLLM_NEMOCHONK_BF12_FAST_UNPACK=1` (default `1`): use AoT `libbf12_unpack_gemm.so`
+  for zero-alloc, zero-H2D-sync `BF12CSRWeight` unpacking (clean fallback if absent).
+- `VLLM_NEMOCHONK_BF12_W2_ZEROSKIP=1` (default `1`): pack `ClampedReLU2FeedForward.w2`
+  into per-column `BF12ColSkipWeight` and run fused `Clamped-ReLU^2` + zero-skip GEMV.
+- `VLLM_NEMOCHONK_BF12_W2_ZEROSKIP_MAX_M=16` (default `16`): row threshold up to
+  which `BF12ColSkipWeight` runs per-column zero-skip GEMV before handing larger
+  prefill chunks to AoT transposed scratch unpack + cuBLAS `F.linear`.
 - `VLLM_NEMOCHONK_BF12_VERIFY=1` (default `1`): bitwise round-trip verification
   of every packed tensor at model load.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+import ctypes
+from dataclasses import dataclass
 import logging
 import os
 from typing import TYPE_CHECKING, Any
+import weakref
 
 try:
     import torch
@@ -50,8 +69,17 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_SCRATCH_BUFFERS: dict[tuple[Any, Any], Any] = {}
+BF12_LUT_SIZE = 16
+BF12_OUTLIER_CODE = 15
+_MAX_INT32 = (1 << 31) - 1
+
+_SCRATCH_BUFFERS: dict[tuple[Any, int, Any], Any] = {}
+_COLSKIP_WORKSPACES: dict[tuple[Any, int], Any] = {}
 _PENDING_BF12_SPECS: list[tuple[int, int, int, Any, Any, Any]] = []
+_REGISTERED_COLSKIP_W2: dict[int, weakref.ReferenceType[Any]] = {}
+
+_BF12UG_LIB: ctypes.CDLL | None = None
+_BF12UG_LIB_PATH_LOADED: str | None = None
 
 
 def flush_pending_bf12_compiles() -> int:
@@ -77,6 +105,92 @@ def is_bf12_verify_enabled() -> bool:
     return os.environ.get("VLLM_NEMOCHONK_BF12_VERIFY", "1") == "1"
 
 
+def is_bf12_fast_unpack_enabled() -> bool:
+    return os.environ.get("VLLM_NEMOCHONK_BF12_FAST_UNPACK", "1") == "1"
+
+
+def is_bf12_w2_zeroskip_enabled() -> bool:
+    return os.environ.get("VLLM_NEMOCHONK_BF12_W2_ZEROSKIP", "1") == "1"
+
+
+def bf12_w2_zeroskip_max_m() -> int:
+    return int(os.environ.get("VLLM_NEMOCHONK_BF12_W2_ZEROSKIP_MAX_M", "16"))
+
+
+def bf12_unpack_gemm_lib_path() -> str:
+    return os.environ.get(
+        "VLLM_NEMOCHONK_BF12_UNPACK_LIB",
+        "/opt/spark-nemochonk/libbf12_unpack_gemm.so",
+    )
+
+
+def load_bf12_unpack_gemm_lib() -> ctypes.CDLL | None:
+    """Load `/opt/spark-nemochonk/libbf12_unpack_gemm.so` (`ABI v1`), returning None if absent."""
+    global _BF12UG_LIB, _BF12UG_LIB_PATH_LOADED
+    path = bf12_unpack_gemm_lib_path()
+    if _BF12UG_LIB_PATH_LOADED == path:
+        return _BF12UG_LIB
+    _BF12UG_LIB_PATH_LOADED = path
+    _BF12UG_LIB = None
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        lib = ctypes.CDLL(path)
+        vp = ctypes.c_void_p
+        ci = ctypes.c_int
+        u32 = ctypes.c_uint32
+        cf = ctypes.c_float
+
+        lib.bf12ug_abi_version.argtypes = []
+        lib.bf12ug_abi_version.restype = ci
+        if int(lib.bf12ug_abi_version()) != 1:
+            logger.warning("[bf12_lossless] ABI mismatch in %s", path)
+            return None
+
+        lib.bf12ug_workspace_bytes.argtypes = [ci, ci]
+        lib.bf12ug_workspace_bytes.restype = ctypes.c_size_t
+
+        lib.bf12ug_unpack_csr_to_bf16.argtypes = [
+            vp, vp, vp, vp, ci, ci, ci, u32, u32, u32, u32, vp,
+        ]
+        lib.bf12ug_unpack_csr_to_bf16.restype = ci
+
+        lib.bf12ug_unpack_colskip_to_bf16_nk.argtypes = [
+            vp, vp, vp, vp, vp, ci, ci, ci, u32, u32, u32, u32, vp,
+        ]
+        lib.bf12ug_unpack_colskip_to_bf16_nk.restype = ci
+
+        lib.bf12ug_colskip_gemv.argtypes = [
+            vp, vp, vp, vp, vp, vp, vp, vp, vp, ctypes.POINTER(ci),
+            ci, ci, ci, ci, u32, u32, u32, u32, ci, cf, vp,
+        ]
+        lib.bf12ug_colskip_gemv.restype = ci
+
+        _BF12UG_LIB = lib
+        return lib
+    except OSError as exc:
+        logger.warning("[bf12_lossless] failed to load %s: %s", path, exc)
+        return None
+
+
+def pack_exp_lut_u32(exp_lut: Sequence[int] | Any) -> tuple[int, int, int, int]:
+    """Pack a 16-entry BF12 exponent LUT into 4 little-endian `uint32` words."""
+    if torch is not None and isinstance(exp_lut, torch.Tensor):
+        vals = [int(v) & 0xFF for v in exp_lut.detach().cpu().tolist()]
+    else:
+        vals = [int(v) & 0xFF for v in exp_lut]
+    if len(vals) != BF12_LUT_SIZE:
+        raise ValueError(f"exp_lut must have length {BF12_LUT_SIZE}, got {len(vals)}")
+    if vals[BF12_OUTLIER_CODE] != 0:
+        raise ValueError(f"exp_lut[{BF12_OUTLIER_CODE}] must be 0, got {vals[BF12_OUTLIER_CODE]}")
+    return (
+        vals[0] | (vals[1] << 8) | (vals[2] << 16) | (vals[3] << 24),
+        vals[4] | (vals[5] << 8) | (vals[6] << 16) | (vals[7] << 24),
+        vals[8] | (vals[9] << 8) | (vals[10] << 16) | (vals[11] << 24),
+        vals[12] | (vals[13] << 8) | (vals[14] << 16) | (vals[15] << 24),
+    )
+
+
 def is_eligible_bf12_shape(
     n: int, k: int, *, min_n: int = 256, min_k: int = 512
 ) -> bool:
@@ -90,10 +204,166 @@ def is_eligible_bf12_shape(
     )
 
 
+def is_eligible_bf12_colskip_shape(
+    n: int, k: int, *, min_n: int = 256, min_k: int = 512
+) -> bool:
+    """Return True if a `(N, K)` `w2` BF16 linear meets per-column `BF12ColSkipWeight` geometry."""
+    return (
+        n >= min_n
+        and k >= min_k
+        and n % 16 == 0
+        and k % 16 == 0
+        and n <= 65535
+        and k <= 16384
+    )
+
+
+def is_w2_colskip_layer_name(layer_name: str) -> bool:
+    return layer_name.endswith(("shared_experts.w2", "mlp.w2"))
+
+
+@dataclass(frozen=True)
+class BF12ColSkipWeight:
+    """Per-column contiguous lossless BF12+CSR representation of `W` `[N, K]` via `W_T` `[K, N]`.
+
+    Row `k` of `sm_u8` (`uint8 [K, N]`) and `exp4_u8` (`uint8 [K, N // 2]`) stores
+    column `k` of `W` contiguously (`1.5 Bytes/weight`), allowing Stage-2 GEMV to
+    skip 100% of DRAM bytes for every individual intermediate column `k` whose
+    `clamped_relu2` activation is zero across the active `M` tokens.
+    """
+
+    sm_u8: torch.Tensor        # uint8 [K, N]
+    exp4_u8: torch.Tensor      # uint8 [K, N // 2]
+    csr_row_ptr: torch.Tensor  # int32 [K + 1] (indexed by column k of W)
+    csr_col_val: torch.Tensor  # uint32 [nnz]  ((bf16_bits << 16) | n_idx)
+    exp_lut: tuple[int, ...]
+    lut_u32: tuple[int, int, int, int]
+    out_features: int          # N (output hidden dim of W, e.g. 5632)
+    in_features: int           # K (intermediate dim of W, e.g. 2048, 2560, 7552)
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.out_features, self.in_features)
+
+    @property
+    def device(self) -> torch.device:
+        return self.sm_u8.device
+
+    @property
+    def nnz(self) -> int:
+        return int(self.csr_col_val.numel())
+
+    @property
+    def total_bytes(self) -> int:
+        return (
+            int(self.sm_u8.numel() * self.sm_u8.element_size())
+            + int(self.exp4_u8.numel() * self.exp4_u8.element_size())
+            + int(self.csr_row_ptr.numel() * self.csr_row_ptr.element_size())
+            + int(self.csr_col_val.numel() * self.csr_col_val.element_size())
+        )
+
+
+def pack_bf12_colskip_weight(weight: torch.Tensor) -> BF12ColSkipWeight:
+    """Losslessly pack a contiguous `[N, K]` BF16 weight into per-column `BF12ColSkipWeight`."""
+    if not isinstance(weight, torch.Tensor) or weight.dtype != torch.bfloat16:
+        raise ValueError(f"weight must be a bfloat16 Tensor, got {type(weight)}")
+    if weight.ndim != 2 or not weight.is_contiguous():
+        raise ValueError(f"weight must be contiguous 2-D [N, K], got {tuple(weight.shape)}")
+    n, k = int(weight.shape[0]), int(weight.shape[1])
+    if n <= 0 or k <= 0 or n % 16 != 0 or k % 16 != 0 or n > 65535 or k > 16384:
+        raise ValueError(f"invalid BF12ColSkipWeight shape ({n}, {k})")
+
+    with torch.no_grad():
+        wt = weight.detach().t().contiguous()  # [K, N]
+        device = wt.device
+        u16 = wt.view(torch.uint16).to(torch.int32)
+        exps = (u16 >> 7) & 0xFF
+        pos_zero = u16 == 0
+
+        counts = torch.bincount(exps.flatten(), minlength=256)
+        counts[0] = counts[0] - pos_zero.sum()
+        _, top_idx = torch.sort(counts, descending=True, stable=True)
+        top15 = torch.sort(top_idx[:15]).values.to(torch.uint8)
+
+        lut = torch.zeros(BF12_LUT_SIZE, dtype=torch.uint8, device=device)
+        lut[:15] = top15
+        lut[BF12_OUTLIER_CODE] = 0
+
+        inv = torch.full((256,), BF12_OUTLIER_CODE, dtype=torch.uint8, device=device)
+        inv[top15.to(torch.int64)] = torch.arange(15, dtype=torch.uint8, device=device)
+
+        codes = inv[exps]
+        outlier_code = torch.tensor(BF12_OUTLIER_CODE, dtype=torch.uint8, device=device)
+        codes = torch.where(pos_zero, outlier_code, codes)
+        is_outlier = (codes == BF12_OUTLIER_CODE) & (~pos_zero)
+
+        sign = ((u16 >> 15) & 1).to(torch.uint8)
+        mant = (u16 & 0x7F).to(torch.uint8)
+        sm_u8 = torch.where(is_outlier, torch.zeros_like(mant), (sign << 7) | mant).contiguous()
+        exp4_u8 = (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()
+
+        out_k, out_n = torch.nonzero(is_outlier, as_tuple=True)
+        if out_k.numel() > _MAX_INT32:
+            raise ValueError(f"outlier count {out_k.numel()} exceeds int32 CSR capacity")
+        if out_k.numel() > 0:
+            out_vals = u16[out_k, out_n].to(torch.int64)
+            col_val = (
+                ((out_vals << 16) | out_n.to(torch.int64)).to(torch.uint32).contiguous()
+            )
+            row_counts = torch.bincount(out_k, minlength=k)
+            row_ptr = torch.zeros(k + 1, dtype=torch.int32, device=device)
+            row_ptr[1:] = torch.cumsum(row_counts, dim=0).to(torch.int32)
+        else:
+            col_val = torch.empty((0,), dtype=torch.uint32, device=device)
+            row_ptr = torch.zeros(k + 1, dtype=torch.int32, device=device)
+
+        exp_lut = tuple(int(v) for v in lut.cpu().tolist())
+        return BF12ColSkipWeight(
+            sm_u8=sm_u8,
+            exp4_u8=exp4_u8,
+            csr_row_ptr=row_ptr,
+            csr_col_val=col_val,
+            exp_lut=exp_lut,
+            lut_u32=pack_exp_lut_u32(exp_lut),
+            out_features=n,
+            in_features=k,
+        )
+
+
+def unpack_bf12_colskip_weight_reference(weight: BF12ColSkipWeight) -> torch.Tensor:
+    """Pure-PyTorch reference unpack of `BF12ColSkipWeight` back to `[N, K]` BF16."""
+    n, k = weight.shape
+    device = weight.device
+    with torch.no_grad():
+        codes = torch.empty((k, n), dtype=torch.uint8, device=device)
+        codes[:, 0::2] = weight.exp4_u8 & 0x0F
+        codes[:, 1::2] = (weight.exp4_u8 >> 4) & 0x0F
+        lut_t = torch.tensor(weight.exp_lut, dtype=torch.uint8, device=device)
+        exps = lut_t[codes.to(torch.int64)].to(torch.int32)
+        sm_i = weight.sm_u8.to(torch.int32)
+        u16_kn = (((sm_i & 0x80) << 8) | (exps << 7) | (sm_i & 0x7F)).to(torch.uint16)
+        if weight.nnz > 0:
+            row_counts = (weight.csr_row_ptr[1:] - weight.csr_row_ptr[:-1]).to(torch.int64)
+            out_k = torch.repeat_interleave(
+                torch.arange(k, device=device, dtype=torch.int64), row_counts
+            )
+            cv = weight.csr_col_val.to(torch.int64)
+            out_n = cv & 0xFFFF
+            out_v = ((cv >> 16) & 0xFFFF).to(torch.uint16)
+            u16_kn.view(torch.int16)[out_k, out_n] = out_v.view(torch.int16)
+        return u16_kn.view(torch.bfloat16).t().contiguous()
+
+
+def _stream_handle(device: torch.device) -> int:
+    if torch is not None and device.type == "cuda":
+        return int(torch.cuda.current_stream(device).cuda_stream)
+    return 0
+
+
 def _get_unpack_scratch(
     device: torch.device, n: int, k: int
 ) -> torch.Tensor:
-    key = (device, torch.bfloat16)
+    key = (device, _stream_handle(device), torch.bfloat16)
     needed = n * k
     buf = _SCRATCH_BUFFERS.get(key)
     if buf is None or buf.numel() < needed:
@@ -102,13 +372,273 @@ def _get_unpack_scratch(
     return buf[:needed].view(n, k)
 
 
+def _get_colskip_workspace(
+    lib: ctypes.CDLL, device: torch.device, m: int, k: int
+) -> torch.Tensor:
+    key = (device, _stream_handle(device))
+    cap_m = max(int(m), 128, bf12_w2_zeroskip_max_m())
+    cap_k = max(int(k), 8192)
+    needed = int(lib.bf12ug_workspace_bytes(cap_m, cap_k))
+    buf = _COLSKIP_WORKSPACES.get(key)
+    if buf is None or buf.numel() < needed:
+        buf = torch.empty(needed, dtype=torch.uint8, device=device)
+        _COLSKIP_WORKSPACES[key] = buf
+    return buf
+
+
+def fast_unpack_bf12_csr_weight(
+    packed: Any,
+    *,
+    out: torch.Tensor | None = None,
+    lut_u32: tuple[int, int, int, int] | None = None,
+) -> torch.Tensor | None:
+    """AoT native unpack of `BF12CSRWeight` into `out` (`[N, K]` BF16) with 0 allocations."""
+    if not is_bf12_fast_unpack_enabled():
+        return None
+    lib = load_bf12_unpack_gemm_lib()
+    if lib is None:
+        return None
+
+    n = int(packed.out_features)
+    k = int(packed.in_features)
+    device = packed.packed_dense.device
+    if out is None:
+        out = torch.empty((n, k), dtype=torch.bfloat16, device=device)
+    if lut_u32 is None:
+        lut_u32 = getattr(packed, "lut_u32", None) or pack_exp_lut_u32(packed.exp_lut)
+    nnz = int(packed.csr_col_val.numel())
+    err = int(
+        lib.bf12ug_unpack_csr_to_bf16(
+            ctypes.c_void_p(packed.packed_dense.data_ptr()),
+            ctypes.c_void_p(packed.csr_row_ptr.data_ptr()),
+            ctypes.c_void_p(packed.csr_col_val.data_ptr() if nnz > 0 else 0),
+            ctypes.c_void_p(out.data_ptr()),
+            n,
+            k,
+            nnz,
+            int(lut_u32[0]) & 0xFFFFFFFF,
+            int(lut_u32[1]) & 0xFFFFFFFF,
+            int(lut_u32[2]) & 0xFFFFFFFF,
+            int(lut_u32[3]) & 0xFFFFFFFF,
+            ctypes.c_void_p(_stream_handle(device)),
+        )
+    )
+    if err != 0:
+        raise RuntimeError(f"bf12ug_unpack_csr_to_bf16 failed with code {err}")
+    return out
+
+
+def fast_unpack_bf12_colskip_weight(
+    colskip: BF12ColSkipWeight,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """AoT native unpack of `BF12ColSkipWeight` (`[K, N]`) back into `[N, K]` BF16."""
+    lib = load_bf12_unpack_gemm_lib()
+    if lib is None:
+        return None
+    n, k = colskip.shape
+    device = colskip.device
+    if out is None:
+        out = torch.empty((n, k), dtype=torch.bfloat16, device=device)
+    nnz = colskip.nnz
+    lut0, lut1, lut2, lut3 = colskip.lut_u32
+    err = int(
+        lib.bf12ug_unpack_colskip_to_bf16_nk(
+            ctypes.c_void_p(colskip.sm_u8.data_ptr()),
+            ctypes.c_void_p(colskip.exp4_u8.data_ptr()),
+            ctypes.c_void_p(colskip.csr_row_ptr.data_ptr()),
+            ctypes.c_void_p(colskip.csr_col_val.data_ptr() if nnz > 0 else 0),
+            ctypes.c_void_p(out.data_ptr()),
+            n,
+            k,
+            nnz,
+            int(lut0) & 0xFFFFFFFF,
+            int(lut1) & 0xFFFFFFFF,
+            int(lut2) & 0xFFFFFFFF,
+            int(lut3) & 0xFFFFFFFF,
+            ctypes.c_void_p(_stream_handle(device)),
+        )
+    )
+    if err != 0:
+        raise RuntimeError(f"bf12ug_unpack_colskip_to_bf16_nk failed with code {err}")
+    return out
+
+
+def unpack_bf12_any_weight(packed_obj: Any, *, out: torch.Tensor | None = None) -> torch.Tensor:
+    """Unpack either a `BF12ColSkipWeight` or a `b12x` `BF12CSRWeight` to `[N, K]` BF16."""
+    if isinstance(packed_obj, BF12ColSkipWeight):
+        fast = fast_unpack_bf12_colskip_weight(packed_obj, out=out)
+        if fast is not None:
+            return fast
+        ref = unpack_bf12_colskip_weight_reference(packed_obj)
+        if out is not None:
+            out.copy_(ref)
+            return out
+        return ref
+
+    fast = fast_unpack_bf12_csr_weight(packed_obj, out=out)
+    if fast is not None:
+        return fast
+    from b12x.gemm import bf12_csr_gemv as bf12
+
+    if out is not None:
+        return (
+            bf12.unpack_bf12_csr_weight(packed_obj, out=out)
+            if _supports_unpack_out(bf12)
+            else _copy_unpacked(bf12, packed_obj, out)
+        )
+    return bf12.unpack_bf12_csr_weight(packed_obj)
+
+
+def _reference_clamped_relu2_torch(x: torch.Tensor, clamp_scale: float) -> torch.Tensor:
+    xf = x.to(torch.float32)
+    clamped = float(clamp_scale) * torch.tanh(xf * float(1.0 / float(clamp_scale)))
+    relu = torch.clamp_min(clamped, 0.0)
+    return (relu * relu).to(x.dtype)
+
+
+def register_colskip_w2_layer(layer: Any) -> int:
+    layer_id = id(layer)
+    _REGISTERED_COLSKIP_W2[layer_id] = weakref.ref(layer)
+    return layer_id
+
+
+def apply_bf12_colskip_w2(
+    colskip: BF12ColSkipWeight,
+    x_in: torch.Tensor,
+    *,
+    clamp_scale: float = 16.0,
+    fuse_relu2: bool = True,
+    bias: torch.Tensor | None = None,
+    fallback_relu2: Callable[[torch.Tensor, float], torch.Tensor] | None = None,
+    out_f32: torch.Tensor | None = None,
+    active_cols_out: list[int] | None = None,
+) -> torch.Tensor:
+    """Execute fused `clamped_relu2(x_in) @ W^T` (or `x_in @ W^T`) on `BF12ColSkipWeight`."""
+    if x_in.dtype != torch.bfloat16:
+        raise RuntimeError(f"BF12ColSkipWeight expects bfloat16 activations, got {x_in.dtype}")
+    if x_in.device != colskip.device:
+        raise RuntimeError(f"activation device {x_in.device} != weight device {colskip.device}")
+
+    orig_prefix = x_in.shape[:-1]
+    flat = x_in.reshape(-1, x_in.shape[-1])
+    if not flat.is_contiguous():
+        flat = flat.contiguous()
+    m = int(flat.shape[0])
+    n, k = colskip.shape
+    if int(flat.shape[1]) != k:
+        raise ValueError(f"activation K={flat.shape[1]} != BF12ColSkipWeight K={k}")
+    if m == 0:
+        if active_cols_out is not None:
+            active_cols_out.append(0)
+        return torch.empty((*orig_prefix, n), dtype=torch.bfloat16, device=x_in.device)
+
+    lib = load_bf12_unpack_gemm_lib()
+    capturing = bool(x_in.is_cuda and torch.cuda.is_current_stream_capturing())
+    use_zeroskip = lib is not None and (
+        m <= bf12_w2_zeroskip_max_m()
+        or capturing
+        or out_f32 is not None
+        or active_cols_out is not None
+    )
+
+    if use_zeroskip and lib is not None:
+        ws = _get_colskip_workspace(lib, x_in.device, m, k)
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=x_in.device)
+        bias_contig = bias.contiguous() if isinstance(bias, torch.Tensor) else None
+        active_c = ctypes.c_int(0)
+        active_ptr = ctypes.byref(active_c) if active_cols_out is not None else None
+        lut0, lut1, lut2, lut3 = colskip.lut_u32
+        nnz = colskip.nnz
+        err = int(
+            lib.bf12ug_colskip_gemv(
+                ctypes.c_void_p(flat.data_ptr()),
+                ctypes.c_void_p(colskip.sm_u8.data_ptr()),
+                ctypes.c_void_p(colskip.exp4_u8.data_ptr()),
+                ctypes.c_void_p(colskip.csr_row_ptr.data_ptr()),
+                ctypes.c_void_p(colskip.csr_col_val.data_ptr() if nnz > 0 else 0),
+                ctypes.c_void_p(bias_contig.data_ptr() if bias_contig is not None else 0),
+                ctypes.c_void_p(ws.data_ptr()),
+                ctypes.c_void_p(out.data_ptr()),
+                ctypes.c_void_p(out_f32.data_ptr() if out_f32 is not None else 0),
+                active_ptr,
+                m,
+                n,
+                k,
+                nnz,
+                int(lut0) & 0xFFFFFFFF,
+                int(lut1) & 0xFFFFFFFF,
+                int(lut2) & 0xFFFFFFFF,
+                int(lut3) & 0xFFFFFFFF,
+                1 if fuse_relu2 else 0,
+                ctypes.c_float(float(clamp_scale)),
+                ctypes.c_void_p(_stream_handle(x_in.device)),
+            )
+        )
+        if err != 0:
+            raise RuntimeError(f"bf12ug_colskip_gemv failed with code {err}")
+        if active_cols_out is not None:
+            active_cols_out.append(int(active_c.value))
+        return out.reshape(*orig_prefix, n)
+
+    # Large eager prefill chunk (`M > max_m`): run activation + AoT transposed unpack into
+    # stream-keyed scratch `[N, K]` + cuBLAS `F.linear` (`0` extra persistent RAM).
+    if fuse_relu2:
+        act_fn = fallback_relu2 if fallback_relu2 is not None else _reference_clamped_relu2_torch
+        flat = act_fn(flat, float(clamp_scale))
+        if not flat.is_contiguous():
+            flat = flat.contiguous()
+    scratch = _get_unpack_scratch(x_in.device, n, k)
+    unpacked = unpack_bf12_any_weight(colskip, out=scratch)
+    out = F.linear(flat, unpacked, bias)
+    return out.reshape(*orig_prefix, n)
+
+
+def apply_registered_clamped_relu2_w2(
+    w2_id: int,
+    x: torch.Tensor,
+    clamp_scale: float,
+    *,
+    fallback_relu2: Callable[[torch.Tensor, float], torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Custom-op runtime dispatch for `ClampedReLU2FeedForward` (`w1` output -> `w2` local partial)."""
+    ref = _REGISTERED_COLSKIP_W2.get(int(w2_id))
+    layer = ref() if ref is not None else None
+    if layer is None:
+        raise RuntimeError(f"unregistered BF12ColSkipWeight w2 layer id {w2_id}")
+    colskip = getattr(layer, "_bf12_colskip_weight", None)
+    if not isinstance(colskip, BF12ColSkipWeight):
+        raise RuntimeError(f"w2 layer {w2_id} is missing _bf12_colskip_weight")
+
+    bias = getattr(layer, "bias", None) if not getattr(layer, "skip_bias_add", False) else None
+    out = apply_bf12_colskip_w2(
+        colskip,
+        x,
+        clamp_scale=clamp_scale,
+        fuse_relu2=True,
+        bias=bias,
+        fallback_relu2=fallback_relu2,
+    )
+    l2_plan = getattr(layer, "_nemochonk_l2pf_plan", None)
+    if l2_plan is not None and x.is_cuda:
+        from .l2_prefetch import L2Prefetcher
+
+        num_toks = int(x.reshape(-1, x.shape[-1]).shape[0])
+        L2Prefetcher.get(x.device).issue(l2_plan, num_toks)
+    return out
+
+
 def pack_linear_layer_bf12_inplace(
     layer: torch.nn.Module, *, layer_name: str = ""
 ) -> bool:
-    """Pack an unquantized BF16 `LinearBase` weight in place to `BF12CSRWeight`."""
+    """Pack an unquantized BF16 `LinearBase` weight in place to `BF12CSRWeight` or `BF12ColSkipWeight`."""
     if not is_bf12_trunk_enabled():
         return False
-    if getattr(layer, "_bf12_csr_weight", None) is not None:
+    if (
+        getattr(layer, "_bf12_csr_weight", None) is not None
+        or getattr(layer, "_bf12_colskip_weight", None) is not None
+    ):
         return True
     # Skip vision tower & router gates / tiny decay-beta projections.
     if "vision_encoder" in layer_name or "vision_language" in layer_name or "patch_merger" in layer_name:
@@ -123,6 +653,36 @@ def pack_linear_layer_bf12_inplace(
         return False
 
     n, k = int(weight.shape[0]), int(weight.shape[1])
+
+    # Target 2: `ClampedReLU2FeedForward.w2` (`shared_experts.w2` & `mlp.w2`) per-column zero-skip layout.
+    if (
+        is_bf12_w2_zeroskip_enabled()
+        and is_w2_colskip_layer_name(layer_name)
+        and is_eligible_bf12_colskip_shape(n, k)
+    ):
+        ug_lib = load_bf12_unpack_gemm_lib()
+        if ug_lib is not None:
+            w_contig = weight.detach().contiguous()
+            colskip = pack_bf12_colskip_weight(w_contig)
+            scratch = _get_unpack_scratch(w_contig.device, n, k)
+            _get_colskip_workspace(ug_lib, w_contig.device, 128, k)
+            if is_bf12_verify_enabled():
+                unpacked = fast_unpack_bf12_colskip_weight(colskip, out=scratch)
+                if unpacked is None or not torch.equal(
+                    unpacked.view(torch.int16), w_contig.view(torch.int16)
+                ):
+                    raise RuntimeError(
+                        f"BF12ColSkipWeight lossless verification failed on "
+                        f"{layer_name or type(layer).__name__} ({n} x {k}): "
+                        f"unpacked bits differed from checkpoint BF16!"
+                    )
+            layer._bf12_colskip_weight = colskip  # type: ignore[attr-defined]
+            layer._bf12_colskip_w2_id = register_colskip_w2_layer(layer)  # type: ignore[attr-defined]
+            layer._bf12_orig_shape = (n, k)  # type: ignore[attr-defined]
+            del w_contig
+            weight.data = torch.empty((0,), dtype=torch.bfloat16, device=weight.device)
+            return True
+
     if not is_eligible_bf12_shape(n, k):
         return False
 
@@ -136,15 +696,20 @@ def pack_linear_layer_bf12_inplace(
 
     w_contig = weight.detach().contiguous()
     packed = bf12.pack_bf12_csr_weight(w_contig)
+    lut_u32 = pack_exp_lut_u32(packed.exp_lut)
+    scratch = _get_unpack_scratch(w_contig.device, n, k)
 
     if is_bf12_verify_enabled():
-        unpacked = bf12.unpack_bf12_csr_weight(packed)
+        unpacked = fast_unpack_bf12_csr_weight(packed, out=scratch, lut_u32=lut_u32)
+        if unpacked is None:
+            unpacked = bf12.unpack_bf12_csr_weight(packed)
         if not torch.equal(unpacked.view(torch.int16), w_contig.view(torch.int16)):
             raise RuntimeError(
                 f"BF12+CSR lossless verification failed on {layer_name or type(layer).__name__} "
                 f"({n} x {k}): unpacked bits differed from checkpoint BF16!"
             )
-        del unpacked
+        if unpacked is not scratch:
+            del unpacked
 
     # Defer M-bucket compilation into the parallel offline CompilePool batch
     # (flushed before profile_run) unless parallel compilation is disabled.
@@ -164,10 +729,8 @@ def pack_linear_layer_bf12_inplace(
                 device=w_contig.device,
             )
 
-    # Ensure shared unpack scratch can hold at least this layer's (N, K) for M > max_m prefills.
-    _get_unpack_scratch(w_contig.device, n, k)
-
     layer._bf12_csr_weight = packed  # type: ignore[attr-defined]
+    layer._bf12_lut_u32 = lut_u32  # type: ignore[attr-defined]
     layer._bf12_orig_shape = (n, k)  # type: ignore[attr-defined]
 
     # Release the original 16-bit storage in place so unified memory reclaims the 25% savings.
@@ -181,7 +744,15 @@ def apply_bf12_linear_if_packed(
     x: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Execute `x @ W^T (+ bias)` if `layer` holds an in-place `BF12CSRWeight`."""
+    """Execute `x @ W^T (+ bias)` if `layer` holds `BF12CSRWeight` or `BF12ColSkipWeight`."""
+    colskip: Any = getattr(layer, "_bf12_colskip_weight", None)
+    if isinstance(colskip, BF12ColSkipWeight):
+        if x.dtype != torch.bfloat16 or not x.is_cuda:
+            raise RuntimeError(
+                f"BF12ColSkipWeight linear expects CUDA bfloat16 activations, got {x.dtype} on {x.device}"
+            )
+        return apply_bf12_colskip_w2(colskip, x, fuse_relu2=False, bias=bias)
+
     packed: Any = getattr(layer, "_bf12_csr_weight", None)
     if packed is None:
         return None
@@ -217,9 +788,17 @@ def apply_bf12_linear_if_packed(
         return out.reshape(*orig_prefix, n)
 
     # Large prefill chunk (eager, outside CUDA graph): unpack bitwise into the
-    # shared 1-layer scratch buffer and run cuBLAS Tensor-Core BF16 GEMM.
+    # stream-keyed 1-layer scratch buffer via AoT `libbf12_unpack_gemm.so` (zero
+    # temporary GPU allocations, zero H2D LUT syncs) and run cuBLAS `F.linear`.
     scratch = _get_unpack_scratch(x.device, n, k)
-    unpacked = bf12.unpack_bf12_csr_weight(packed, out=scratch) if _supports_unpack_out(bf12) else _copy_unpacked(bf12, packed, scratch)
+    lut_u32 = getattr(layer, "_bf12_lut_u32", None)
+    unpacked = fast_unpack_bf12_csr_weight(packed, out=scratch, lut_u32=lut_u32)
+    if unpacked is None:
+        unpacked = (
+            bf12.unpack_bf12_csr_weight(packed, out=scratch)
+            if _supports_unpack_out(bf12)
+            else _copy_unpacked(bf12, packed, scratch)
+        )
     out = F.linear(flat, unpacked, bias)
     return out.reshape(*orig_prefix, n)
 
@@ -244,6 +823,20 @@ def _copy_unpacked(bf12_mod: Any, packed: Any, scratch: torch.Tensor) -> torch.T
     return scratch
 
 
+def _packed_module_nbytes(mod: Any) -> int:
+    colskip = getattr(mod, "_bf12_colskip_weight", None)
+    if isinstance(colskip, BF12ColSkipWeight):
+        return colskip.total_bytes
+    packed = getattr(mod, "_bf12_csr_weight", None)
+    if packed is not None:
+        return int(
+            packed.packed_dense.numel() * packed.packed_dense.element_size()
+            + packed.csr_row_ptr.numel() * packed.csr_row_ptr.element_size()
+            + packed.csr_col_val.numel() * packed.csr_col_val.element_size()
+        )
+    return 0
+
+
 def pack_model_bf12_trunk(root: torch.nn.Module) -> tuple[int, int]:
     """Pack all eligible unquantized BF16 linears under `root`. Returns `(count, saved_bytes)`."""
     if not is_bf12_trunk_enabled():
@@ -261,12 +854,7 @@ def pack_model_bf12_trunk(root: torch.nn.Module) -> tuple[int, int]:
         if orig_nbytes == 0:
             continue
         if pack_linear_layer_bf12_inplace(mod, layer_name=name):
-            packed = mod._bf12_csr_weight
-            packed_nbytes = int(
-                packed.packed_dense.numel() * packed.packed_dense.element_size()
-                + packed.csr_row_ptr.numel() * packed.csr_row_ptr.element_size()
-                + packed.csr_col_val.numel() * packed.csr_col_val.element_size()
-            )
+            packed_nbytes = _packed_module_nbytes(mod)
             count += 1
             saved_bytes += max(0, orig_nbytes - packed_nbytes)
 
@@ -314,9 +902,11 @@ class _BF12QuantMethodProxy:
 
 
 def install_bf12_trunk_hooks(root: Any, *, parent_for_lm_head: Any = None) -> int:
-    """Attach `_BF12QuantMethodProxy` and SM121 L2 prefetch windows under `root`."""
+    """Attach `_BF12QuantMethodProxy`, SM121 DSA/Indexer hooks, and SM121 L2 prefetch windows under `root`."""
     from .l2_prefetch import install_model_l2_prefetch_hooks
+    from .sm121_dsa import install_sm121_dsa_hooks
 
+    install_sm121_dsa_hooks(root=root)
     install_model_l2_prefetch_hooks(root, parent_for_lm_head=parent_for_lm_head)
     if not is_bf12_trunk_enabled():
         return 0
@@ -336,7 +926,13 @@ def install_bf12_trunk_hooks(root: Any, *, parent_for_lm_head: Any = None) -> in
             continue
         if torch is not None and isinstance(w, torch.Tensor) and w.dtype != torch.bfloat16:
             continue
-        if not is_eligible_bf12_shape(int(w.shape[0]), int(w.shape[1])):
+        n_dim, k_dim = int(w.shape[0]), int(w.shape[1])
+        eligible = is_eligible_bf12_shape(n_dim, k_dim) or (
+            is_bf12_w2_zeroskip_enabled()
+            and is_w2_colskip_layer_name(name)
+            and is_eligible_bf12_colskip_shape(n_dim, k_dim)
+        )
+        if not eligible:
             continue
         mod.quant_method = _BF12QuantMethodProxy(qm, layer_name=name)  # type: ignore[attr-defined]
         hooked += 1
@@ -344,13 +940,32 @@ def install_bf12_trunk_hooks(root: Any, *, parent_for_lm_head: Any = None) -> in
 
 
 __all__ = [
+    "BF12ColSkipWeight",
+    "BF12_LUT_SIZE",
+    "BF12_OUTLIER_CODE",
+    "apply_bf12_colskip_w2",
     "apply_bf12_linear_if_packed",
+    "apply_registered_clamped_relu2_w2",
     "bf12_max_gemv_rows",
+    "bf12_unpack_gemm_lib_path",
+    "bf12_w2_zeroskip_max_m",
+    "fast_unpack_bf12_colskip_weight",
+    "fast_unpack_bf12_csr_weight",
     "flush_pending_bf12_compiles",
     "install_bf12_trunk_hooks",
+    "is_bf12_fast_unpack_enabled",
     "is_bf12_trunk_enabled",
     "is_bf12_verify_enabled",
+    "is_bf12_w2_zeroskip_enabled",
+    "is_eligible_bf12_colskip_shape",
     "is_eligible_bf12_shape",
+    "is_w2_colskip_layer_name",
+    "load_bf12_unpack_gemm_lib",
+    "pack_bf12_colskip_weight",
+    "pack_exp_lut_u32",
     "pack_linear_layer_bf12_inplace",
     "pack_model_bf12_trunk",
+    "register_colskip_w2_layer",
+    "unpack_bf12_any_weight",
+    "unpack_bf12_colskip_weight_reference",
 ]

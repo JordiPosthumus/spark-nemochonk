@@ -53,13 +53,13 @@ def test_all_recipe_shapes_resolve_with_zero_offline_problems() -> None:
         idx = args.index("--limit-mm-per-prompt")
         assert args[idx + 1] == "{}"
 
-        # Enforce spark_nemochonk 0.2.0 Wave-1 image, plugin activation & lossless env invariants.
-        assert cluster["container"]["image"] == "spark-nemochonk:0.2.0"
+        # Enforce spark_nemochonk 0.2.1 Wave-2 image, plugin activation & lossless env invariants.
+        assert cluster["container"]["image"] == "spark-nemochonk:0.2.1"
         assert (
             cluster["container"]["expected_labels"][
                 "local.spark-nemochonk.spark_nemochonk.version"
             ]
-            == "0.2.0"
+            == "0.2.1"
         )
         assert (
             cluster["container"]["expected_labels"][
@@ -106,9 +106,32 @@ def test_tp3_triangle_sparknet_roce_rendering_and_worker_headless() -> None:
 
 
 def test_kv_capacity_tp3_exceeds_one_million_tokens() -> None:
-    cap = kv_capacity.estimate_capacity(9663676416, tp_size=3, max_num_seqs=16)
-    assert cap["approx_token_capacity"] > 1_048_576
-    assert cap["full_max_len_contexts"] >= 1.0
+    raw_recipe = json.loads((ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
+    tri_sizing = recipe.resolve(raw_recipe, "tp3-triangle")["sizing"]
+    assert tri_sizing["kv_cache_memory_bytes"] == 12884901888
+    assert tri_sizing["max_num_seqs"] == 24
+    assert tri_sizing["max_model_len"] == 1048576
+
+    cap_tri = kv_capacity.estimate_capacity(
+        tri_sizing["kv_cache_memory_bytes"],
+        tp_size=3,
+        max_num_seqs=tri_sizing["max_num_seqs"],
+        max_model_len=tri_sizing["max_model_len"],
+    )
+    assert cap_tri["approx_token_capacity"] > 1_048_576
+    assert cap_tri["full_max_len_contexts"] >= 1.30
+
+    tri_4k_sizing = recipe.resolve(raw_recipe, "tp3-triangle-4k")["sizing"]
+    assert tri_4k_sizing["kv_cache_memory_bytes"] == 11274289152
+    assert tri_4k_sizing["max_model_len"] == 1048576
+    cap_4k = kv_capacity.estimate_capacity(
+        tri_4k_sizing["kv_cache_memory_bytes"],
+        tp_size=3,
+        max_num_seqs=tri_4k_sizing["max_num_seqs"],
+        max_model_len=tri_4k_sizing["max_model_len"],
+    )
+    assert cap_4k["approx_token_capacity"] > 1_048_576
+    assert cap_4k["full_max_len_contexts"] >= 1.15
 
 
 def test_bin_spark_cli_commands(capsys: pytest.CaptureFixture[str]) -> None:

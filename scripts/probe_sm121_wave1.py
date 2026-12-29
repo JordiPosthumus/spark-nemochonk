@@ -823,11 +823,13 @@ def probe_zero_skip(
     lib = ctypes.CDLL(str(lib_dir / "libzskip.so"))
     lib.zs_abi_version.restype, lib.zs_abi_version.argtypes = num, []
     abi = int(lib.zs_abi_version())
-    if abi != 2:
-        raise RuntimeError(f"libzskip.so ABI mismatch: expected 2, got {abi}")
+    if abi not in (2, 3):
+        raise RuntimeError(f"libzskip.so ABI mismatch: expected 2 or 3, got {abi}")
     lib.zs_supported_n.restype, lib.zs_supported_n.argtypes = num, [num]
     lib.zs_bytes.restype, lib.zs_bytes.argtypes = ctypes.c_size_t, [num, num, num]
     lib.zs_slot_bytes.restype, lib.zs_slot_bytes.argtypes = ctypes.c_size_t, [num]
+    if abi >= 3 and hasattr(lib, "zs_sum_floats"):
+        lib.zs_sum_floats.restype, lib.zs_sum_floats.argtypes = ctypes.c_size_t, [num]
     lib.zs_build.restype, lib.zs_build.argtypes = num, [ptr, ptr, ptr, ptr, num, num, ptr]
     lib.zs_fc1.restype, lib.zs_fc1.argtypes = num, [
         ptr, num, ptr, ptr, ptr, ptr, ptr, num, num, num, num, num, ptr
@@ -901,7 +903,12 @@ def probe_zero_skip(
     ids = (torch.arange(rt, dtype=torch.int32, device=device) % num_e).contiguous()
     rw = torch.full((rt,), 1.0 / topk, dtype=torch.float32, device=device)
     slots_buf = torch.empty(int(lib.zs_slot_bytes(512)), dtype=torch.uint8, device=device)
-    sums_buf = torch.zeros((m * k,), dtype=torch.float32, device=device)
+    sum_elems = (
+        int(lib.zs_sum_floats(max(512, rt)))
+        if (abi >= 3 and hasattr(lib, "zs_sum_floats"))
+        else ((rt * k) if abi >= 3 else (m * k))
+    )
+    sums_buf = torch.zeros((sum_elems,), dtype=torch.float32, device=device)
     inter_2048 = torch.empty((rt * n_trim,), dtype=torch.float32, device=device)
     inter_2560 = torch.empty((rt * n_pad,), dtype=torch.float32, device=device)
     out_2048 = torch.empty((m, k), dtype=torch.bfloat16, device=device)

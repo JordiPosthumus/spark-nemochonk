@@ -180,7 +180,7 @@ def _set_module_param(mod: Any, name: str, tensor: torch.Tensor) -> None:
 
 def _packed_bf12_nbytes(packed: Any) -> int:
     total = 0
-    for attr in ("packed_dense", "csr_row_ptr", "csr_col_val"):
+    for attr in ("packed_dense", "sm_u8", "exp4_u8", "csr_row_ptr", "csr_col_val"):
         t = getattr(packed, attr, None)
         if isinstance(t, torch.Tensor):
             total += int(t.numel() * t.element_size())
@@ -188,9 +188,47 @@ def _packed_bf12_nbytes(packed: Any) -> int:
 
 
 def _unpack_bf12_weight(packed: Any) -> torch.Tensor:
+    from .bf12_lossless import BF12ColSkipWeight, unpack_bf12_any_weight
+
+    if isinstance(packed, BF12ColSkipWeight):
+        return unpack_bf12_any_weight(packed)
     from b12x.gemm import bf12_csr_gemv as bf12
 
     return bf12.unpack_bf12_csr_weight(packed)
+
+
+def _current_packed_bf12(proj: Any) -> Any | None:
+    colskip = getattr(proj, "_bf12_colskip_weight", None)
+    if colskip is not None:
+        return colskip
+    return getattr(proj, "_bf12_csr_weight", None)
+
+
+def _packed_bf12_shape(proj: Any, packed: Any) -> tuple[int, int] | None:
+    sh = getattr(packed, "shape", None)
+    if isinstance(sh, tuple) and len(sh) == 2:
+        return (int(sh[0]), int(sh[1]))
+    out_f = getattr(packed, "out_features", None)
+    in_f = getattr(packed, "in_features", None)
+    if isinstance(out_f, int) and isinstance(in_f, int):
+        return (out_f, in_f)
+    orig = getattr(proj, "_bf12_orig_shape", None)
+    if isinstance(orig, tuple) and len(orig) == 2:
+        return (int(orig[0]), int(orig[1]))
+    return None
+
+
+def _extract_and_clear_packed_bf12(proj: Any) -> Any | None:
+    colskip = getattr(proj, "_bf12_colskip_weight", None)
+    if colskip is not None:
+        proj._bf12_colskip_weight = None
+        proj._bf12_colskip_w2_id = None
+        return colskip
+    packed = getattr(proj, "_bf12_csr_weight", None)
+    if packed is not None:
+        proj._bf12_csr_weight = None
+        return packed
+    return None
 
 
 def _trim_linear_rows(
@@ -204,12 +242,18 @@ def _trim_linear_rows(
     """Trim output dimension (dim=0) of an unquantized BF16 or BF12+CSR linear projection."""
     from .bf12_lossless import pack_linear_layer_bf12_inplace
 
-    packed = getattr(proj, "_bf12_csr_weight", None)
+    expected_rows = 2 * padded_rows if gated else padded_rows
+    peek = _current_packed_bf12(proj)
+    if peek is not None:
+        psh = _packed_bf12_shape(proj, peek)
+        if psh is not None and psh[0] != expected_rows:
+            return 0
+
+    packed = _extract_and_clear_packed_bf12(proj)
     was_packed = packed is not None
     if was_packed:
         old_bytes = _packed_bf12_nbytes(packed)
         w_full = _unpack_bf12_weight(packed)
-        proj._bf12_csr_weight = None
     else:
         w_param = getattr(proj, "weight", None)
         if not isinstance(w_param, torch.Tensor) or w_param.numel() == 0:
@@ -219,7 +263,6 @@ def _trim_linear_rows(
             w_full.numel() * w_full.element_size()
         )
 
-    expected_rows = 2 * padded_rows if gated else padded_rows
     if w_full.ndim != 2 or int(w_full.shape[0]) != expected_rows:
         if was_packed:
             _set_module_param(proj, "weight", w_full)
@@ -250,7 +293,7 @@ def _trim_linear_rows(
     if was_packed:
         del w_trim
         if pack_linear_layer_bf12_inplace(proj, layer_name=layer_name):
-            new_bytes = _packed_bf12_nbytes(proj._bf12_csr_weight)
+            new_bytes = _packed_bf12_nbytes(_current_packed_bf12(proj))
         else:
             w_now = proj.weight
             new_bytes = int(w_now.numel() * w_now.element_size())
@@ -268,15 +311,20 @@ def _trim_linear_cols(
     real_cols: int,
     layer_name: str,
 ) -> int:
-    """Trim input dimension (dim=1) of an unquantized BF16 or BF12+CSR linear projection."""
+    """Trim input dimension (dim=1) of an unquantized BF16, BF12+CSR, or BF12ColSkipWeight linear projection."""
     from .bf12_lossless import pack_linear_layer_bf12_inplace
 
-    packed = getattr(proj, "_bf12_csr_weight", None)
+    peek = _current_packed_bf12(proj)
+    if peek is not None:
+        psh = _packed_bf12_shape(proj, peek)
+        if psh is not None and psh[1] != padded_cols:
+            return 0
+
+    packed = _extract_and_clear_packed_bf12(proj)
     was_packed = packed is not None
     if was_packed:
         old_bytes = _packed_bf12_nbytes(packed)
         w_full = _unpack_bf12_weight(packed)
-        proj._bf12_csr_weight = None
     else:
         w_param = getattr(proj, "weight", None)
         if not isinstance(w_param, torch.Tensor) or w_param.numel() == 0:
@@ -301,7 +349,7 @@ def _trim_linear_cols(
     if was_packed:
         del w_trim
         if pack_linear_layer_bf12_inplace(proj, layer_name=layer_name):
-            new_bytes = _packed_bf12_nbytes(proj._bf12_csr_weight)
+            new_bytes = _packed_bf12_nbytes(_current_packed_bf12(proj))
         else:
             w_now = proj.weight
             new_bytes = int(w_now.numel() * w_now.element_size())

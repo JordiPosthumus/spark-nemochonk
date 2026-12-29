@@ -181,8 +181,12 @@ def compute_tp_geometry(text_config: Any, tp_size: int) -> NemoChonkTPGeometry:
     pattern = str(
         getattr(
             text_config,
-            "original_hybrid_layer_pattern",
-            getattr(text_config, "hybrid_layer_pattern", ""),
+            "trunk_hybrid_layer_pattern",
+            getattr(
+                text_config,
+                "original_hybrid_layer_pattern",
+                getattr(text_config, "hybrid_layer_pattern", ""),
+            ),
         )
     )
 
@@ -305,6 +309,8 @@ def apply_tp_padding_to_text_config(
     text_config: Any, tp_size: int, *, preserve_pattern: str | None = None
 ) -> NemoChonkTPGeometry:
     """Mutate ``text_config`` in place with TP-padded dimensions, recording originals."""
+    if preserve_pattern and len(preserve_pattern) > 2:
+        text_config.trunk_hybrid_layer_pattern = preserve_pattern
     if preserve_pattern and not getattr(text_config, "hybrid_layer_pattern", None):
         text_config.original_hybrid_layer_pattern = preserve_pattern
     elif getattr(text_config, "hybrid_layer_pattern", None):
@@ -725,6 +731,214 @@ def _pad_and_permute_sections(
     return torch.cat(out_parts_t, dim=dim).contiguous()
 
 
+def _inspect_root_moe_dest(
+    root: Any, block_idx: int, is_shared_expert: bool
+) -> tuple[int | None, int | None]:
+    """Inspect constructed MoE module on ``root`` for ``(dest_per_rank, tp_rank)``."""
+    if root is None:
+        return (None, None)
+    model = getattr(root, "model", root)
+    layers = getattr(model, "layers", None)
+    if layers is None:
+        return (None, None)
+    layer_mod = None
+    if hasattr(layers, "keys"):
+        layer_mod = layers.get(str(block_idx))
+    elif hasattr(layers, "__len__") and 0 <= block_idx < len(layers):
+        layer_mod = layers[block_idx]
+    mlp = getattr(layer_mod, "mlp", None) if layer_mod is not None else None
+    if mlp is None:
+        return (None, None)
+
+    if is_shared_expert:
+        se = getattr(mlp, "shared_experts", None)
+        se_w1 = getattr(se, "w1", None)
+        if se_w1 is not None:
+            w = getattr(se_w1, "weight", None)
+            dest = int(w.shape[0]) if (w is not None and getattr(w, "ndim", 0) == 2 and int(w.shape[0]) > 0) else None
+            if dest is None:
+                orig_sh = getattr(se_w1, "_bf12_orig_shape", None)
+                dest = int(orig_sh[0]) if orig_sh else None
+            rank = getattr(se_w1, "tp_rank", None)
+            return (dest, int(rank) if rank is not None else None)
+        se_gu = getattr(se, "gate_up_proj", None)
+        if se_gu is not None:
+            w = getattr(se_gu, "weight", None)
+            dest = (int(w.shape[0]) // 2) if (w is not None and getattr(w, "ndim", 0) == 2 and int(w.shape[0]) > 0) else None
+            if dest is None:
+                orig_sh = getattr(se_gu, "_bf12_orig_shape", None)
+                dest = (int(orig_sh[0]) // 2) if orig_sh else None
+            rank = getattr(se_gu, "tp_rank", None)
+            return (dest, int(rank) if rank is not None else None)
+        return (None, None)
+
+    exps = getattr(mlp, "experts", None)
+    if exps is None:
+        return (None, None)
+    moe_cfg = getattr(exps, "moe_config", None)
+    dest = getattr(exps, "intermediate_size_per_partition", None)
+    if dest is None and moe_cfg is not None:
+        dest = getattr(moe_cfg, "intermediate_size_per_partition", None)
+    if dest is None:
+        routed = getattr(exps, "routed_experts", None) or exps
+        w13 = getattr(routed, "w13_weight", None)
+        if w13 is not None and getattr(w13, "ndim", 0) == 3 and int(w13.shape[1]) > 0:
+            w13_shards = int(getattr(routed, "w13_num_shards", getattr(exps, "w13_num_shards", 1)) or 1)
+            dest = int(w13.shape[1]) // max(1, w13_shards)
+    rank = getattr(moe_cfg, "tp_rank", getattr(exps, "tp_rank", None))
+    return (
+        int(dest) if dest is not None else None,
+        int(rank) if rank is not None else None,
+    )
+
+
+def _slice_or_pad_moe_for_rank(
+    tensor: Any,
+    *,
+    dim: int,
+    orig_units: int,
+    padded_units: int,
+    dest_per_rank_units: int,
+    tp_size: int,
+    tp_rank: int,
+    perm: tuple[int, ...] | None,
+    fill_value: int | float,
+    return_local_shard: bool,
+    stats: dict[str, int] | None,
+) -> Any:
+    """Slice ``[:dest_per_rank_units]`` for ``tp_rank`` without allocating/filling padding when pre-trimmed."""
+    actual = int(tensor.shape[dim])
+    if actual not in (orig_units, padded_units):
+        raise ValueError(
+            f"Unexpected MoE tensor shape {tuple(tensor.shape)} on dim {dim}: "
+            f"expected {orig_units} (or {padded_units})"
+        )
+
+    padded_per_rank_units = padded_units // tp_size
+    logical_idx = perm[tp_rank] if (perm is not None and len(perm) == tp_size) else tp_rank
+    src_start = logical_idx * padded_per_rank_units
+    avail_units = max(0, min(actual - src_start, padded_per_rank_units))
+    is_torch = torch is not None and isinstance(tensor, torch.Tensor)
+    is_meta = is_torch and tensor.device.type == "meta"
+
+    if is_meta:
+        v_shard = dest_per_rank_units if dest_per_rank_units <= avail_units else None
+        virtual = try_register_padded_meta_tensor(
+            tensor,
+            dim=dim,
+            orig_size=actual,
+            padded_size=padded_units,
+            tp_size=tp_size,
+            perm=perm,
+            fill_value=fill_value,
+            virtual_shard_size=v_shard,
+        )
+        if virtual is not None:
+            if stats is not None:
+                if dest_per_rank_units <= avail_units:
+                    stats["pretrim_slices"] = stats.get("pretrim_slices", 0) + 1
+                else:
+                    stats["pad_fill_writes"] = stats.get("pad_fill_writes", 0) + 1
+            if return_local_shard:
+                eff_w = dest_per_rank_units if v_shard is not None else padded_per_rank_units
+                return virtual.narrow(dim, tp_rank * eff_w, dest_per_rank_units)
+            return virtual
+
+    if dest_per_rank_units <= avail_units:
+        if stats is not None:
+            stats["pretrim_slices"] = stats.get("pretrim_slices", 0) + 1
+        if is_torch:
+            local_shard = tensor.narrow(dim, src_start, dest_per_rank_units)
+            if return_local_shard:
+                return local_shard
+            total_dest = tp_size * dest_per_rank_units
+            win_start = src_start - tp_rank * dest_per_rank_units
+            if win_start >= 0 and (win_start + total_dest) <= actual:
+                return tensor.narrow(dim, win_start, total_dest)
+            out_shape = list(tensor.shape)
+            out_shape[dim] = total_dest
+            out = torch.empty(out_shape, dtype=tensor.dtype, device=tensor.device)
+            out.narrow(dim, tp_rank * dest_per_rank_units, dest_per_rank_units).copy_(
+                local_shard
+            )
+            return out
+
+        import numpy as np
+
+        arr = np.asarray(tensor)
+        slc = [slice(None)] * arr.ndim
+        slc[dim] = slice(src_start, src_start + dest_per_rank_units)
+        local_arr = arr[tuple(slc)]
+        if return_local_shard:
+            return local_arr
+        total_dest = tp_size * dest_per_rank_units
+        win_start = src_start - tp_rank * dest_per_rank_units
+        if win_start >= 0 and (win_start + total_dest) <= actual:
+            w_slc = [slice(None)] * arr.ndim
+            w_slc[dim] = slice(win_start, win_start + total_dest)
+            return arr[tuple(w_slc)]
+        out_shape = list(arr.shape)
+        out_shape[dim] = total_dest
+        out_arr = np.empty(out_shape, dtype=arr.dtype)
+        d_slc = [slice(None)] * arr.ndim
+        d_slc[dim] = slice(
+            tp_rank * dest_per_rank_units, (tp_rank + 1) * dest_per_rank_units
+        )
+        out_arr[tuple(d_slc)] = local_arr
+        return out_arr
+
+    # Non-pretrimmed padded destination (`dest_per_rank_units > avail_units`):
+    pad_len = dest_per_rank_units - avail_units
+    if stats is not None:
+        stats["pad_fill_writes"] = stats.get("pad_fill_writes", 0) + 1
+    if is_torch:
+        parts: list[Any] = []
+        if avail_units > 0:
+            parts.append(tensor.narrow(dim, src_start, avail_units))
+        pad_shape = list(tensor.shape)
+        pad_shape[dim] = pad_len
+        if fill_value == 0:
+            parts.append(torch.zeros(pad_shape, dtype=tensor.dtype, device=tensor.device))
+        else:
+            parts.append(
+                torch.full(pad_shape, fill_value, dtype=tensor.dtype, device=tensor.device)
+            )
+        local_padded = parts[0] if len(parts) == 1 else torch.cat(parts, dim=dim)
+        if return_local_shard:
+            return local_padded
+        out_shape = list(tensor.shape)
+        out_shape[dim] = tp_size * dest_per_rank_units
+        out = torch.empty(out_shape, dtype=tensor.dtype, device=tensor.device)
+        out.narrow(dim, tp_rank * dest_per_rank_units, dest_per_rank_units).copy_(
+            local_padded
+        )
+        return out
+
+    import numpy as np
+
+    arr = np.asarray(tensor)
+    np_parts = []
+    if avail_units > 0:
+        slc = [slice(None)] * arr.ndim
+        slc[dim] = slice(src_start, src_start + avail_units)
+        np_parts.append(arr[tuple(slc)])
+    pad_shape = list(arr.shape)
+    pad_shape[dim] = pad_len
+    np_parts.append(np.full(pad_shape, fill_value, dtype=arr.dtype))
+    local_np = np_parts[0] if len(np_parts) == 1 else np.concatenate(np_parts, axis=dim)
+    if return_local_shard:
+        return local_np
+    out_shape = list(arr.shape)
+    out_shape[dim] = tp_size * dest_per_rank_units
+    out_np = np.empty(out_shape, dtype=arr.dtype)
+    d_slc = [slice(None)] * arr.ndim
+    d_slc[dim] = slice(
+        tp_rank * dest_per_rank_units, (tp_rank + 1) * dest_per_rank_units
+    )
+    out_np[tuple(d_slc)] = local_np
+    return out_np
+
+
 def pad_and_permute_nemochonk_weight(
     mapped_name: str,
     tensor: Any,
@@ -732,6 +946,11 @@ def pad_and_permute_nemochonk_weight(
     tp_size: int | None = None,
     *,
     balanced: bool | None = None,
+    tp_rank: int | None = None,
+    root: Any | None = None,
+    dest_per_rank: int | None = None,
+    return_local_shard: bool = False,
+    stats: dict[str, int] | None = None,
 ) -> Any:
     """Pad & water-fill permute a mapped ``MistralLarge5`` or ``MistralLarge5MTP`` tensor."""
     resolved_tp = int(
@@ -954,126 +1173,159 @@ def pad_and_permute_nemochonk_weight(
         return tensor
 
     # 3. Shared experts & routed MXFP4 experts (both 2D per-expert and 3D [E, N, K] stacked).
-    if rest == "mlp.shared_experts.w1.weight":
-        return _pad_and_permute_dim(
-            tensor,
-            dim=0,
-            orig_size=geom.orig_moe_inter,
-            padded_size=geom.padded_moe_inter,
-            tp_size=resolved_tp,
-            perm=moe_perm,
-        )
-    if rest == "mlp.shared_experts.gate_up_proj.weight":
-        return _pad_and_permute_sections(
-            tensor,
-            dim=0,
-            sections=[
-                VirtualSectionSpec(
-                    orig_size=geom.orig_moe_inter,
-                    padded_size=geom.padded_moe_inter,
+    is_shared_w1 = rest == "mlp.shared_experts.w1.weight"
+    is_shared_gu = rest == "mlp.shared_experts.gate_up_proj.weight"
+    is_shared_w2 = rest in ("mlp.shared_experts.w2.weight", "mlp.shared_experts.down_proj.weight")
+    exp_m = None if (is_shared_w1 or is_shared_gu or is_shared_w2) else _EXPERT_RE.match(rest)
+    stacked_m = (
+        None
+        if (is_shared_w1 or is_shared_gu or is_shared_w2 or exp_m is not None or len(tensor.shape) != 3)
+        else _STACKED_EXPERT_RE.match(rest)
+    )
+    if is_shared_w1 or is_shared_gu or is_shared_w2 or exp_m is not None or stacked_m is not None:
+        is_shared = is_shared_w1 or is_shared_gu or is_shared_w2
+        eff_dest, root_rank = _inspect_root_moe_dest(root, block_idx, is_shared)
+        if dest_per_rank is not None:
+            eff_dest = int(dest_per_rank)
+        eff_rank = int(tp_rank) if tp_rank is not None else root_rank
+        if eff_rank is None and (root is not None or dest_per_rank is not None):
+            try:
+                from vllm.distributed import get_tensor_model_parallel_rank
+
+                eff_rank = int(get_tensor_model_parallel_rank())
+            except Exception:  # noqa: BLE001
+                eff_rank = None
+        if eff_rank is not None and eff_dest is None:
+            from .pretrim_moe import resolve_layer_moe_shard_info
+
+            _, _, _, eff_dest = resolve_layer_moe_shard_info(
+                text_config,
+                f"model.layers.{block_idx}.mlp",
+                resolved_tp,
+                eff_rank,
+                balanced=balanced,
+            )
+
+        if is_shared_gu:
+            padded_per_rank = geom.padded_moe_inter // resolved_tp
+            logical_idx = (
+                moe_perm[eff_rank]
+                if (eff_rank is not None and moe_perm is not None and len(moe_perm) == resolved_tp)
+                else (eff_rank if eff_rank is not None else 0)
+            )
+            avail = max(0, min(geom.orig_moe_inter - logical_idx * padded_per_rank, padded_per_rank))
+            v_shard = (
+                eff_dest
+                if (eff_rank is not None and eff_dest is not None and eff_dest <= avail)
+                else None
+            )
+            if stats is not None:
+                if v_shard is not None:
+                    stats["pretrim_slices"] = stats.get("pretrim_slices", 0) + 1
+                elif int(tensor.shape[0]) < 2 * geom.padded_moe_inter:
+                    stats["pad_fill_writes"] = stats.get("pad_fill_writes", 0) + 1
+            if v_shard is not None and not (
+                torch is not None and isinstance(tensor, torch.Tensor) and tensor.device.type == "meta"
+            ):
+                half = int(tensor.shape[0]) // 2
+                s0 = _slice_or_pad_moe_for_rank(
+                    tensor.narrow(0, 0, half) if (torch is not None and isinstance(tensor, torch.Tensor)) else tensor[:half],
+                    dim=0,
+                    orig_units=geom.orig_moe_inter,
+                    padded_units=geom.padded_moe_inter,
+                    dest_per_rank_units=eff_dest,
                     tp_size=resolved_tp,
+                    tp_rank=eff_rank,
                     perm=moe_perm,
+                    fill_value=0,
+                    return_local_shard=return_local_shard,
+                    stats=None,
                 )
-                for _ in range(2)
-            ],
-        )
-    if rest in ("mlp.shared_experts.w2.weight", "mlp.shared_experts.down_proj.weight"):
+                s1 = _slice_or_pad_moe_for_rank(
+                    tensor.narrow(0, half, half) if (torch is not None and isinstance(tensor, torch.Tensor)) else tensor[half:],
+                    dim=0,
+                    orig_units=geom.orig_moe_inter,
+                    padded_units=geom.padded_moe_inter,
+                    dest_per_rank_units=eff_dest,
+                    tp_size=resolved_tp,
+                    tp_rank=eff_rank,
+                    perm=moe_perm,
+                    fill_value=0,
+                    return_local_shard=return_local_shard,
+                    stats=None,
+                )
+                if torch is not None and isinstance(tensor, torch.Tensor):
+                    return torch.cat((s0, s1), dim=0)
+                import numpy as np
+
+                return np.concatenate((s0, s1), axis=0)
+            return _pad_and_permute_sections(
+                tensor,
+                dim=0,
+                sections=[
+                    VirtualSectionSpec(
+                        orig_size=geom.orig_moe_inter,
+                        padded_size=geom.padded_moe_inter,
+                        tp_size=resolved_tp,
+                        perm=moe_perm,
+                        virtual_shard_size=v_shard,
+                    )
+                    for _ in range(2)
+                ],
+            )
+
+        if is_shared_w1:
+            moe_dim, divisor, fill_val = 0, 1, 0
+        elif is_shared_w2:
+            moe_dim, divisor, fill_val = 1, 1, 0
+        elif exp_m is not None:
+            which, kind = exp_m.groups()
+            if which == "w1" and kind == "weight":
+                moe_dim, divisor, fill_val = 0, 1, 0
+            elif which == "w1" and kind == "weight_scale":
+                moe_dim, divisor, fill_val = 0, 1, UE8M0_UNIT_SCALE
+            elif which == "w2" and kind == "weight":
+                moe_dim, divisor, fill_val = 1, 2, 0
+            else:
+                moe_dim, divisor, fill_val = 1, 32, UE8M0_UNIT_SCALE
+        else:
+            assert stacked_m is not None
+            leaf = stacked_m.group(1)
+            if leaf in ("w13_weight", "w1.weight"):
+                moe_dim, divisor, fill_val = 1, 1, 0
+            elif leaf in ("w13_weight_scale", "w1.weight_scale"):
+                moe_dim, divisor, fill_val = 1, 1, UE8M0_UNIT_SCALE
+            elif leaf in ("w2_weight", "w2.weight"):
+                moe_dim, divisor, fill_val = 2, 2, 0
+            else:
+                moe_dim, divisor, fill_val = 2, 32, UE8M0_UNIT_SCALE
+
+        if eff_rank is not None and eff_dest is not None:
+            return _slice_or_pad_moe_for_rank(
+                tensor,
+                dim=moe_dim,
+                orig_units=geom.orig_moe_inter // divisor,
+                padded_units=geom.padded_moe_inter // divisor,
+                dest_per_rank_units=eff_dest // divisor,
+                tp_size=resolved_tp,
+                tp_rank=eff_rank,
+                perm=moe_perm,
+                fill_value=fill_val,
+                return_local_shard=return_local_shard,
+                stats=stats,
+            )
+
+        if stats is not None and int(tensor.shape[moe_dim]) < (geom.padded_moe_inter // divisor):
+            stats["pad_fill_writes"] = stats.get("pad_fill_writes", 0) + 1
         return _pad_and_permute_dim(
             tensor,
-            dim=1,
-            orig_size=geom.orig_moe_inter,
-            padded_size=geom.padded_moe_inter,
+            dim=moe_dim,
+            orig_size=geom.orig_moe_inter // divisor,
+            padded_size=geom.padded_moe_inter // divisor,
             tp_size=resolved_tp,
             perm=moe_perm,
+            fill_value=fill_val,
         )
-
-    exp_m = _EXPERT_RE.match(rest)
-    if exp_m is not None:
-        which, kind = exp_m.groups()
-        if which == "w1" and kind == "weight":
-            return _pad_and_permute_dim(
-                tensor,
-                dim=0,
-                orig_size=geom.orig_moe_inter,
-                padded_size=geom.padded_moe_inter,
-                tp_size=resolved_tp,
-                perm=moe_perm,
-                fill_value=0,
-            )
-        if which == "w1" and kind == "weight_scale":
-            return _pad_and_permute_dim(
-                tensor,
-                dim=0,
-                orig_size=geom.orig_moe_inter,
-                padded_size=geom.padded_moe_inter,
-                tp_size=resolved_tp,
-                perm=moe_perm,
-                fill_value=UE8M0_UNIT_SCALE,
-            )
-        if which == "w2" and kind == "weight":
-            return _pad_and_permute_dim(
-                tensor,
-                dim=1,
-                orig_size=geom.orig_moe_inter // 2,
-                padded_size=geom.padded_moe_inter // 2,
-                tp_size=resolved_tp,
-                perm=moe_perm,
-                fill_value=0,
-            )
-        if which == "w2" and kind == "weight_scale":
-            return _pad_and_permute_dim(
-                tensor,
-                dim=1,
-                orig_size=geom.orig_moe_inter // 32,
-                padded_size=geom.padded_moe_inter // 32,
-                tp_size=resolved_tp,
-                perm=moe_perm,
-                fill_value=UE8M0_UNIT_SCALE,
-            )
-
-    stacked_m = _STACKED_EXPERT_RE.match(rest)
-    if stacked_m is not None and len(tensor.shape) == 3:
-        leaf = stacked_m.group(1)
-        if leaf in ("w13_weight", "w1.weight"):
-            return _pad_and_permute_dim(
-                tensor,
-                dim=1,
-                orig_size=geom.orig_moe_inter,
-                padded_size=geom.padded_moe_inter,
-                tp_size=resolved_tp,
-                perm=moe_perm,
-                fill_value=0,
-            )
-        if leaf in ("w13_weight_scale", "w1.weight_scale"):
-            return _pad_and_permute_dim(
-                tensor,
-                dim=1,
-                orig_size=geom.orig_moe_inter,
-                padded_size=geom.padded_moe_inter,
-                tp_size=resolved_tp,
-                perm=moe_perm,
-                fill_value=UE8M0_UNIT_SCALE,
-            )
-        if leaf in ("w2_weight", "w2.weight"):
-            return _pad_and_permute_dim(
-                tensor,
-                dim=2,
-                orig_size=geom.orig_moe_inter // 2,
-                padded_size=geom.padded_moe_inter // 2,
-                tp_size=resolved_tp,
-                perm=moe_perm,
-                fill_value=0,
-            )
-        if leaf in ("w2_weight_scale", "w2.weight_scale"):
-            return _pad_and_permute_dim(
-                tensor,
-                dim=2,
-                orig_size=geom.orig_moe_inter // 32,
-                padded_size=geom.padded_moe_inter // 32,
-                tp_size=resolved_tp,
-                perm=moe_perm,
-                fill_value=UE8M0_UNIT_SCALE,
-            )
 
     # 4. Plain dense clamped-ReLU2 MLPs (`mlp.w1.weight`, `mlp.w2.weight`, `mlp.gate_up_proj.weight`).
     if rest == "mlp.w1.weight":
@@ -1314,6 +1566,12 @@ def pad_and_permute_nemochonk_vision_weights(
         yield name, tensor
 
 
+from .pretrim_moe import (
+    install_pretrim_moe_hook,
+    is_pretrim_moe_enabled,
+    resolve_layer_moe_intermediate_size,
+    resolve_layer_moe_shard_info,
+)
 from .trim_moe import (
     TrimMoEReport,
     install_trim_padded_moe_hook,
@@ -1333,14 +1591,18 @@ __all__ = [
     "apply_tp_padding_to_vllm_config",
     "compute_tp_geometry",
     "compute_vit_tp_geometry",
+    "install_pretrim_moe_hook",
     "install_tp_padding_model_config_hook",
     "install_trim_padded_moe_hook",
     "install_vocab_parallel_tp_padding_hook",
+    "is_pretrim_moe_enabled",
     "is_trim_padded_moe_enabled",
     "is_vit_tp_weights_enabled",
     "pad_and_permute_nemochonk_vision_weight",
     "pad_and_permute_nemochonk_vision_weights",
     "pad_and_permute_nemochonk_weight",
+    "resolve_layer_moe_intermediate_size",
+    "resolve_layer_moe_shard_info",
     "resolve_moe_rank_extent",
     "shard_padded_eagle_inputs",
     "trim_padded_moe_layer",

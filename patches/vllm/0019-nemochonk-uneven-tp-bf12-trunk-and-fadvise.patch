@@ -1,8 +1,9 @@
 # Wire spark_nemochonk uneven-TP (TP=3..8) config/weight padding (trunk, MTP, and
 # 30-layer Pixtral ViT weight-sharding), deterministic water-filling shard placement,
 # load-time uneven-TP trim_padded_moe (+4.88 GiB/rank & -20% light-shard compute on TP=3),
-# 256-row chunked prompt_logprobs cap, bit-exact BF12+CSR trunk hooks, multi-TP
-# zero-skipping MoE, and O_DIRECT loader.
+# 256-row chunked prompt_logprobs cap, bit-exact BF12+CSR trunk hooks + AoT SM121 fast
+# unpack + fused Clamped-ReLU2 BF12ColSkipWeight w2 zero-skip, multi-TP zero-skipping
+# MoE v3, and O_DIRECT loader.
 diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
 index b774a80..a042713 100644
 --- a/vllm/model_executor/models/config.py
@@ -279,3 +280,87 @@ index b3c39b8..ea070c8 100644
 +        trim_padded_moe_model(self)
          # embed_tokens and lm_head are shared from the target by `load_eagle_model`.
          return loaded | {"model.embed_tokens.weight", "lm_head.weight"}
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/mlp.py b/vllm/models/mistral/mistral_large5/nvidia/mlp.py
+index dfa06b1..e7e9c0c 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/mlp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mlp.py
+@@ -8,7 +8,11 @@ from torch import nn
+ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+-from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
++from vllm.distributed import tensor_model_parallel_all_reduce
++from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
++    _active_sp,
++    call_row_parallel,
++)
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, tldevice, triton
+ from vllm.utils.torch_utils import direct_register_custom_op
+@@ -69,6 +73,40 @@ direct_register_custom_op(
+ )
+ 
+ 
++def _nemochonk_clamped_relu2_w2(
++    hidden_states: torch.Tensor,
++    w2_id: int,
++    clamp_scale: float,
++    out_features: int,
++) -> torch.Tensor:
++    del out_features
++    from spark_nemochonk.bf12_lossless import apply_registered_clamped_relu2_w2
++
++    return apply_registered_clamped_relu2_w2(
++        w2_id,
++        hidden_states,
++        clamp_scale,
++        fallback_relu2=_clamped_relu2,
++    )
++
++
++def _nemochonk_clamped_relu2_w2_fake(
++    hidden_states: torch.Tensor,
++    w2_id: int,
++    clamp_scale: float,
++    out_features: int,
++) -> torch.Tensor:
++    del w2_id, clamp_scale
++    return hidden_states.new_empty((*hidden_states.shape[:-1], out_features))
++
++
++direct_register_custom_op(
++    op_name="nemochonk_clamped_relu2_w2",
++    op_func=_nemochonk_clamped_relu2_w2,
++    fake_impl=_nemochonk_clamped_relu2_w2_fake,
++)
++
++
+ class ClampedReLU2FeedForward(nn.Module):
+     """Non-gated MLP with tanh-clamped squared ReLU activation."""
+ 
+@@ -104,6 +142,25 @@ class ClampedReLU2FeedForward(nn.Module):
+         self, hidden_states: torch.Tensor | QuantizedActivation
+     ) -> torch.Tensor:
+         x, _ = self.w1(hidden_states)
++        w2_id = getattr(self.w2, "_bf12_colskip_w2_id", None)
++        if w2_id is not None:
++            active = _active_sp.get()
++            if active is None or self.w2 not in active.fused_linears:
++                out_dim = int(
++                    getattr(self.w2, "output_size", self.w2._bf12_orig_shape[0])
++                )
++                out = torch.ops.vllm.nemochonk_clamped_relu2_w2(
++                    x,
++                    int(w2_id),
++                    float(self.clamp_scale),
++                    out_dim,
++                )
++                if (
++                    getattr(self.w2, "reduce_results", False)
++                    and getattr(self.w2, "tp_size", 1) > 1
++                ):
++                    out = tensor_model_parallel_all_reduce(out)
++                return out
+         x = torch.ops.vllm.mistral_large5_clamped_relu2(x, self.clamp_scale)
+         x, _ = call_row_parallel(self.w2, x)
+         return x

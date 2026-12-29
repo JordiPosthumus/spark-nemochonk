@@ -177,6 +177,13 @@ def extract_linear_segments(prefix: str, mod: Any) -> list[Segment]:
         push(f"{prefix}.cert2.s_w", getattr(cert2, "s_w", None))
         return out
 
+    colskip = getattr(mod, "_bf12_colskip_weight", None)
+    if colskip is not None:
+        push(f"{prefix}.bf12_colskip.sm_u8", getattr(colskip, "sm_u8", None))
+        push(f"{prefix}.bf12_colskip.exp4_u8", getattr(colskip, "exp4_u8", None))
+        push(f"{prefix}.bf12_colskip.csr_col_val", getattr(colskip, "csr_col_val", None))
+        return out
+
     bf12 = getattr(mod, "_bf12_csr_weight", None)
     if bf12 is not None:
         push(f"{prefix}.bf12.packed_dense", getattr(bf12, "packed_dense", None))
@@ -434,8 +441,19 @@ def install_model_l2_prefetch_hooks(model: Any, parent_for_lm_head: Any = None) 
                             f"L{idx}.down_proj", getattr(mlp, "routed_expert_down_proj", None)
                         )
                     )
+                    shared_exp = getattr(mlp, "shared_experts", None)
+                    if shared_exp is not None:
+                        ffn_segs.extend(
+                            extract_linear_segments(f"L{idx}.shared.w1", getattr(shared_exp, "w1", None))
+                        )
+                        ffn_segs.extend(
+                            extract_linear_segments(f"L{idx}.shared.w2", getattr(shared_exp, "w2", None))
+                        )
                 elif hasattr(mlp, "w1"):
                     ffn_segs.extend(extract_linear_segments(f"L{idx}.mlp.w1", mlp.w1))
+                    ffn_segs.extend(
+                        extract_linear_segments(f"L{idx}.mlp.w2", getattr(mlp, "w2", None))
+                    )
 
                 if o_proj is not None and ffn_segs and ffn_budget > 0:
                     ffn_plan = L2PrefetchPlan(take_budget(ffn_segs, ffn_budget), device)

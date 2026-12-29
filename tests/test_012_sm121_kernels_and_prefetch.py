@@ -530,7 +530,7 @@ class TestSparkNemoChonk012(unittest.TestCase):
         self.assertEqual(env["VLLM_NEMOCHONK_CERT2_MAX_M"], "64")
         self.assertEqual(env["VLLM_NEMOCHONK_EARNED_DRAFT_DEPTH"], "1")
         self.assertEqual(env["VLLM_NEMOCHONK_L2_PREFETCH"], "1")
-        self.assertEqual(env["VLLM_NEMOCHONK_ZERO_SKIP_SHARED_W2_MIN_M"], "32")
+        self.assertEqual(env["VLLM_NEMOCHONK_ZERO_SKIP_SHARED_W2_MIN_M"], "2")
         spec_idx = resolved["serve_args"].index("--speculative-config") + 1
         spec_cfg = json.loads(resolved["serve_args"][spec_idx])
         self.assertEqual(

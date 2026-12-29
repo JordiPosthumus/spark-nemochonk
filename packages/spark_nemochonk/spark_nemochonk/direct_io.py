@@ -511,6 +511,17 @@ class VirtualSectionSpec:
     perm: tuple[int, ...] | None
     fill_value: int | float = 0
     sharded: bool = True
+    virtual_shard_size: int | None = None
+
+    @property
+    def effective_virtual_size(self) -> int:
+        if (
+            self.virtual_shard_size is not None
+            and self.sharded
+            and self.tp_size > 1
+        ):
+            return int(self.virtual_shard_size) * int(self.tp_size)
+        return int(self.padded_size)
 
 
 @dataclass(frozen=True)
@@ -537,6 +548,7 @@ def try_register_padded_meta_tensor(
     tp_size: int,
     perm: tuple[int, ...] | None,
     fill_value: int | float = 0,
+    virtual_shard_size: int | None = None,
 ) -> Any | None:
     """Register a single-section virtual pad+permute on `tensor` without CPU allocation."""
     session = _ACTIVE_SHARD_SESSION.get()
@@ -553,6 +565,7 @@ def try_register_padded_meta_tensor(
                 perm=perm,
                 fill_value=fill_value,
                 sharded=True,
+                virtual_shard_size=virtual_shard_size,
             ),
         ),
     )
@@ -898,7 +911,7 @@ class DirectShardSession:
         total_orig = sum(int(s.orig_size) for s in sections)
         if total_orig != src.shape[norm_dim]:
             return None
-        total_padded = sum(int(s.padded_size) for s in sections)
+        total_padded = sum(s.effective_virtual_size for s in sections)
         padded_shape = tuple(
             total_padded if ax == norm_dim else src.shape[ax]
             for ax in range(ndim)
@@ -1008,6 +1021,7 @@ class DirectShardSession:
 
         base = vsrc.base
         elem_sz = int(base.dtype.itemsize)
+        dim = vsrc.dim
         if (
             src_view._version != 0
             or int(src_view.element_size()) != elem_sz
@@ -1015,14 +1029,25 @@ class DirectShardSession:
             or src_view.is_conj()
             or dst.is_neg()
             or dst.is_conj()
-            or tuple(src_view.shape) != tuple(dst.shape)
+            or dst.ndim != src_view.ndim
             or any(s < 0 for s in (*src_view.stride(), *dst.stride()))
             or src_view.ndim != len(vsrc.padded_shape)
+            or any(
+                int(src_view.shape[ax]) != int(dst.shape[ax])
+                for ax in range(src_view.ndim)
+                if ax != dim
+            )
         ):
             return False
 
-        if int(src_view.numel()) == 0:
-            return True
+        src_dim_len = int(src_view.shape[dim])
+        dst_dim_len = int(dst.shape[dim])
+        pretrim_dst_mismatch = dst_dim_len != src_dim_len
+        if pretrim_dst_mismatch and not (0 < dst_dim_len < src_dim_len):
+            return False
+
+        if int(src_view.numel()) == 0 or int(dst.numel()) == 0:
+            return not pretrim_dst_mismatch
 
         for ax in range(len(vsrc.padded_shape)):
             if int(src_view.shape[ax]) > 1 and int(src_view.stride(ax)) != vsrc.padded_strides[ax]:
@@ -1067,15 +1092,50 @@ class DirectShardSession:
         finally:
             self._in_internal_op = prev_internal
 
-        dim = vsrc.dim
         p_start = starts[dim]
         p_end = p_start + lengths[dim]
+
+        # When `dst` is a pre-trimmed uneven-TP light shard (`dst.shape[dim] == real_per_rank`,
+        # e.g. 2048 vs 2560 on TP=3, 1024 vs 1536 on TP=5, 768 vs 1280 on TP=6) while `src_view`
+        # still spans a full padded virtual shard (`orig_hi > sec.orig_size`), route the exact
+        # `real_per_rank` disk slice directly into `dst` with 0 pad-fill writes and 0 fallbacks.
+        if pretrim_dst_mismatch:
+            if len(vsrc.sections) != 1:
+                return False
+            sec0 = vsrc.sections[0]
+            if not sec0.sharded or sec0.tp_size <= 1:
+                return False
+            orig_shard_w0 = sec0.padded_size // sec0.tp_size
+            virt_shard_w0 = (
+                int(sec0.virtual_shard_size)
+                if sec0.virtual_shard_size is not None
+                else orig_shard_w0
+            )
+            if p_start % virt_shard_w0 != 0 or (p_end - p_start) != virt_shard_w0:
+                return False
+            r0 = p_start // virt_shard_w0
+            perm0 = sec0.perm if sec0.perm is not None else tuple(range(sec0.tp_size))
+            if not (0 <= r0 < len(perm0)):
+                return False
+            orig_lo0 = perm0[r0] * orig_shard_w0
+            orig_hi0 = orig_lo0 + virt_shard_w0
+            real_per_rank = max(0, sec0.orig_size - orig_lo0)
+            if orig_hi0 <= sec0.orig_size or dst_dim_len != real_per_rank:
+                return False
+            prev_internal = self._in_internal_op
+            self._in_internal_op = True
+            try:
+                s_sub0 = base_view.narrow(dim, orig_lo0, real_per_rank)
+            finally:
+                self._in_internal_op = prev_internal
+            return self._enqueue_raw_view(dst, base, s_sub0)
+
         sec_pad_cursor = 0
         sec_orig_cursor = 0
 
         for sec in vsrc.sections:
             sec_p0 = sec_pad_cursor
-            sec_p1 = sec_p0 + sec.padded_size
+            sec_p1 = sec_p0 + sec.effective_virtual_size
             sec_o0 = sec_orig_cursor
             sec_pad_cursor = sec_p1
             sec_orig_cursor += sec.orig_size
@@ -1115,7 +1175,12 @@ class DirectShardSession:
                     self._fill_pad_slice(d_pad, base.dtype, sec.fill_value)
                 continue
 
-            shard_w = sec.padded_size // sec.tp_size
+            orig_shard_w = sec.padded_size // sec.tp_size
+            shard_w = (
+                int(sec.virtual_shard_size)
+                if sec.virtual_shard_size is not None
+                else orig_shard_w
+            )
             perm = sec.perm if sec.perm is not None else tuple(range(sec.tp_size))
             r_first = s_lo // shard_w
             r_last = (s_hi - 1) // shard_w
@@ -1127,8 +1192,8 @@ class DirectShardSession:
                 dst_base_d = (sec_p0 + b_lo) - p_start
 
                 logical_shard = perm[r]
-                orig_lo = logical_shard * shard_w + rel_lo
-                orig_hi = logical_shard * shard_w + rel_hi
+                orig_lo = logical_shard * orig_shard_w + rel_lo
+                orig_hi = logical_shard * orig_shard_w + rel_hi
 
                 if orig_lo < sec.orig_size:
                     v_lo = orig_lo
@@ -1200,14 +1265,17 @@ class DirectShardSession:
                         else:
                             pad_t = torch.full(pad_shape, sec.fill_value, dtype=cur.dtype)
                         cur = torch.cat((cur, pad_t), dim=dim)
-                    if (
-                        sec.sharded
-                        and sec.tp_size > 1
-                        and sec.perm is not None
-                        and sec.perm != tuple(range(sec.tp_size))
-                    ):
+                    if sec.sharded and sec.tp_size > 1:
                         chunks = cur.chunk(sec.tp_size, dim=dim)
-                        cur = torch.cat([chunks[sec.perm[r]] for r in range(sec.tp_size)], dim=dim)
+                        perm = sec.perm if sec.perm is not None else tuple(range(sec.tp_size))
+                        if sec.virtual_shard_size is not None:
+                            v_w = int(sec.virtual_shard_size)
+                            cur = torch.cat(
+                                [chunks[perm[r]].narrow(dim, 0, v_w) for r in range(sec.tp_size)],
+                                dim=dim,
+                            )
+                        elif perm != tuple(range(sec.tp_size)):
+                            cur = torch.cat([chunks[perm[r]] for r in range(sec.tp_size)], dim=dim)
                     rebuilt.append(cur)
                 cpu_full = (
                     rebuilt[0].contiguous()

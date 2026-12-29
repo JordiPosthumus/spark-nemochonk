@@ -40,7 +40,14 @@ component retains its original copyright and license:
   prefetching (`l2_prefetch_kernel.py` @ `489e71f58`) with
   cuCtxResetPersistingL2Cache() prefill demotion, SM121 PDL coherent `ld.global`
   memory-ordering invariant across `griddepcontrol.wait` boundaries
-  (`2026-12-28-early-constant-reads`), and NCCL switchless-ring patches 0002-0004.
+  (`2026-12-28-early-constant-reads`), construction-time pre-trimmed uneven-TP MoE
+  shard allocation (`pretrim_moe.py`), AoT SM121 request-aligned multi-row `KPool`
+  (`row_group = 3 / 4`) + pigeonhole-exact `BlockMax-32` (`redux.sync.max.u32`)
+  Lightning Indexer (`tilelang/indexer.py`, `2026-11-21-decode-indexer-multirow-kpool`,
+  `2026-11-21-indexer-blockmax-pruning` @ `408d19a23`), fixed-`(64, 2)` segment-tree
+  `0-ULP` batch-invariant Sparse MQA (`tilelang/sparse_mla.py` @ `408d19a23`,
+  `one-attention-kernel` @ `5a37dc20f` / `9cc6b88bb`), and NCCL switchless-ring
+  patches 0002-0004.
 
 - christopherowen/dgx-spark-networking ("sparknet", Apache-2.0, Copyright 2026 Christopher Owen)
   https://github.com/christopherowen/dgx-spark-networking
@@ -92,7 +99,12 @@ component retains its original copyright and license:
 - local-inference-lab/b12x and flashinfer (Apache-2.0, with BSD-3-Clause and MIT
   components listed in b12x-licences inside docker/vendor/b12x-84fa0d61.tar.gz)
   SM120/SM121 MXFP4 fused MoE kernels, CuTe-DSL GDP prefill kernels, and
-  bit-exact lossless BF12+CSR Tensor-Core GEMV kernels.
+  bit-exact lossless BF12+CSR Tensor-Core GEMV kernels & `prmt.b32` LUT decoding
+  (Copyright Luke Alonso and Local Inference Lab contributors).
+
+- basalt-rs (MIT, Copyright Basalt contributors)
+  Column-major zero-skipping concept adapted across `csrc/zero_skip.cu` v3 and
+  `csrc/bf12_unpack_gemm.cu` (`BF12ColSkipWeight`).
 
 - NVIDIA/nccl patch 0001-net_ib-Order-CTS-nreqs-load-after-the-idx-check.patch
   By Stanislav Bardyuk (NVIDIA/nccl#2393), licensed under BSD-3-Clause

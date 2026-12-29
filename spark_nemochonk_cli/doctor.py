@@ -195,12 +195,26 @@ def offline_problems(
         errors.append("missing packages/spark_nemochonk/pyproject.toml")
     if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/zero_skip.cu").is_file():
         errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/zero_skip.cu")
+    if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/bf12_unpack_gemm.cu").is_file():
+        errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/bf12_unpack_gemm.cu")
     if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/cert2_lmhead.cu").is_file():
         errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/cert2_lmhead.cu")
     if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/l2_prefetch.cu").is_file():
         errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/l2_prefetch.cu")
     if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/fused_roce_wideresidual.cu").is_file():
         errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/fused_roce_wideresidual.cu")
+    if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/sm121_dsa_common.cuh").is_file():
+        errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/sm121_dsa_common.cuh")
+    if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/sm121_dsa_indexer.cu").is_file():
+        errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/sm121_dsa_indexer.cu")
+    if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/sm121_dsa.py").is_file():
+        errors.append("missing packages/spark_nemochonk/spark_nemochonk/sm121_dsa.py")
+    if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/sm121_gdp.cu").is_file():
+        errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/sm121_gdp.cu")
+    if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/sm121_gdp.py").is_file():
+        errors.append("missing packages/spark_nemochonk/spark_nemochonk/sm121_gdp.py")
+    if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/pretrim_moe.py").is_file():
+        errors.append("missing packages/spark_nemochonk/spark_nemochonk/pretrim_moe.py")
     if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/direct_pread.c").is_file():
         errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/direct_pread.c")
     if not (ROOT / "docker/Dockerfile").is_file():
