@@ -929,3 +929,51 @@ def test_trim_moe_propagates_mxfp4_intermediate_size_metadata() -> None:
     assert routed.intermediate_size == 2048
     assert outer.intermediate_size_per_partition == 2048
 
+
+def test_install_bf12_trunk_hooks_packs_40_gdp_wqkv_gate_while_skipping_moe_gate() -> None:
+    """Verify `self_attn.wqkv_gate` ([10752, 5632] across 40 GDP layers = 2.42B params/rank) IS hooked into BF12+CSR while `mlp.gate` ([512, 5632]) is skipped."""
+    import torch.nn as nn
+    from spark_nemochonk import bf12_lossless as bf12_mod
+
+    class UnquantizedLinearMethod:
+        pass
+
+    class FakeLinear(nn.Module):
+        def __init__(self, n: int, k: int) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.empty((n, k), dtype=torch.bfloat16), requires_grad=False)
+            self.quant_method = UnquantizedLinearMethod()
+
+    class FakeGDPAttn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.wqkv_gate = FakeLinear(10752, 5632)
+            self.w_decay_beta = FakeLinear(56, 5632)
+            self.o_proj = FakeLinear(5632, 1792)
+
+    class FakeMLP(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = FakeLinear(512, 5632)
+            self.routed_expert_down_proj = FakeLinear(1536, 5632)
+
+    class FakeBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.self_attn = FakeGDPAttn()
+            self.mlp = FakeMLP()
+
+    class FakeRoot(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([FakeBlock()])
+
+    root = FakeRoot()
+    hooked = bf12_mod.install_bf12_trunk_hooks(root)
+    assert hooked == 3
+    assert isinstance(root.layers[0].self_attn.wqkv_gate.quant_method, bf12_mod._BF12QuantMethodProxy)
+    assert isinstance(root.layers[0].self_attn.o_proj.quant_method, bf12_mod._BF12QuantMethodProxy)
+    assert isinstance(root.layers[0].mlp.routed_expert_down_proj.quant_method, bf12_mod._BF12QuantMethodProxy)
+    assert not isinstance(root.layers[0].mlp.gate.quant_method, bf12_mod._BF12QuantMethodProxy)
+    assert not isinstance(root.layers[0].self_attn.w_decay_beta.quant_method, bf12_mod._BF12QuantMethodProxy)
+

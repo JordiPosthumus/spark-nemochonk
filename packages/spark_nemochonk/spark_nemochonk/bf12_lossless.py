@@ -1408,7 +1408,9 @@ def install_bf12_trunk_hooks(root: Any, *, parent_for_lm_head: Any = None) -> in
     for name, mod in root.named_modules():
         if "vision_encoder" in name or "vision_language" in name or "patch_merger" in name:
             continue
-        if name.endswith(("w_decay_beta", "conv1d", "gate")):
+        if name in ("w_decay_beta", "conv1d", "gate") or name.endswith(
+            (".w_decay_beta", ".conv1d", ".gate")
+        ):
             continue
         qm = getattr(mod, "quant_method", None)
         if qm is None or isinstance(qm, _BF12QuantMethodProxy):
