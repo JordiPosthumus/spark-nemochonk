@@ -2278,7 +2278,12 @@ def install_fadvise_safetensors_hook() -> bool:
 
 
 def _should_skip_pinned_kv_profile(worker: Any) -> tuple[bool, int, str]:
-    """Return `(should_skip, kv_bytes, reason)` following `christopherowen/spark-ds41f` `7deaa6a65`."""
+    """Return `(should_skip, kv_bytes, reason)` following `christopherowen/spark-ds41f` `7deaa6a65`.
+
+    Default is `"0"` on GB10 UMA so `profile_run()` warms up `GdpPrefillQuery(max_tokens=16384)`
+    and `2048`-token prefill workspaces *before* allocating the pinned KV pool, followed by
+    `reclaim_uma_memory()` before `initialize_from_config()`.
+    """
     if os.environ.get("VLLM_NEMOCHONK_SKIP_PINNED_KV_PROFILE", "1") != "1":
         return False, 0, "disabled"
     cache_cfg = getattr(worker, "cache_config", None)
@@ -2408,6 +2413,49 @@ def install_kv_profile_empty_cache_hook() -> bool:
     worker_cls.determine_available_memory = wrapped_determine_available_memory
     _KV_PROFILE_HOOK_INSTALLED = True
     return True
+
+
+_WARMUP_EMPTY_CACHE_HOOK_INSTALLED = False
+
+
+def install_warmup_empty_cache_hook() -> bool:
+    """Reclaim transient `b12x_warmup` / `kernel_warmup` and `compile_or_warm_up_model` UMA slabs immediately."""
+    global _WARMUP_EMPTY_CACHE_HOOK_INSTALLED
+    if _WARMUP_EMPTY_CACHE_HOOK_INSTALLED:
+        return True
+
+    installed = False
+    for mod_name, cls_name, fn_name in (
+        ("vllm.v1.worker.gpu_worker", "Worker", "compile_or_warm_up_model"),
+        ("vllm.v1.worker.gpu.kernel_warmup", None, "kernel_warmup"),
+        ("vllm.v1.worker.gpu.warmup", None, "kernel_warmup"),
+        ("vllm.model_executor.layers.fused_moe.b12x_warmup", None, "warmup_b12x_moe_kernels"),
+    ):
+        with contextlib.suppress(ImportError):
+            mod = __import__(mod_name, fromlist=[cls_name or fn_name])
+            holder = getattr(mod, cls_name, None) if cls_name else mod
+            orig = getattr(holder, fn_name, None) if holder is not None else None
+            if orig is None or getattr(orig, "_spark_nemochonk_warmup_reclaim", False):
+                continue
+
+            def _make_warmup_wrapper(fn: Any, label: str) -> Any:
+                def wrapped(*args: Any, **kwargs: Any) -> Any:
+                    try:
+                        return fn(*args, **kwargs)
+                    finally:
+                        dev = getattr(args[0], "device", None) if args else None
+                        reclaim_uma_memory(dev, synchronize=True)
+                        logger.debug("Spark NemoChonk post-%s UMA cleanup complete.", label)
+
+                wrapped._spark_nemochonk_warmup_reclaim = True  # type: ignore[attr-defined]
+                return wrapped
+
+            setattr(holder, fn_name, _make_warmup_wrapper(orig, f"{mod_name}.{fn_name}"))
+            installed = True
+
+    if installed:
+        _WARMUP_EMPTY_CACHE_HOOK_INSTALLED = True
+    return installed
 
 
 _MM_WORKER_TRIM_HOOK_INSTALLED = False
@@ -2597,6 +2645,7 @@ __all__ = [
     "install_fadvise_safetensors_hook",
     "install_kv_profile_empty_cache_hook",
     "install_mm_encoder_heap_trim_hook",
+    "install_warmup_empty_cache_hook",
     "is_direct_shard_load_enabled",
     "load_direct_pread_lib",
     "maybe_trim_host_heap",

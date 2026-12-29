@@ -241,6 +241,12 @@ def _copy_unpacked(bf12_mod: Any, packed: Any, scratch: torch.Tensor) -> torch.T
     tmp = bf12_mod.unpack_bf12_csr_weight(packed)
     scratch.copy_(tmp)
     del tmp
+    if (
+        scratch.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+        and (torch.cuda.memory_reserved(scratch.device) - torch.cuda.memory_allocated(scratch.device)) > (1536 << 20)
+    ):
+        torch.cuda.empty_cache()
     return scratch
 
 
