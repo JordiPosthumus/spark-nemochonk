@@ -21,6 +21,7 @@ def register() -> None:
         install_fadvise_safetensors_hook,
         install_kv_profile_empty_cache_hook,
         install_mm_encoder_heap_trim_hook,
+        install_warmup_empty_cache_hook,
     )
     from .draft_depth import install_earned_draft_depth_hooks
     from .fused_roce_wideresidual import install_fused_roce_wideresidual_hook
@@ -42,6 +43,7 @@ def register() -> None:
     install_trim_padded_moe_hook()
     install_fadvise_safetensors_hook()
     install_kv_profile_empty_cache_hook()
+    install_warmup_empty_cache_hook()
     install_mm_encoder_heap_trim_hook()
     install_apiserver_heap_trim_hooks()
     install_roce_worker_busy_hook()
