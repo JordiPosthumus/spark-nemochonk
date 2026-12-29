@@ -15,8 +15,9 @@
 //      BF16 partials into SparkNet's L2-cached UMA `send[seq & 1]` slot, rings the
 //      ConnectX-7 proxy doorbell (`ctrl[0] = seq`), and triggers PDL dependents.
 //   2. `fused_roce_wideresidual_consumer_kernel` (`M` CTAs, `704` threads = `22` warps
-//      at `__launch_bounds__(704, 2)` -> `96` resident CTAs across `48` SMs for
-//      `H = 5632`) preloads cold `[M, 3 * H]` FP32 `residual_streams`, `gamma1`,
+//      at `__launch_bounds__(704, 1)` -> up to `92` registers/thread = `0` local/stack
+//      register spills across `48` SMs for `H = 5632`) preloads cold `[M, 3 * H]` FP32
+//      `residual_streams`, `gamma1`,
 //      `gamma2`, `extra_update`, and dynamic stream logits BEFORE `griddepcontrol.wait`
 //      so DRAM reads overlap with the `~18 us` ConnectX-7 200 GbE RDMA wire flight.
 // - SM121 PDL Coherent Global Load Invariant (Credit: Christopher Owen,
@@ -588,9 +589,9 @@ void roce_stage_doorbell_producer_kernel(
     pdl_trigger();
 }
 
-// Kernel 2A (Specialized H = 5632 Single-Trip Consumer: 704 threads = 22 warps, 2 CTAs/SM = 96 CTAs).
+// Kernel 2A (Specialized H = 5632 Single-Trip Consumer: 704 threads = 22 warps, 1 CTA/SM -> ~92 regs/thread, 0 spills).
 template <bool HAS_EXTRA, bool READ2>
-__global__ __launch_bounds__(704, 2)
+__global__ __launch_bounds__(704, 1)
 void fused_roce_wideresidual_h5632_consumer_kernel(
     int32_t* counters,
     uint64_t region_base,
@@ -879,8 +880,8 @@ void fused_roce_wideresidual_h5632_consumer_kernel(
     pdl_trigger();
 }
 
-// Kernel 2B (General H % 8 == 0, H <= 8192 Consumer: 256 threads = 8 warps, <= 4 trips).
-__global__ __launch_bounds__(256, 2)
+// Kernel 2B (General H % 8 == 0, H <= 8192 Consumer: 256 threads = 8 warps, <= 4 statically unrolled trips, 0 spills).
+__global__ __launch_bounds__(256, 1)
 void fused_roce_wideresidual_general_consumer_kernel(
     int32_t* counters,
     uint64_t region_base,
@@ -978,82 +979,93 @@ void fused_roce_wideresidual_general_consumer_kernel(
 
     float x1_cache[4][8];
     float x2_cache[4][8];
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            x1_cache[t][i] = 0.0f;
+            x2_cache[t][i] = 0.0f;
+        }
+    }
     float tsum1 = 0.0f;
     float tsum2 = 0.0f;
 
-    int trip = 0;
-    for (int pack_h = tid; pack_h < num_packs_h; pack_h += 256, ++trip) {
-        const int64_t col = static_cast<int64_t>(pack_h) * 8ll;
-        const int64_t row_pack_byte_off = (static_cast<int64_t>(token) * H + col) * 2ll;
+    #pragma unroll
+    for (int trip = 0; trip < 4; ++trip) {
+        const int pack_h = tid + trip * 256;
+        if (pack_h < num_packs_h) {
+            const int64_t col = static_cast<int64_t>(pack_h) * 8ll;
+            const int64_t row_pack_byte_off = (static_cast<int64_t>(token) * H + col) * 2ll;
 
-        float upd[8];
-        roce_reduce_pack_bf16_rt(
-            region + send_off + slot * slot_bytes,
-            region + recv_off + slot * slot_bytes,
-            static_cast<int64_t>(slots) * slot_bytes,
-            rank,
-            world,
-            row_pack_byte_off,
-            upd
-        );
+            float upd[8];
+            roce_reduce_pack_bf16_rt(
+                region + send_off + slot * slot_bytes,
+                region + recv_off + slot * slot_bytes,
+                static_cast<int64_t>(slots) * slot_bytes,
+                rank,
+                world,
+                row_pack_byte_off,
+                upd
+            );
 
-        if (extra_update_bytes != nullptr) {
-            const roce_pack ext_p = roce_ld_global_pack(extra_update_bytes + row_pack_byte_off);
+            if (extra_update_bytes != nullptr) {
+                const roce_pack ext_p = roce_ld_global_pack(extra_update_bytes + row_pack_byte_off);
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    float elo, ehi;
+                    roce_unpack_bf16x2(ext_p.w[w], elo, ehi);
+                    upd[2 * w]     = __fadd_rn(upd[2 * w], elo);
+                    upd[2 * w + 1] = __fadd_rn(upd[2 * w + 1], ehi);
+                }
+            }
+
+            const int64_t base0 = (static_cast<int64_t>(token) * 3ll + 0ll) * H + col;
+            const int64_t base1 = (static_cast<int64_t>(token) * 3ll + 1ll) * H + col;
+            const int64_t base2 = (static_cast<int64_t>(token) * 3ll + 2ll) * H + col;
+            const float4 s0_lo = roce_ld_global_coherent_f32x4(streams_in + base0);
+            const float4 s0_hi = roce_ld_global_coherent_f32x4(streams_in + base0 + 4);
+            const float4 s1_lo = roce_ld_global_coherent_f32x4(streams_in + base1);
+            const float4 s1_hi = roce_ld_global_coherent_f32x4(streams_in + base1 + 4);
+            const float4 s2_lo = roce_ld_global_coherent_f32x4(streams_in + base2);
+            const float4 s2_hi = roce_ld_global_coherent_f32x4(streams_in + base2 + 4);
+            const float s0_in[8] = {s0_lo.x, s0_lo.y, s0_lo.z, s0_lo.w, s0_hi.x, s0_hi.y, s0_hi.z, s0_hi.w};
+            const float s1_in[8] = {s1_lo.x, s1_lo.y, s1_lo.z, s1_lo.w, s1_hi.x, s1_hi.y, s1_hi.z, s1_hi.w};
+            const float s2_in[8] = {s2_lo.x, s2_lo.y, s2_lo.z, s2_lo.w, s2_hi.x, s2_hi.y, s2_hi.z, s2_hi.w};
+            float ns0_arr[8], ns1_arr[8], ns2_arr[8];
+
             #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                float elo, ehi;
-                roce_unpack_bf16x2(ext_p.w[w], elo, ehi);
-                upd[2 * w]     = __fadd_rn(upd[2 * w], elo);
-                upd[2 * w + 1] = __fadd_rn(upd[2 * w + 1], ehi);
+            for (int i = 0; i < 8; ++i) {
+                const float ns0 = __fmaf_rn(upd[i], w0, __fmul_rn(s0_in[i], r0));
+                const float ns1 = __fmaf_rn(upd[i], w1, __fmul_rn(s1_in[i], r1));
+                const float ns2 = __fmaf_rn(upd[i], w2, __fmul_rn(s2_in[i], r2));
+                ns0_arr[i] = ns0;
+                ns1_arr[i] = ns1;
+                ns2_arr[i] = ns2;
+
+                float m1 = __fmaf_rn(f1_0, ns0, 0.0f);
+                m1 = __fmaf_rn(f1_1, ns1, m1);
+                m1 = __fmaf_rn(f1_2, ns2, m1);
+                const float x1 = round_f32_to_bf16_f32(m1);
+                x1_cache[trip][i] = x1;
+                tsum1 = __fadd_rn(tsum1, __fmul_rn(x1, x1));
+
+                if (read2 != 0) {
+                    float m2 = __fmaf_rn(f2_0, ns0, 0.0f);
+                    m2 = __fmaf_rn(f2_1, ns1, m2);
+                    m2 = __fmaf_rn(f2_2, ns2, m2);
+                    const float x2 = round_f32_to_bf16_f32(m2);
+                    x2_cache[trip][i] = x2;
+                    tsum2 = __fadd_rn(tsum2, __fmul_rn(x2, x2));
+                }
             }
+
+            roce_st_global_coherent_f32x4(new_streams_out + base0,     ns0_arr[0], ns0_arr[1], ns0_arr[2], ns0_arr[3]);
+            roce_st_global_coherent_f32x4(new_streams_out + base0 + 4, ns0_arr[4], ns0_arr[5], ns0_arr[6], ns0_arr[7]);
+            roce_st_global_coherent_f32x4(new_streams_out + base1,     ns1_arr[0], ns1_arr[1], ns1_arr[2], ns1_arr[3]);
+            roce_st_global_coherent_f32x4(new_streams_out + base1 + 4, ns1_arr[4], ns1_arr[5], ns1_arr[6], ns1_arr[7]);
+            roce_st_global_coherent_f32x4(new_streams_out + base2,     ns2_arr[0], ns2_arr[1], ns2_arr[2], ns2_arr[3]);
+            roce_st_global_coherent_f32x4(new_streams_out + base2 + 4, ns2_arr[4], ns2_arr[5], ns2_arr[6], ns2_arr[7]);
         }
-
-        const int64_t base0 = (static_cast<int64_t>(token) * 3ll + 0ll) * H + col;
-        const int64_t base1 = (static_cast<int64_t>(token) * 3ll + 1ll) * H + col;
-        const int64_t base2 = (static_cast<int64_t>(token) * 3ll + 2ll) * H + col;
-        const float4 s0_lo = roce_ld_global_coherent_f32x4(streams_in + base0);
-        const float4 s0_hi = roce_ld_global_coherent_f32x4(streams_in + base0 + 4);
-        const float4 s1_lo = roce_ld_global_coherent_f32x4(streams_in + base1);
-        const float4 s1_hi = roce_ld_global_coherent_f32x4(streams_in + base1 + 4);
-        const float4 s2_lo = roce_ld_global_coherent_f32x4(streams_in + base2);
-        const float4 s2_hi = roce_ld_global_coherent_f32x4(streams_in + base2 + 4);
-        const float s0_in[8] = {s0_lo.x, s0_lo.y, s0_lo.z, s0_lo.w, s0_hi.x, s0_hi.y, s0_hi.z, s0_hi.w};
-        const float s1_in[8] = {s1_lo.x, s1_lo.y, s1_lo.z, s1_lo.w, s1_hi.x, s1_hi.y, s1_hi.z, s1_hi.w};
-        const float s2_in[8] = {s2_lo.x, s2_lo.y, s2_lo.z, s2_lo.w, s2_hi.x, s2_hi.y, s2_hi.z, s2_hi.w};
-        float ns0_arr[8], ns1_arr[8], ns2_arr[8];
-
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float ns0 = __fmaf_rn(upd[i], w0, __fmul_rn(s0_in[i], r0));
-            const float ns1 = __fmaf_rn(upd[i], w1, __fmul_rn(s1_in[i], r1));
-            const float ns2 = __fmaf_rn(upd[i], w2, __fmul_rn(s2_in[i], r2));
-            ns0_arr[i] = ns0;
-            ns1_arr[i] = ns1;
-            ns2_arr[i] = ns2;
-
-            float m1 = __fmaf_rn(f1_0, ns0, 0.0f);
-            m1 = __fmaf_rn(f1_1, ns1, m1);
-            m1 = __fmaf_rn(f1_2, ns2, m1);
-            const float x1 = round_f32_to_bf16_f32(m1);
-            x1_cache[trip][i] = x1;
-            tsum1 = __fadd_rn(tsum1, __fmul_rn(x1, x1));
-
-            if (read2 != 0) {
-                float m2 = __fmaf_rn(f2_0, ns0, 0.0f);
-                m2 = __fmaf_rn(f2_1, ns1, m2);
-                m2 = __fmaf_rn(f2_2, ns2, m2);
-                const float x2 = round_f32_to_bf16_f32(m2);
-                x2_cache[trip][i] = x2;
-                tsum2 = __fadd_rn(tsum2, __fmul_rn(x2, x2));
-            }
-        }
-
-        roce_st_global_coherent_f32x4(new_streams_out + base0,     ns0_arr[0], ns0_arr[1], ns0_arr[2], ns0_arr[3]);
-        roce_st_global_coherent_f32x4(new_streams_out + base0 + 4, ns0_arr[4], ns0_arr[5], ns0_arr[6], ns0_arr[7]);
-        roce_st_global_coherent_f32x4(new_streams_out + base1,     ns1_arr[0], ns1_arr[1], ns1_arr[2], ns1_arr[3]);
-        roce_st_global_coherent_f32x4(new_streams_out + base1 + 4, ns1_arr[4], ns1_arr[5], ns1_arr[6], ns1_arr[7]);
-        roce_st_global_coherent_f32x4(new_streams_out + base2,     ns2_arr[0], ns2_arr[1], ns2_arr[2], ns2_arr[3]);
-        roce_st_global_coherent_f32x4(new_streams_out + base2 + 4, ns2_arr[4], ns2_arr[5], ns2_arr[6], ns2_arr[7]);
     }
 
     #pragma unroll
@@ -1098,35 +1110,38 @@ void fused_roce_wideresidual_general_consumer_kernel(
 
     const float inv1 = sm_inv_rms[0];
     const float inv2 = sm_inv_rms[1];
-    trip = 0;
-    for (int pack_h = tid; pack_h < num_packs_h; pack_h += 256, ++trip) {
-        const int64_t col = static_cast<int64_t>(pack_h) * 8ll;
-        const int64_t row_pack_byte_off = (static_cast<int64_t>(token) * H + col) * 2ll;
-        if (store_normed1 != 0 && norm_out1_bytes != nullptr) {
-            const roce_pack g1_p = roce_ld_global_pack(weight1_bytes + col * 2ll);
-            roce_pack out1_p;
-            #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                float glo, ghi;
-                roce_unpack_bf16x2(g1_p.w[w], glo, ghi);
-                const float y0 = __fmul_rn(__fmul_rn(x1_cache[trip][2 * w], inv1), glo);
-                const float y1 = __fmul_rn(__fmul_rn(x1_cache[trip][2 * w + 1], inv1), ghi);
-                out1_p.w[w] = roce_pack_f32x2_to_bf16x2(y0, y1);
+    #pragma unroll
+    for (int trip = 0; trip < 4; ++trip) {
+        const int pack_h = tid + trip * 256;
+        if (pack_h < num_packs_h) {
+            const int64_t col = static_cast<int64_t>(pack_h) * 8ll;
+            const int64_t row_pack_byte_off = (static_cast<int64_t>(token) * H + col) * 2ll;
+            if (store_normed1 != 0 && norm_out1_bytes != nullptr) {
+                const roce_pack g1_p = roce_ld_global_pack(weight1_bytes + col * 2ll);
+                roce_pack out1_p;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    float glo, ghi;
+                    roce_unpack_bf16x2(g1_p.w[w], glo, ghi);
+                    const float y0 = __fmul_rn(__fmul_rn(x1_cache[trip][2 * w], inv1), glo);
+                    const float y1 = __fmul_rn(__fmul_rn(x1_cache[trip][2 * w + 1], inv1), ghi);
+                    out1_p.w[w] = roce_pack_f32x2_to_bf16x2(y0, y1);
+                }
+                roce_st_global_pack(norm_out1_bytes + row_pack_byte_off, out1_p);
             }
-            roce_st_global_pack(norm_out1_bytes + row_pack_byte_off, out1_p);
-        }
-        if (read2 != 0 && store_normed2 != 0 && norm_out2_bytes != nullptr) {
-            const roce_pack g2_p = roce_ld_global_pack(weight2_bytes + col * 2ll);
-            roce_pack out2_p;
-            #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                float glo, ghi;
-                roce_unpack_bf16x2(g2_p.w[w], glo, ghi);
-                const float y0 = __fmul_rn(__fmul_rn(x2_cache[trip][2 * w], inv2), glo);
-                const float y1 = __fmul_rn(__fmul_rn(x2_cache[trip][2 * w + 1], inv2), ghi);
-                out2_p.w[w] = roce_pack_f32x2_to_bf16x2(y0, y1);
+            if (read2 != 0 && store_normed2 != 0 && norm_out2_bytes != nullptr) {
+                const roce_pack g2_p = roce_ld_global_pack(weight2_bytes + col * 2ll);
+                roce_pack out2_p;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    float glo, ghi;
+                    roce_unpack_bf16x2(g2_p.w[w], glo, ghi);
+                    const float y0 = __fmul_rn(__fmul_rn(x2_cache[trip][2 * w], inv2), glo);
+                    const float y1 = __fmul_rn(__fmul_rn(x2_cache[trip][2 * w + 1], inv2), ghi);
+                    out2_p.w[w] = roce_pack_f32x2_to_bf16x2(y0, y1);
+                }
+                roce_st_global_pack(norm_out2_bytes + row_pack_byte_off, out2_p);
             }
-            roce_st_global_pack(norm_out2_bytes + row_pack_byte_off, out2_p);
         }
     }
     pdl_trigger();
