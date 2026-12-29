@@ -32,14 +32,14 @@ from .doctor import offline_problems
 # `christopherowen/spark-ds41f` commit `e8097166a` ("Refuse cluster start if
 # timed-out memory ordering still holds huge pages").
 PRE_START_HUGEPAGES_GUARD_SNIPPET = """
-if pgrep -f 'python3 - --spark-order-free-memory' >/dev/null 2>&1 || [ "$(awk '/^HugePages_Total:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)" != "0" ]; then
+if pgrep -f '[p]ython3 - --spark-order-free-memory' >/dev/null 2>&1 || [ "$(awk '/^HugePages_Total:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)" != "0" ]; then
   sudo -n sh -c '
-    pkill -TERM -f "python3 - --spark-order-free-memory" 2>/dev/null || true
+    pkill -TERM -f "[p]ython3 - --spark-order-free-memory" 2>/dev/null || true
     for _w in 1 2 3 4; do
-      pgrep -f "python3 - --spark-order-free-memory" >/dev/null 2>&1 || break
+      pgrep -f "[p]ython3 - --spark-order-free-memory" >/dev/null 2>&1 || break
       sleep 0.5
     done
-    pkill -KILL -f "python3 - --spark-order-free-memory" 2>/dev/null || true
+    pkill -KILL -f "[p]ython3 - --spark-order-free-memory" 2>/dev/null || true
     for _k in 524288 32768 2048; do
       p="/sys/kernel/mm/hugepages/hugepages-${_k}kB/nr_hugepages"
       if [ -w "$p" ]; then echo 0 > "$p" 2>/dev/null || true; fi

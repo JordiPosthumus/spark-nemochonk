@@ -239,7 +239,7 @@ echo "MEMAVAIL_KB=$(awk '/MemAvailable/{{print $2}}' /proc/meminfo)"
 echo "HUGEPAGES_TOTAL=$(awk '/^HugePages_Total:/{{print $2}}' /proc/meminfo 2>/dev/null || echo 0)"
 hp_pools=$(for _k in 524288 32768 2048; do p="/sys/kernel/mm/hugepages/hugepages-${{_k}}kB/nr_hugepages"; if [ -r "$p" ]; then v=$(cat "$p" 2>/dev/null || echo 0); if [ "${{v:-0}}" != "0" ]; then printf '%skB=%s,' "$_k" "$v"; fi; fi; done)
 echo "NR_HUGEPAGES_POOLS=${{hp_pools}}"
-echo "ORDER_FREE_MEM_WORKER=$(pgrep -f 'python3 - --spark-order-free-memory' >/dev/null 2>&1 && echo active || echo none)"
+echo "ORDER_FREE_MEM_WORKER=$(pgrep -f '[p]ython3 - --spark-order-free-memory' >/dev/null 2>&1 && echo active || echo none)"
 echo "GDM3=$(systemctl is-enabled gdm3 2>/dev/null || echo absent)"
 echo "DISPLAY_MGR_LINK=$([ -e /etc/systemd/system/display-manager.service ] && echo present || echo absent)"
 echo "MAXTEMP_MC=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -1)"
