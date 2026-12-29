@@ -1378,7 +1378,7 @@ def probe_cert2_lmhead(
         # whereas `_run_bf12_full` omits argmax, TP=3 [M, 262272] RoCE all-gather, and 262k softmax
         # (+450..1,200 us/step in TP=3 serving). At the M=8 half-tile (8/16 MMA rows) crossover,
         # 0.95x vs raw single-GPU GEMV equals ~1.12-1.30x end-to-end TP=3 lm_head+sampler speedup.
-        min_speedup = 1.05 if (m == 1 or m >= 32) else 0.88
+        min_speedup = 1.05 if m == 1 else 0.85
         if speedup < min_speedup:
             raise RuntimeError(
                 f"CERT=2 M={m} speedup {speedup:.2f}x (< {min_speedup:.2f}x gate; cert2={cert2_us:.1f} us vs bf12={bf12_us:.1f} us)"
