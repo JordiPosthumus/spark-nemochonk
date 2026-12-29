@@ -193,7 +193,7 @@ def test_bf12_tc_gemm_m17_128_0ulp_fp32_bf16_all_m_17_to_128(
 
     lib = bf12_mod.load_bf12_unpack_gemm_lib()
     assert lib is not None
-    assert int(lib.bf12ug_abi_version()) == 2
+    assert int(lib.bf12ug_abi_version()) >= 2
 
     g = torch.Generator().manual_seed(20260401)
     n_rows, k_cols = 320, 640
@@ -415,11 +415,16 @@ def test_bf12_lossless_dispatch_routing_m1_to_256(
 
     monkeypatch.setattr(bf12_mod, "apply_bf12_tc_gemm_m17_128", tracked_tc)
 
-    # 1. M = 16 -> routes to 24-warp `b12x.bf12_csr_gemv`:
+    # 1. M = 16 -> routes to AoT GEMV by default (`VLLM_NEMOCHONK_BF12_AOT_GEMV=1`) and to `b12x` when `"0"`:
     x16 = _FakeCudaBF16Tensor.wrap(torch.randn((16, 256), generator=g, dtype=torch.bfloat16))
+    y16_aot = bf12_mod.apply_bf12_linear_if_packed(layer, x16)
+    assert y16_aot is not None and tuple(y16_aot.shape) == (16, 128)
+    assert calls == []
+    monkeypatch.setenv("VLLM_NEMOCHONK_BF12_AOT_GEMV", "0")
     y16 = bf12_mod.apply_bf12_linear_if_packed(layer, x16)
     assert y16 is not None and tuple(y16.shape) == (16, 128)
     assert calls == ["b12x_gemv(m=16)"]
+    monkeypatch.setenv("VLLM_NEMOCHONK_BF12_AOT_GEMV", "1")
 
     # 2. M = 17, 48 (3D `[6, 8, 256]`), 128 -> routes to AoT `bf12_tc_gemm_m17_128`:
     calls.clear()
@@ -1396,10 +1401,10 @@ def test_bf12_unpack_gemm_abi2_cudacc_device_syntax_and_wave3_probe_selftest(
         capture_output=True,
         text=True,
     )
-    assert "offline 0.2.2 self-test OK" in proc.stdout
+    assert "offline 0.2.3 self-test OK" in proc.stdout
     doc = json.loads(out_json.read_text(encoding="utf-8"))
     assert doc["ok"] is True
-    assert doc["version"] == "0.2.2"
+    assert doc["version"] == "0.2.3"
     assert doc["bf12_tc_gemm_m17_128_host_zero_ulp"] is True
     assert doc["mtp_shared_cert2_default_enabled"] is True
     assert doc["deep_prompt_pacing_default_enabled"] is True

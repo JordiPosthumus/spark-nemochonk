@@ -94,9 +94,9 @@ def probe_bf12_tc_gemm_m17_128(
     os.environ["VLLM_NEMOCHONK_BF12_UNPACK_LIB"] = str(lib_dir / "libbf12_unpack_gemm.so")
     bf12_mod._BF12UG_LIB_PATH_LOADED = None
     lib = load_bf12_unpack_gemm_lib()
-    if lib is None or int(lib.bf12ug_abi_version()) != 2:
+    if lib is None or int(lib.bf12ug_abi_version()) < 2:
         raise RuntimeError(
-            f"Expected libbf12_unpack_gemm.so ABI v2 in {lib_dir}"
+            f"Expected libbf12_unpack_gemm.so ABI >= v2 in {lib_dir}"
         )
 
     m_list = (24, 32, 48, 64, 96, 128)
@@ -223,7 +223,7 @@ def probe_bf12_tc_gemm_m17_128(
 
     return {
         "ok": True,
-        "abi_version": 2,
+        "abi_version": int(lib.bf12ug_abi_version()),
         "shapes": shapes_report,
     }
 
@@ -286,8 +286,8 @@ def run_offline_self_test() -> dict[str, Any]:
             os.environ["VLLM_NEMOCHONK_BF12_UNPACK_LIB"] = str(bf12_so)
             bf12_mod._BF12UG_LIB_PATH_LOADED = None
             lib = load_bf12_unpack_gemm_lib()
-            if lib is None or int(lib.bf12ug_abi_version()) != 2:
-                raise RuntimeError("Failed to bind host ABI v2 libbf12_unpack_gemm")
+            if lib is None or int(lib.bf12ug_abi_version()) < 2:
+                raise RuntimeError("Failed to bind host ABI >= v2 libbf12_unpack_gemm")
 
             g = torch.Generator().manual_seed(20260330)
             n_t, k_t = 320, 640
@@ -395,7 +395,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.2.2",
+        "version": "0.2.3",
         "ok": True,
         "wave2_self_test": wave2_self["ok"],
         "bf12_tc_gemm_m17_128_host_zero_ulp": True,
@@ -464,8 +464,8 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave3] offline 0.2.2 self-test OK in {report['elapsed_seconds']:.2f}s "
-            f"(7 CUDA libs parser, BF12 TC GEMM ABI v2 0-ULP, MTP shared CERT=2, DeepPromptPacer)"
+            f"[probe_sm121_wave3] offline 0.2.3 self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"(7 CUDA libs parser, BF12 TC GEMM ABI v3 0-ULP, MTP shared CERT=2, DeepPromptPacer)"
         )
         return 0
 
@@ -522,7 +522,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "mode": "sm121_silicon_probe_wave3",
-        "version": "0.2.2",
+        "version": "0.2.3",
         "ok": True,
         "device_name": dev_name,
         "compute_capability": list(cap),

@@ -53,13 +53,13 @@ def test_all_recipe_shapes_resolve_with_zero_offline_problems() -> None:
         idx = args.index("--limit-mm-per-prompt")
         assert args[idx + 1] == "{}"
 
-        # Enforce spark_nemochonk 0.2.2 Wave-3 image, plugin activation & lossless env invariants.
-        assert cluster["container"]["image"] == "spark-nemochonk:0.2.2"
+        # Enforce spark_nemochonk 0.2.3 Wave-4 image, plugin activation & lossless env invariants.
+        assert cluster["container"]["image"] == "spark-nemochonk:0.2.3"
         assert (
             cluster["container"]["expected_labels"][
                 "local.spark-nemochonk.spark_nemochonk.version"
             ]
-            == "0.2.2"
+            == "0.2.3"
         )
         assert (
             cluster["container"]["expected_labels"][
@@ -72,6 +72,8 @@ def test_all_recipe_shapes_resolve_with_zero_offline_problems() -> None:
         assert env0["VLLM_HUMMING_BATCH_INVARIANT"] == "1"
         assert env0["VLLM_NEMOCHONK_BF12_TRUNK"] == "1"
         assert env0["VLLM_NEMOCHONK_BF12_VERIFY"] == "1"
+        assert env0["VLLM_NEMOCHONK_BF12_AOT_GEMV"] == "1"
+        assert env0["VLLM_NEMOCHONK_BF12_AOT_GEMV_STREAM_L2"] == "1"
         assert env0["VLLM_NEMOCHONK_BF12_TC_GEMM"] == "1"
         assert env0["VLLM_NEMOCHONK_FUSED_ROCE_WIDERESIDUAL"] == "1"
         assert env0["VLLM_NEMOCHONK_L2_PREFETCH_MAX_TOKENS"] == "16"

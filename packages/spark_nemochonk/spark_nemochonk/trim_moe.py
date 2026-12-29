@@ -467,6 +467,7 @@ def _update_moe_partition_metadata(
             continue
         seen.add(id(obj))
         for attr in (
+            "intermediate_size",
             "intermediate_size_per_partition",
             "intermediate_size_per_partition_unpadded",
         ):

@@ -229,6 +229,11 @@ class L2PrefetchPlan:
         self.nseg = len(valid)
         self.total_bytes = sum(s[2] for s in valid)
         self.names = [f"{n}:{b / 1e6:.1f}MB" for n, _, b in valid]
+        if valid:
+            from .bf12_lossless import register_bf12_l2_prefetched_ptr
+
+            for _, ptr, _ in valid:
+                register_bf12_l2_prefetched_ptr(ptr, prefetched=True)
         if valid and torch is not None:
             flat = [v for _, ptr, nb in valid for v in (ptr, nb)]
             self.segs = torch.tensor(flat, dtype=torch.int64, device=device)

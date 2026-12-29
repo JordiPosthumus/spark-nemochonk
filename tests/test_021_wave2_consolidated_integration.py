@@ -748,8 +748,8 @@ def test_plugin_register_installs_all_wave1_and_wave2_hooks_cleanly(
 def test_full_35_patch_stack_dockerfile_8_libs_and_probe_sm121_wave2_selftest(
     tmp_path: Path,
 ) -> None:
-    """Verify `0.2.2` version, attribution, 8 `.so` Dockerfile Stage 4/5 checks, 35 patches (`--fuzz=0`), `py_compile`, and `probe_sm121_wave2.py --self-test`."""
-    assert spark_nemochonk.__version__ == "0.2.2"
+    """Verify `0.2.3` version, attribution, 8 `.so` Dockerfile Stage 4/5 checks, 35 patches (`--fuzz=0`), `py_compile`, and `probe_sm121_wave2.py --self-test`."""
+    assert spark_nemochonk.__version__ == "0.2.3"
 
     # 1. Upfront attribution & lossless standing invariants:
     readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
@@ -783,10 +783,10 @@ def test_full_35_patch_stack_dockerfile_8_libs_and_probe_sm121_wave2_selftest(
 
     # 2. Verify all 8 `.so` libraries + `probe_sm121_wave2.py` in `docker/Dockerfile`:
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
-    assert "ARG SPARK_NEMOCHONK_VERSION=0.2.2" in dockerfile
+    assert "ARG SPARK_NEMOCHONK_VERSION=0.2.3" in dockerfile
     for expected_so, abi_check in (
         ("/opt/spark-nemochonk/libzskip.so", "zskip.zs_abi_version() == 3"),
-        ("/opt/spark-nemochonk/libbf12_unpack_gemm.so", "bf12ug.bf12ug_abi_version() == 2"),
+        ("/opt/spark-nemochonk/libbf12_unpack_gemm.so", "bf12ug.bf12ug_abi_version() == 3"),
         ("/opt/spark-nemochonk/libcert2_lmhead.so", "cert2.cert2_abi_version() == 2"),
         ("/opt/spark-nemochonk/libl2_prefetch.so", "l2pf.l2pf_abi_version() == 2"),
         ("/opt/spark-nemochonk/libfused_roce_wideresidual.so", "frwr.frwr_abi_version() == 1"),
@@ -912,13 +912,13 @@ def test_full_35_patch_stack_dockerfile_8_libs_and_probe_sm121_wave2_selftest(
         capture_output=True,
         text=True,
     )
-    assert "offline 0.2.2 self-test OK" in proc.stdout
+    assert "offline 0.2.3 self-test OK" in proc.stdout
     doc = json.loads(out_json.read_text(encoding="utf-8"))
     assert doc["ok"] is True
-    assert doc["version"] == "0.2.2"
+    assert doc["version"] == "0.2.3"
     assert len(doc["cuda_so_expected"]) == 7
     assert doc["cuobjdump_parser_7libs"] is True
-    assert doc["host_cpp17_wave2_abis"]["libbf12_unpack_gemm"] == 2
+    assert doc["host_cpp17_wave2_abis"]["libbf12_unpack_gemm"] == 3
     assert doc["host_cpp17_wave2_abis"]["libzskip"] == 3
     assert doc["host_cpp17_wave2_abis"]["gdp_zero_ulp"] is True
     assert doc["direct_pread"]["pretrim_light_shard"]["padded_fill_bytes"] == 0

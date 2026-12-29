@@ -47,6 +47,7 @@
 //     clang++ -x c++ -O2 -std=c++17 -ffp-contract=off -Wall -Wextra -Werror \
 //       -shared -fPIC sm121_gdp.cu -o libsm121_gdp_host.so
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -239,8 +240,61 @@ SGDP_HD void unpack_bf16x8_f32(const uint32_t w[4], float out_f[8]) {
     unpack_u32_to_bf16x2_f32(w[3], out_f[6], out_f[7]);
 }
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+SGDP_DEV float4 ld_stream_state_f4(const float* ptr) {
+    float4 v;
+    asm("ld.global.nc.L1::no_allocate.L2::evict_first.v4.f32 {%0, %1, %2, %3}, [%4];"
+        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+        : "l"(ptr));
+    return v;
+}
+
+SGDP_DEV float ld_stream_state_f1(const float* ptr) {
+    float v;
+    asm("ld.global.nc.L1::no_allocate.L2::evict_first.f32 %0, [%1];"
+        : "=f"(v)
+        : "l"(ptr));
+    return v;
+}
+
+SGDP_DEV void st_stream_state_f4(float* ptr, float x, float y, float z, float w) {
+    asm volatile(
+        "st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+        :
+        : "l"(ptr), "f"(x), "f"(y), "f"(z), "f"(w)
+        : "memory"
+    );
+}
+
+SGDP_DEV void st_stream_state_f1(float* ptr, float x) {
+    asm volatile(
+        "st.global.cs.f32 [%0], %1;"
+        :
+        : "l"(ptr), "f"(x)
+        : "memory"
+    );
+}
+#endif
+
 SGDP_HD void load_state_f32x16(const float* src, float dst[16]) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+        const float4 v0 = ld_stream_state_f4(src + 0);
+        const float4 v1 = ld_stream_state_f4(src + 4);
+        const float4 v2 = ld_stream_state_f4(src + 8);
+        const float4 v3 = ld_stream_state_f4(src + 12);
+        dst[0] = v0.x; dst[1] = v0.y; dst[2] = v0.z; dst[3] = v0.w;
+        dst[4] = v1.x; dst[5] = v1.y; dst[6] = v1.z; dst[7] = v1.w;
+        dst[8] = v2.x; dst[9] = v2.y; dst[10] = v2.z; dst[11] = v2.w;
+        dst[12] = v3.x; dst[13] = v3.y; dst[14] = v3.z; dst[15] = v3.w;
+        return;
+    }
+    SGDP_UNROLL
+    for (int i = 0; i < 16; ++i) {
+        dst[i] = ld_stream_state_f1(src + i);
+    }
+    return;
+#elif defined(__CUDA_ARCH__)
     if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
         const float4 v0 = reinterpret_cast<const float4*>(src)[0];
         const float4 v1 = reinterpret_cast<const float4*>(src)[1];
@@ -252,15 +306,33 @@ SGDP_HD void load_state_f32x16(const float* src, float dst[16]) {
         dst[12] = v3.x; dst[13] = v3.y; dst[14] = v3.z; dst[15] = v3.w;
         return;
     }
-#endif
     SGDP_UNROLL
     for (int i = 0; i < 16; ++i) {
         dst[i] = src[i];
     }
+#else
+    SGDP_UNROLL
+    for (int i = 0; i < 16; ++i) {
+        dst[i] = src[i];
+    }
+#endif
 }
 
 SGDP_HD void store_state_f32x16(float* dst, const float src[16]) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+        st_stream_state_f4(dst + 0,  src[0],  src[1],  src[2],  src[3]);
+        st_stream_state_f4(dst + 4,  src[4],  src[5],  src[6],  src[7]);
+        st_stream_state_f4(dst + 8,  src[8],  src[9],  src[10], src[11]);
+        st_stream_state_f4(dst + 12, src[12], src[13], src[14], src[15]);
+        return;
+    }
+    SGDP_UNROLL
+    for (int i = 0; i < 16; ++i) {
+        st_stream_state_f1(dst + i, src[i]);
+    }
+    return;
+#elif defined(__CUDA_ARCH__)
     if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
         reinterpret_cast<float4*>(dst)[0] = make_float4(src[0], src[1], src[2], src[3]);
         reinterpret_cast<float4*>(dst)[1] = make_float4(src[4], src[5], src[6], src[7]);
@@ -268,11 +340,16 @@ SGDP_HD void store_state_f32x16(float* dst, const float src[16]) {
         reinterpret_cast<float4*>(dst)[3] = make_float4(src[12], src[13], src[14], src[15]);
         return;
     }
-#endif
     SGDP_UNROLL
     for (int i = 0; i < 16; ++i) {
         dst[i] = src[i];
     }
+#else
+    SGDP_UNROLL
+    for (int i = 0; i < 16; ++i) {
+        dst[i] = src[i];
+    }
+#endif
 }
 
 // Map row `r` of MergedColumnParallelLinear `w_decay_beta` ([H_local, H_local*U]) to local head index.
@@ -1504,6 +1581,21 @@ extern "C" int sm121_gdp_prep_launch(
     }
 
 #ifdef __CUDACC__
+#if defined(CUDART_VERSION)
+    static std::atomic<uint32_t> s_gdp_prep_carveout_mask{0u};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const uint32_t dev_bit = 1u << (static_cast<uint32_t>(dev) & 31u);
+    if ((s_gdp_prep_carveout_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
+        (void)cudaFuncSetAttribute(
+            sm121_gdp_prep_kernel,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaGetLastError();
+        s_gdp_prep_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
+    }
+#endif
     sm121_gdp_prep_kernel<<<
         static_cast<unsigned int>(total_ctas),
         static_cast<unsigned int>(kPrepThreads),
@@ -1652,6 +1744,21 @@ extern "C" int sm121_gdp_recurrent_gated_norm_launch(
     }
 
 #ifdef __CUDACC__
+#if defined(CUDART_VERSION)
+    static std::atomic<uint32_t> s_gdp_rec_carveout_mask{0u};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const uint32_t dev_bit = 1u << (static_cast<uint32_t>(dev) & 31u);
+    if ((s_gdp_rec_carveout_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
+        (void)cudaFuncSetAttribute(
+            sm121_gdp_recurrent_gated_norm_kernel,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaGetLastError();
+        s_gdp_rec_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
+    }
+#endif
     const dim3 grid(
         static_cast<unsigned int>(num_seqs),
         static_cast<unsigned int>(local_v_heads),

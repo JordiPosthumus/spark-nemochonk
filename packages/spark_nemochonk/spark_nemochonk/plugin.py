@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 
 def register() -> None:
-    """Install Spark NemoChonk 0.2.2 Wave-1..3 uneven-TP, pretrim_moe, trim_moe, BF12+CSR + AoT TC GEMM (M=17..128) + AoT unpack + BF12ColSkipWeight, CERT=2 (M=1..64) + zero-copy MTP shared CERT=2, Earned DraftDepth, deep-prompt scheduler pacing, chunked prompt_logprobs, SM121 DSA/Indexer, SM121 GDP, fused RoCE WideResidual, L2-prefetch, io_uring/O_DIRECT shard loader, and zero-skip v3 hooks."""
+    """Install Spark NemoChonk 0.2.3 Wave-1..4 uneven-TP, pretrim_moe, trim_moe, BF12+CSR + AoT GEMV (M=1..16, ABI v3) + AoT TC GEMM (M=17..128) + AoT unpack + BF12ColSkipWeight, CERT=2 (M=1..64) + zero-copy MTP shared CERT=2, Earned DraftDepth, deep-prompt scheduler pacing, chunked prompt_logprobs, SM121 DSA/Indexer, SM121 GDP (L2 streaming state + 100% SMEM carveout), fused RoCE WideResidual, L2-prefetch, io_uring/O_DIRECT shard loader, and zero-skip v3 hooks."""
     from . import is_sm120_family
     from .cert2_lmhead import (
         install_cert2_logits_processor_hook,
@@ -58,4 +58,4 @@ def register() -> None:
         from .zero_skip import maybe_install_multi_tp_zero_skip
 
         maybe_install_multi_tp_zero_skip()
-    logger.debug("Registered spark_nemochonk 0.2.2 plugin.")
+    logger.debug("Registered spark_nemochonk 0.2.3 plugin.")

@@ -799,6 +799,7 @@ inline void __syncthreads() {}
 inline void __syncwarp() {}
 inline uint32_t __ballot_sync(uint32_t, bool p) { return p ? 1u : 0u; }
 template <class T> inline T __shfl_up_sync(uint32_t, T v, int) { return v; }
+template <class T> inline T __shfl_down_sync(uint32_t, T v, int) { return v; }
 template <class T> inline T __shfl_xor_sync(uint32_t, T v, int) { return v; }
 template <class T> inline T __shfl_sync(uint32_t, T v, int) { return v; }
 inline int __popc(uint32_t x) { return __builtin_popcount(x); }
@@ -1023,7 +1024,7 @@ def test_wave2a_dockerfile_doctor_and_cluster_recipe_invariants() -> None:
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
     assert "/workspace/spark_nemochonk/spark_nemochonk/csrc/bf12_unpack_gemm.cu" in dockerfile
     assert "/opt/spark-nemochonk/libbf12_unpack_gemm.so" in dockerfile
-    assert "bf12ug.bf12ug_abi_version() == 2" in dockerfile
+    assert "bf12ug.bf12ug_abi_version() == 3" in dockerfile
     assert "zskip.zs_abi_version() == 3" in dockerfile
 
     cluster_doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
