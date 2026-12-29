@@ -19,7 +19,13 @@ weights in place into 12-bit representations plus exact CSR BF16 outliers:
 - **25% Lower Decode Bandwidth & ~2.2 GiB/Rank Lower RAM on TP=3:** Eliminates
   a second copy of the BF16 trunk by replacing `layer.weight` with an empty
   0-byte placeholder after packing (`1.5 Bytes/weight` + CSR).
-- **AoT SM121 Zero-Alloc Fast Prefill Unpack (`libbf12_unpack_gemm.so`):** Large
+- **AoT SM121 `cp.async` SMEM-Staged `BF12+CSR` Tensor-Core GEMM (`M = 17..128`):**
+  Stages `[BM=64, BK=128]` BF16 activations `X` once per `K`-block into bank-conflict-free
+  double-buffered SMEM (`32.0 KiB`) across 4 warps (`warps_per_n = 1`, `0` split-K
+  SMEM reduction barriers, `4x` lower activation traffic than `b12x` `n_groups=4`),
+  streaming `[16, 128]` BF12 weights via `L1::no_allocate.L2::evict_first` into
+  `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` + exact FP32 CSR outliers.
+- **AoT SM121 Zero-Alloc Fast Prefill Unpack (`libbf12_unpack_gemm.so`, ABI v2):** Large
   prompt chunks (`M > VLLM_NEMOCHONK_BF12_MAX_M`) unpack one layer at a time via
   `bf12ug_unpack_csr_to_bf16` directly into a stream-keyed shared BF16 scratch
   buffer (`3.5 B/weight` coalesced traffic, `0` temporary GPU allocations, `0`
@@ -36,6 +42,9 @@ Controls:
   linears (`K >= 512`, `N >= 256`, `N % 16 == 0`, `K % 128 == 0`) in place.
 - `VLLM_NEMOCHONK_BF12_MAX_M=128`: row threshold above which standard `BF12CSRWeight`
   linears unpack into the shared BF16 scratch buffer and call cuBLAS `F.linear`.
+- `VLLM_NEMOCHONK_BF12_TC_GEMM=1` (default `1`): dispatch `17 <= M <= VLLM_NEMOCHONK_BF12_MAX_M`
+  `BF12CSRWeight` linears to AoT SM121 `bf12_tc_gemm_m17_128` (`ABI v2`), keeping
+  `M <= 16` on 24-warp `b12x.bf12_csr_gemv` and `M > 128` on `bf12_unpack_to_bf16` + cuBLAS.
 - `VLLM_NEMOCHONK_BF12_FAST_UNPACK=1` (default `1`): use AoT `libbf12_unpack_gemm.so`
   for zero-alloc, zero-H2D-sync `BF12CSRWeight` unpacking (clean fallback if absent).
 - `VLLM_NEMOCHONK_BF12_W2_ZEROSKIP=1` (default `1`): pack `ClampedReLU2FeedForward.w2`
@@ -109,6 +118,14 @@ def is_bf12_fast_unpack_enabled() -> bool:
     return os.environ.get("VLLM_NEMOCHONK_BF12_FAST_UNPACK", "1") == "1"
 
 
+def is_bf12_tc_gemm_enabled() -> bool:
+    return os.environ.get("VLLM_NEMOCHONK_BF12_TC_GEMM", "1") == "1"
+
+
+def bf12_tc_gemm_min_m() -> int:
+    return int(os.environ.get("VLLM_NEMOCHONK_BF12_TC_MIN_M", "17"))
+
+
 def is_bf12_w2_zeroskip_enabled() -> bool:
     return os.environ.get("VLLM_NEMOCHONK_BF12_W2_ZEROSKIP", "1") == "1"
 
@@ -125,7 +142,7 @@ def bf12_unpack_gemm_lib_path() -> str:
 
 
 def load_bf12_unpack_gemm_lib() -> ctypes.CDLL | None:
-    """Load `/opt/spark-nemochonk/libbf12_unpack_gemm.so` (`ABI v1`), returning None if absent."""
+    """Load `/opt/spark-nemochonk/libbf12_unpack_gemm.so` (`ABI v2`), returning None if absent."""
     global _BF12UG_LIB, _BF12UG_LIB_PATH_LOADED
     path = bf12_unpack_gemm_lib_path()
     if _BF12UG_LIB_PATH_LOADED == path:
@@ -143,7 +160,7 @@ def load_bf12_unpack_gemm_lib() -> ctypes.CDLL | None:
 
         lib.bf12ug_abi_version.argtypes = []
         lib.bf12ug_abi_version.restype = ci
-        if int(lib.bf12ug_abi_version()) != 1:
+        if int(lib.bf12ug_abi_version()) != 2:
             logger.warning("[bf12_lossless] ABI mismatch in %s", path)
             return None
 
@@ -165,6 +182,12 @@ def load_bf12_unpack_gemm_lib() -> ctypes.CDLL | None:
             ci, ci, ci, ci, u32, u32, u32, u32, ci, cf, vp,
         ]
         lib.bf12ug_colskip_gemv.restype = ci
+
+        lib.bf12ug_tc_gemm_m17_128.argtypes = [
+            vp, vp, vp, vp, vp, vp, vp,
+            ci, ci, ci, ci, u32, u32, u32, u32, vp,
+        ]
+        lib.bf12ug_tc_gemm_m17_128.restype = ci
 
         _BF12UG_LIB = lib
         return lib
@@ -426,6 +449,77 @@ def fast_unpack_bf12_csr_weight(
     if err != 0:
         raise RuntimeError(f"bf12ug_unpack_csr_to_bf16 failed with code {err}")
     return out
+
+
+def apply_bf12_tc_gemm_m17_128(
+    packed: Any,
+    x_in: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    lut_u32: tuple[int, int, int, int] | None = None,
+    out: torch.Tensor | None = None,
+    out_f32: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Execute AoT SM121 `cp.async` SMEM-staged `BF12+CSR` Tensor-Core GEMM (`0-ULP`, `ABI v2`)."""
+    if not is_bf12_tc_gemm_enabled():
+        return None
+    lib = load_bf12_unpack_gemm_lib()
+    if lib is None:
+        return None
+    if x_in.dtype != torch.bfloat16:
+        raise RuntimeError(f"bf12_tc_gemm_m17_128 expects bfloat16 activations, got {x_in.dtype}")
+    if x_in.device != packed.packed_dense.device:
+        raise RuntimeError(
+            f"activation device {x_in.device} != weight device {packed.packed_dense.device}"
+        )
+
+    orig_prefix = x_in.shape[:-1]
+    flat = x_in.reshape(-1, x_in.shape[-1])
+    if not flat.is_contiguous():
+        flat = flat.contiguous()
+    m = int(flat.shape[0])
+    n = int(packed.out_features)
+    k = int(packed.in_features)
+    if int(flat.shape[1]) != k:
+        raise ValueError(f"activation K={flat.shape[1]} != BF12CSRWeight K={k}")
+    if out is None:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=flat.device)
+    if m == 0:
+        return out.reshape(*orig_prefix, n)
+
+    if lut_u32 is None:
+        lut_u32 = getattr(packed, "lut_u32", None) or pack_exp_lut_u32(packed.exp_lut)
+    bias_contig = (
+        bias.contiguous()
+        if isinstance(bias, torch.Tensor) and bias.dtype == torch.bfloat16
+        else None
+    )
+    nnz = int(packed.csr_col_val.numel())
+    err = int(
+        lib.bf12ug_tc_gemm_m17_128(
+            ctypes.c_void_p(flat.data_ptr()),
+            ctypes.c_void_p(packed.packed_dense.data_ptr()),
+            ctypes.c_void_p(packed.csr_row_ptr.data_ptr()),
+            ctypes.c_void_p(packed.csr_col_val.data_ptr() if nnz > 0 else 0),
+            ctypes.c_void_p(bias_contig.data_ptr() if bias_contig is not None else 0),
+            ctypes.c_void_p(out.data_ptr()),
+            ctypes.c_void_p(out_f32.data_ptr() if out_f32 is not None else 0),
+            m,
+            n,
+            k,
+            nnz,
+            int(lut_u32[0]) & 0xFFFFFFFF,
+            int(lut_u32[1]) & 0xFFFFFFFF,
+            int(lut_u32[2]) & 0xFFFFFFFF,
+            int(lut_u32[3]) & 0xFFFFFFFF,
+            ctypes.c_void_p(_stream_handle(flat.device)),
+        )
+    )
+    if err != 0:
+        raise RuntimeError(f"bf12ug_tc_gemm_m17_128 failed with code {err}")
+    if bias is not None and bias_contig is None:
+        out = out + bias
+    return out.reshape(*orig_prefix, n)
 
 
 def fast_unpack_bf12_colskip_weight(
@@ -774,9 +868,18 @@ def apply_bf12_linear_if_packed(
     if _PENDING_BF12_SPECS and not torch.cuda.is_current_stream_capturing():
         flush_pending_bf12_compiles()
 
+    max_m = bf12_max_gemv_rows()
+    if bf12_tc_gemm_min_m() <= m <= max_m:
+        lut_u32 = getattr(layer, "_bf12_lut_u32", None)
+        tc_out = apply_bf12_tc_gemm_m17_128(
+            packed, flat, bias=bias, lut_u32=lut_u32
+        )
+        if tc_out is not None:
+            return tc_out.reshape(*orig_prefix, n)
+
     from b12x.gemm import bf12_csr_gemv as bf12
 
-    if m <= bf12_max_gemv_rows() or torch.cuda.is_current_stream_capturing():
+    if m <= max_m or torch.cuda.is_current_stream_capturing():
         out = bf12.bf12_csr_gemv(
             flat,
             packed,
@@ -945,8 +1048,10 @@ __all__ = [
     "BF12_OUTLIER_CODE",
     "apply_bf12_colskip_w2",
     "apply_bf12_linear_if_packed",
+    "apply_bf12_tc_gemm_m17_128",
     "apply_registered_clamped_relu2_w2",
     "bf12_max_gemv_rows",
+    "bf12_tc_gemm_min_m",
     "bf12_unpack_gemm_lib_path",
     "bf12_w2_zeroskip_max_m",
     "fast_unpack_bf12_colskip_weight",
@@ -954,6 +1059,7 @@ __all__ = [
     "flush_pending_bf12_compiles",
     "install_bf12_trunk_hooks",
     "is_bf12_fast_unpack_enabled",
+    "is_bf12_tc_gemm_enabled",
     "is_bf12_trunk_enabled",
     "is_bf12_verify_enabled",
     "is_bf12_w2_zeroskip_enabled",

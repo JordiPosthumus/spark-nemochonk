@@ -31,8 +31,10 @@
 //   * `5 <= M <= 64`: AoT SM121 Tensor-Core INT8 MMA kernel
 //     (`cert2_screen_tc_s8_kernel<BM, BN>` using
 //     `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` across
-//     `<BM=16, BN=128>`, `<BM=32, BN=64>`, and `<BM=64, BN=64>` with `BK=128`
-//     2-stage `cp.async.cg.shared.global` pipelining and bank-conflict-free 36-word
+//     `<BM=16, BN=64>` (24.9 KiB/CTA -> 3 CTAs/SM), `<BM=32, BN=64>` (30.1 KiB/CTA ->
+//     3 CTAs/SM), and `<BM=64, BN=64>` (39.5 KiB/CTA -> 2 CTAs/SM) with 100% SMEM
+//     carveout (`cudaFuncAttributePreferredSharedMemoryCarveout = 100`), `BK=128`
+//     2-stage `cp.async.cg.shared.global` pipelining, and bank-conflict-free 36-word
 //     shared-memory strides), streaming `q_w` `[N_shard, 5632]` from DRAM strictly
 //     ONCE for all `M` rows simultaneously.
 //   * Per-row Greedy (`T <= 0`), `min_p > 0` (`T > 0, min_p > 0`), and Philox4x32-10
@@ -42,6 +44,7 @@
 //   nvcc -O3 -arch=sm_121 -std=c++17 -shared -Xcompiler -fPIC -cudart shared \
 //     cert2_lmhead.cu -o /opt/spark-nemochonk/libcert2_lmhead.so
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cuda_bf16.h>
@@ -1562,15 +1565,60 @@ int launch_cert2_quant_act_and_screen_impl(
             }
         }
     } else if (M <= 16) {
-        // `5 <= M <= 16`: SM121 Tensor-Core `m16n8k32` `s8` (`BM=16, BN=128, BK=128`).
-        const int n_tiles = (N_valid + 127) / 128;
-        cert2_screen_tc_s8_kernel<16, 128><<<dim3(n_tiles, 1), 256, 0, st>>>(
+        // On SM121 (GB10), default L1/SMEM carveout caps static SMEM to 48 KiB/SM (1 CTA/SM).
+        // Requesting 100% SMEM carveout once per device unlocks 99 KiB/SM so `<16, 64>` (24.9 KiB)
+        // and `<32, 64>` (30.1 KiB) schedule 3 CTAs/SM (24 warps/SM) and `<64, 64>` (39.5 KiB)
+        // schedules 2 CTAs/SM (16 warps/SM).
+        static std::atomic<uint32_t> s_tc_carveout_mask{0u};
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const uint32_t dev_bit = 1u << (static_cast<uint32_t>(dev) & 31u);
+        if ((s_tc_carveout_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
+            (void)cudaFuncSetAttribute(
+                cert2_screen_tc_s8_kernel<16, 64>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaFuncSetAttribute(
+                cert2_screen_tc_s8_kernel<32, 64>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaFuncSetAttribute(
+                cert2_screen_tc_s8_kernel<64, 64>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaGetLastError();
+            s_tc_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
+        }
+        // `5 <= M <= 16`: SM121 Tensor-Core `m16n8k32` `s8` (`BM=16, BN=64, BK=128`, 24.9 KiB/CTA -> 3 CTAs/SM).
+        const int n_tiles = (N_valid + 63) / 64;
+        cert2_screen_tc_s8_kernel<16, 64><<<dim3(n_tiles, 1), 256, 0, st>>>(
             q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
             row_mode_buf, row_temp_buf, row_word_seed_buf,
             ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start
         );
     } else if (M <= 32) {
-        // `17 <= M <= 32`: SM121 Tensor-Core `m16n8k32` `s8` (`BM=32, BN=64, BK=128`).
+        static std::atomic<uint32_t> s_tc32_carveout_mask{0u};
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const uint32_t dev_bit = 1u << (static_cast<uint32_t>(dev) & 31u);
+        if ((s_tc32_carveout_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
+            (void)cudaFuncSetAttribute(
+                cert2_screen_tc_s8_kernel<32, 64>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaFuncSetAttribute(
+                cert2_screen_tc_s8_kernel<64, 64>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaGetLastError();
+            s_tc32_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
+        }
+        // `17 <= M <= 32`: SM121 Tensor-Core `m16n8k32` `s8` (`BM=32, BN=64, BK=128`, 30.1 KiB/CTA -> 3 CTAs/SM).
         const int n_tiles = (N_valid + 63) / 64;
         cert2_screen_tc_s8_kernel<32, 64><<<dim3(n_tiles, 1), 256, 0, st>>>(
             q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
@@ -1578,8 +1626,21 @@ int launch_cert2_quant_act_and_screen_impl(
             ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start
         );
     } else {
+        static std::atomic<uint32_t> s_tc64_carveout_mask{0u};
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const uint32_t dev_bit = 1u << (static_cast<uint32_t>(dev) & 31u);
+        if ((s_tc64_carveout_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
+            (void)cudaFuncSetAttribute(
+                cert2_screen_tc_s8_kernel<64, 64>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaGetLastError();
+            s_tc64_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
+        }
         // `33 <= M <= 64` (and safe grid-Y generalization above 64):
-        // SM121 Tensor-Core `m16n8k32` `s8` (`BM=64, BN=64, BK=128`).
+        // SM121 Tensor-Core `m16n8k32` `s8` (`BM=64, BN=64, BK=128`, 39.5 KiB/CTA -> 2 CTAs/SM).
         const int n_tiles = (N_valid + 63) / 64;
         const int m_tiles = (M + 63) / 64;
         cert2_screen_tc_s8_kernel<64, 64><<<dim3(n_tiles, m_tiles), 256, 0, st>>>(

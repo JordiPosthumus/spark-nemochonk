@@ -82,7 +82,7 @@ def is_cert2_lmhead_enabled() -> bool:
 
 
 def is_mtp_shared_cert2_enabled() -> bool:
-    return os.environ.get("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "0") == "1"
+    return os.environ.get("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "1") == "1"
 
 
 def is_free_bf16_lmhead_enabled() -> bool:
@@ -877,26 +877,108 @@ def install_cert2_logits_processor_hook() -> bool:
     return True
 
 
-def install_mtp_shared_cert2_hook() -> bool:
-    """Allow `VLLM_NEMOCHONK_MTP_SHARED_CERT2=1` to share target `BF12+CSR + CERT=2` `lm_head` zero-copy."""
-    global _MTP_SHARED_CERT2_HOOK_INSTALLED
-    if _MTP_SHARED_CERT2_HOOK_INSTALLED:
-        return True
-    try:
-        from vllm.v1.worker.gpu.spec_decode.eagle import speculator as eagle_spec
-    except ImportError:
-        return False
+def _install_speculator_cg_replay_wrappers(spec: Any, ar_mod: Any) -> None:
+    """Attach eager post-replay `CERT=2` `sample_draft` hooks to `SpeculatorCudaGraphManager`."""
+    pf_mgr = getattr(spec, "prefill_cudagraph_manager", None)
+    if pf_mgr is not None and hasattr(pf_mgr, "run_fullgraph") and not getattr(
+        pf_mgr.run_fullgraph, "_spark_nemochonk_shared_cert2_cg", False
+    ):
+        orig_pf_run = pf_mgr.run_fullgraph
 
-    spec_cls = getattr(eagle_spec, "EagleSpeculator", None)
-    if spec_cls is None:
-        return False
+        def wrapped_pf_run_fullgraph(desc: Any, *a: Any, **kw: Any) -> Any:
+            out = orig_pf_run(desc, *a, **kw)
+            if getattr(spec, "_nemochonk_backbone_only_cg", False) and not getattr(
+                spec, "_nemochonk_in_cg_capture", False
+            ):
+                n_r = int(
+                    getattr(spec, "_nemochonk_active_num_reqs", 0)
+                    or getattr(desc, "num_reqs", 0)
+                    or 0
+                )
+                if n_r > 0:
+                    spec.draft_tokens[:n_r, 0] = spec.sample_draft(
+                        spec._nemochonk_sample_hs[:n_r],
+                        spec.sample_src_positions[:n_r],
+                        spec.idx_mapping[:n_r],
+                        spec.temperature,
+                        spec.seeds,
+                        spec.current_draft_step,
+                        spec.draft_logits,
+                    )
+            return out
 
+        wrapped_pf_run_fullgraph._spark_nemochonk_shared_cert2_cg = True  # type: ignore[attr-defined]
+        pf_mgr.run_fullgraph = wrapped_pf_run_fullgraph
+
+    dec_mgr = getattr(spec, "decode_cudagraph_manager", None)
+    update_fn = getattr(ar_mod, "update_draft_inputs", None) if ar_mod is not None else None
+    if dec_mgr is not None and hasattr(dec_mgr, "run_fullgraph") and not getattr(
+        dec_mgr.run_fullgraph, "_spark_nemochonk_shared_cert2_cg", False
+    ):
+        orig_dec_run = dec_mgr.run_fullgraph
+
+        def wrapped_dec_run_fullgraph(desc: Any, *a: Any, **kw: Any) -> Any:
+            out = orig_dec_run(desc, *a, **kw)
+            if getattr(spec, "_nemochonk_backbone_only_cg", False) and not getattr(
+                spec, "_nemochonk_in_cg_capture", False
+            ):
+                n_r = int(
+                    getattr(spec, "_nemochonk_active_num_reqs", 0)
+                    or getattr(desc, "num_reqs", 0)
+                    or 0
+                )
+                if n_r > 0:
+                    fb_hs = (
+                        spec._nemochonk_sample_hs[:n_r]
+                        if getattr(spec, "_nemochonk_feedback_aliases_sample", True)
+                        else spec._nemochonk_feedback_hs[:n_r]
+                    )
+                    dtoks = spec.sample_draft(
+                        spec._nemochonk_sample_hs[:n_r],
+                        spec.sample_src_positions[:n_r],
+                        spec.idx_mapping[:n_r],
+                        spec.temperature,
+                        spec.seeds,
+                        spec.current_draft_step,
+                        spec.draft_logits,
+                    )
+                    if update_fn is not None:
+                        update_fn(
+                            dtoks,
+                            spec.current_draft_step,
+                            fb_hs,
+                            spec.draft_tokens,
+                            spec.hidden_states,
+                            spec.input_buffers,
+                            spec.sample_src_positions,
+                            n_r,
+                            spec.max_model_len,
+                            spec.num_speculative_steps,
+                            advance_draft_positions=spec.advance_draft_positions,
+                        )
+            return out
+
+        wrapped_dec_run_fullgraph._spark_nemochonk_shared_cert2_cg = True  # type: ignore[attr-defined]
+        dec_mgr.run_fullgraph = wrapped_dec_run_fullgraph
+
+
+def _hook_speculator_load(spec_cls: Any) -> None:
     orig_load = getattr(spec_cls, "load_model", None)
-    if orig_load is not None and not getattr(orig_load, "_spark_nemochonk_shared_cert2", False):
+    if orig_load is None or getattr(orig_load, "_spark_nemochonk_shared_cert2", False):
+        return
+    own_load = "load_model" in spec_cls.__dict__
 
-        def wrapped_load_model(self: Any, *args: Any, **kwargs: Any) -> Any:
-            if is_mtp_shared_cert2_enabled():
-                scfg = getattr(self, "speculative_config", None)
+    def _call_base_load(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if own_load:
+            return orig_load(self, *args, **kwargs)
+        return super(spec_cls, self).load_model(*args, **kwargs)
+
+    def wrapped_load_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if is_mtp_shared_cert2_enabled():
+            for scfg in (
+                getattr(self, "speculative_config", None),
+                getattr(getattr(self, "vllm_config", None), "speculative_config", None),
+            ):
                 if scfg is not None and getattr(scfg, "draft_lm_head_quantization", None) is not None:
                     logger.info(
                         "VLLM_NEMOCHONK_MTP_SHARED_CERT2=1: clearing draft_lm_head_quantization (%r -> None) "
@@ -904,38 +986,336 @@ def install_mtp_shared_cert2_hook() -> bool:
                         scfg.draft_lm_head_quantization,
                     )
                     scfg.draft_lm_head_quantization = None
-            return orig_load(self, *args, **kwargs)
+        res = _call_base_load(self, *args, **kwargs)
+        if is_mtp_shared_cert2_enabled() and torch is not None and torch.cuda.is_available():
+            with contextlib.suppress(Exception):
+                torch.cuda.empty_cache()
+        return res
 
-        wrapped_load_model._spark_nemochonk_shared_cert2 = True  # type: ignore[attr-defined]
-        spec_cls.load_model = wrapped_load_model
+    wrapped_load_model._spark_nemochonk_shared_cert2 = True  # type: ignore[attr-defined]
+    spec_cls.load_model = wrapped_load_model
 
+
+def _hook_speculator_propose(spec_cls: Any) -> None:
     orig_spec_propose = getattr(spec_cls, "propose", None)
-    if orig_spec_propose is not None and not getattr(
+    if orig_spec_propose is None or getattr(
         orig_spec_propose, "_spark_nemochonk_shared_cert2_propose", False
     ):
-        own_propose = "propose" in spec_cls.__dict__
+        return
+    own_propose = "propose" in spec_cls.__dict__
 
-        def _call_base_propose(self: Any, *args: Any, **kwargs: Any) -> Any:
-            if own_propose:
-                return orig_spec_propose(self, *args, **kwargs)
-            return super(spec_cls, self).propose(*args, **kwargs)
+    def _call_base_propose(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if own_propose:
+            return orig_spec_propose(self, *args, **kwargs)
+        return super(spec_cls, self).propose(*args, **kwargs)
 
-        def wrapped_spec_propose(self: Any, *args: Any, **kwargs: Any) -> Any:
-            draft_ctx = getattr(self, "_nemochonk_draft_cert2_ctx", None)
-            self._nemochonk_draft_cert2_ctx = None
-            dummy_run = bool(kwargs.get("dummy_run", False))
-            if len(args) >= 12:
-                dummy_run = dummy_run or bool(args[11])
-            if draft_ctx is None or dummy_run or not is_mtp_shared_cert2_enabled():
-                return _call_base_propose(self, *args, **kwargs)
-            tok = _ACTIVE_CERT2_CTX.set(draft_ctx)
-            try:
-                return _call_base_propose(self, *args, **kwargs)
-            finally:
-                _ACTIVE_CERT2_CTX.reset(tok)
+    def wrapped_spec_propose(self: Any, *args: Any, **kwargs: Any) -> Any:
+        input_batch = args[0] if args else kwargs.get("input_batch")
+        self._nemochonk_active_num_reqs = int(getattr(input_batch, "num_reqs", 0) or 0)
+        draft_ctx = getattr(self, "_nemochonk_draft_cert2_ctx", None)
+        if draft_ctx is None and _ACTIVE_CERT2_CTX.get() is not None:
+            return _call_base_propose(self, *args, **kwargs)
+        all_greedy = bool(getattr(self, "_nemochonk_draft_all_greedy_pending", False))
+        self._nemochonk_draft_cert2_ctx = None
+        self._nemochonk_draft_all_greedy_pending = False
+        dummy_run = bool(kwargs.get("dummy_run", False)) or bool(
+            kwargs.get("is_profile", False)
+        )
+        if len(args) >= 13:
+            dummy_run = dummy_run or bool(args[12])
+        if len(args) >= 16:
+            dummy_run = dummy_run or bool(args[15])
+        if draft_ctx is None or dummy_run or not is_mtp_shared_cert2_enabled():
+            self._nemochonk_draft_all_greedy = False
+            return _call_base_propose(self, *args, **kwargs)
+        self._nemochonk_draft_all_greedy = all_greedy
+        tok = _ACTIVE_CERT2_CTX.set(draft_ctx)
+        try:
+            return _call_base_propose(self, *args, **kwargs)
+        finally:
+            self._nemochonk_draft_all_greedy = False
+            _ACTIVE_CERT2_CTX.reset(tok)
 
-        wrapped_spec_propose._spark_nemochonk_shared_cert2_propose = True  # type: ignore[attr-defined]
-        spec_cls.propose = wrapped_spec_propose
+    wrapped_spec_propose._spark_nemochonk_shared_cert2_propose = True  # type: ignore[attr-defined]
+    spec_cls.propose = wrapped_spec_propose
+
+
+def _hook_speculator_load_and_propose(spec_cls: Any) -> None:
+    _hook_speculator_load(spec_cls)
+    _hook_speculator_propose(spec_cls)
+
+
+def install_mtp_shared_cert2_hook() -> bool:
+    """Allow `VLLM_NEMOCHONK_MTP_SHARED_CERT2=1` to share target `BF12+CSR + CERT=2` `lm_head` zero-copy.
+
+    Hooks `DraftModelSpeculator` (`sample_draft` greedy `get_top_tokens` -> `cert2_packet_argmax`),
+    `AutoRegressiveSpeculator` (covering both `MTPSpeculator` for `method='mtp'` and
+    `EagleSpeculator` for `method='eagle'`, splitting `_run_model` FULL CUDA graphs from
+    eager `CERT=2` `sample_draft`), and standalone `EagleSpeculator` / `MTPSpeculator` classes.
+    """
+    global _MTP_SHARED_CERT2_HOOK_INSTALLED
+    if _MTP_SHARED_CERT2_HOOK_INSTALLED:
+        return True
+
+    draft_base_cls = None
+    ar_mod = None
+    ar_cls = None
+    eagle_cls = None
+    mtp_cls = None
+
+    with contextlib.suppress(ImportError):
+        from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_mod
+
+        draft_base_cls = getattr(base_spec_mod, "DraftModelSpeculator", None)
+
+    with contextlib.suppress(ImportError):
+        from vllm.v1.worker.gpu.spec_decode.autoregressive import speculator as _ar_mod
+
+        ar_mod = _ar_mod
+        ar_cls = getattr(_ar_mod, "AutoRegressiveSpeculator", None)
+
+    with contextlib.suppress(ImportError):
+        from vllm.v1.worker.gpu.spec_decode.eagle import speculator as eagle_spec
+
+        eagle_cls = getattr(eagle_spec, "EagleSpeculator", None)
+
+    with contextlib.suppress(ImportError):
+        from vllm.v1.worker.gpu.spec_decode.mtp import speculator as mtp_spec
+
+        mtp_cls = getattr(mtp_spec, "MTPSpeculator", None)
+
+    if ar_cls is None and eagle_cls is None and mtp_cls is None and draft_base_cls is None:
+        return False
+
+    # 1. Greedy (`T=0`) fast path in `sample_draft`: dispatch directly to `model.get_top_tokens`
+    # (`cert2_packet_argmax`), bypassing `[M, 262144]` `-inf` scatter & `draft_logits` write!
+    sample_target_cls = draft_base_cls or ar_cls or eagle_cls or mtp_cls
+    orig_sample_draft = (
+        getattr(sample_target_cls, "sample_draft", None)
+        if sample_target_cls is not None
+        else None
+    )
+    if orig_sample_draft is not None and not getattr(
+        orig_sample_draft, "_spark_nemochonk_shared_cert2_sample", False
+    ):
+
+        def wrapped_sample_draft(
+            self: Any,
+            hidden_states: Any,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            if (
+                is_mtp_shared_cert2_enabled()
+                and bool(getattr(self, "_nemochonk_draft_all_greedy", False))
+                and getattr(self, "acceptance_estimator", None) is None
+                and getattr(self, "draft_watermarker", None) is None
+                and hasattr(getattr(self, "model", None), "get_top_tokens")
+            ):
+                return self.model.get_top_tokens(hidden_states)
+            return orig_sample_draft(self, hidden_states, *args, **kwargs)
+
+        wrapped_sample_draft._spark_nemochonk_shared_cert2_sample = True  # type: ignore[attr-defined]
+        sample_target_cls.sample_draft = wrapped_sample_draft
+
+    # 2. Backbone-only FULL CUDA-graph capture on `AutoRegressiveSpeculator` so `CERT=2`
+    # (`~0.35 ms` `85 MiB` screen) and `EOS early draft stop` execute eagerly on every MTP step
+    # instead of baking an unscreened 262,144-vocab `bf12_csr_gemv` + `4.2 MiB` `all_gather` into graphs:
+    if ar_cls is not None:
+        _hook_speculator_load_and_propose(ar_cls)
+
+        orig_cfg_fused = getattr(ar_cls, "_configure_fused_multi_step_decode", None)
+        if orig_cfg_fused is not None and not getattr(
+            orig_cfg_fused, "_spark_nemochonk_shared_cert2_cg", False
+        ):
+
+            def wrapped_cfg_fused(self: Any, *args: Any, **kwargs: Any) -> Any:
+                res = orig_cfg_fused(self, *args, **kwargs)
+                if is_mtp_shared_cert2_enabled():
+                    self.use_fused_multi_step_decode = False
+                return res
+
+            wrapped_cfg_fused._spark_nemochonk_shared_cert2_cg = True  # type: ignore[attr-defined]
+            ar_cls._configure_fused_multi_step_decode = wrapped_cfg_fused
+
+        orig_prefill = getattr(ar_cls, "_prefill", None)
+        if orig_prefill is not None and not getattr(
+            orig_prefill, "_spark_nemochonk_shared_cert2_cg", False
+        ):
+
+            def wrapped_prefill(
+                self: Any,
+                num_reqs: int,
+                num_tokens: int,
+                attn_metadata: Any,
+                slot_mappings: Any,
+                num_tokens_across_dp: Any = None,
+                cudagraph_runtime_mode: Any = None,
+                mm_inputs: Any = None,
+            ) -> Any:
+                if not getattr(self, "_nemochonk_in_cg_capture", False):
+                    if cudagraph_runtime_mode is None:
+                        return orig_prefill(
+                            self,
+                            num_reqs,
+                            num_tokens,
+                            attn_metadata,
+                            slot_mappings,
+                            num_tokens_across_dp=num_tokens_across_dp,
+                            mm_inputs=mm_inputs,
+                        )
+                    return orig_prefill(
+                        self,
+                        num_reqs,
+                        num_tokens,
+                        attn_metadata,
+                        slot_mappings,
+                        num_tokens_across_dp=num_tokens_across_dp,
+                        cudagraph_runtime_mode=cudagraph_runtime_mode,
+                        mm_inputs=mm_inputs,
+                    )
+
+                last_token_indices = self.last_token_indices[:num_reqs]
+                positions = self.input_buffers.positions[last_token_indices]
+                sample_src_positions = positions + 1
+                last_hidden_states, hidden_states = self._run_model(
+                    num_tokens,
+                    attn_metadata,
+                    slot_mappings,
+                    num_tokens_across_dp=num_tokens_across_dp,
+                    cudagraph_runtime_mode=cudagraph_runtime_mode,
+                    mm_inputs=mm_inputs,
+                )
+                if getattr(self, "pcp_manager", None) is not None:
+                    last_hidden_states, hidden_states = (
+                        self.pcp_manager.restore_draft_prefill(
+                            last_hidden_states, hidden_states
+                        )
+                    )
+                sample_hs = last_hidden_states[last_token_indices]
+                self._nemochonk_sample_hs[:num_reqs].copy_(sample_hs)
+                if last_hidden_states is hidden_states:
+                    self.hidden_states[:num_reqs].copy_(sample_hs)
+                else:
+                    self.hidden_states[:num_reqs].copy_(
+                        hidden_states[last_token_indices]
+                    )
+                self.input_buffers.positions[:num_reqs].copy_(positions)
+                self.sample_src_positions[:num_reqs].copy_(sample_src_positions)
+                return None
+
+            wrapped_prefill._spark_nemochonk_shared_cert2_cg = True  # type: ignore[attr-defined]
+            ar_cls._prefill = wrapped_prefill
+
+        orig_gen_draft = getattr(ar_cls, "_generate_draft", None)
+        if orig_gen_draft is not None and not getattr(
+            orig_gen_draft, "_spark_nemochonk_shared_cert2_cg", False
+        ):
+
+            def wrapped_generate_draft(
+                self: Any,
+                num_reqs: int,
+                num_tokens_padded: int,
+                attn_metadata: Any,
+                slot_mappings: Any,
+                num_tokens_across_dp: Any = None,
+                cudagraph_runtime_mode: Any = None,
+            ) -> Any:
+                if not getattr(self, "_nemochonk_in_cg_capture", False):
+                    if cudagraph_runtime_mode is None:
+                        return orig_gen_draft(
+                            self,
+                            num_reqs,
+                            num_tokens_padded,
+                            attn_metadata,
+                            slot_mappings,
+                            num_tokens_across_dp,
+                        )
+                    return orig_gen_draft(
+                        self,
+                        num_reqs,
+                        num_tokens_padded,
+                        attn_metadata,
+                        slot_mappings,
+                        num_tokens_across_dp,
+                        cudagraph_runtime_mode,
+                    )
+
+                self._prepare_eplb_forward(num_reqs)
+                last_hidden_states, hidden_states = self._run_model(
+                    num_tokens_padded,
+                    attn_metadata,
+                    slot_mappings,
+                    num_tokens_across_dp,
+                    cudagraph_runtime_mode,
+                )
+                self._nemochonk_sample_hs[:num_reqs].copy_(
+                    last_hidden_states[:num_reqs]
+                )
+                if last_hidden_states is hidden_states:
+                    self._nemochonk_feedback_aliases_sample = True
+                else:
+                    self._nemochonk_feedback_aliases_sample = False
+                    self._nemochonk_feedback_hs[:num_reqs].copy_(
+                        hidden_states[:num_reqs]
+                    )
+                return None
+
+            wrapped_generate_draft._spark_nemochonk_shared_cert2_cg = True  # type: ignore[attr-defined]
+            ar_cls._generate_draft = wrapped_generate_draft
+
+        orig_capture = getattr(ar_cls, "capture", None)
+        if orig_capture is not None and not getattr(
+            orig_capture, "_spark_nemochonk_shared_cert2_cg", False
+        ):
+
+            def wrapped_capture(self: Any, *args: Any, **kwargs: Any) -> Any:
+                if not is_mtp_shared_cert2_enabled() or torch is None:
+                    self._nemochonk_backbone_only_cg = False
+                    return orig_capture(self, *args, **kwargs)
+                max_r = int(getattr(self, "max_num_reqs", 0) or 0)
+                h_sz = int(getattr(self, "hidden_size", 0) or 0)
+                dev = getattr(self, "device", None)
+                dt = getattr(self, "dtype", torch.bfloat16)
+                if max_r <= 0 or h_sz <= 0 or dev is None:
+                    self._nemochonk_backbone_only_cg = False
+                    return orig_capture(self, *args, **kwargs)
+
+                self._nemochonk_sample_hs = torch.zeros(
+                    (max_r, h_sz), dtype=dt, device=dev
+                )
+                self._nemochonk_feedback_hs = torch.zeros(
+                    (max_r, h_sz), dtype=dt, device=dev
+                )
+                self._nemochonk_feedback_aliases_sample = True
+                self._nemochonk_backbone_only_cg = True
+                self._nemochonk_in_cg_capture = True
+                try:
+                    res = orig_capture(self, *args, **kwargs)
+                finally:
+                    self._nemochonk_in_cg_capture = False
+                _install_speculator_cg_replay_wrappers(self, ar_mod)
+                return res
+
+            wrapped_capture._spark_nemochonk_shared_cert2_cg = True  # type: ignore[attr-defined]
+            ar_cls.capture = wrapped_capture
+
+    # 3. Also hook `DraftModelSpeculator` (`load_model`) and `EagleSpeculator` / `MTPSpeculator`
+    # whenever subclasses override `load_model` or `propose` (or are mocked as standalone classes):
+    if draft_base_cls is not None:
+        _hook_speculator_load(draft_base_cls)
+    for sub_cls in (eagle_cls, mtp_cls):
+        if sub_cls is None:
+            continue
+        _hook_speculator_load(sub_cls)
+        if (
+            ar_cls is None
+            or not isinstance(sub_cls, type)
+            or not isinstance(ar_cls, type)
+            or not issubclass(sub_cls, ar_cls)
+            or "propose" in sub_cls.__dict__
+        ):
+            _hook_speculator_propose(sub_cls)
 
     _MTP_SHARED_CERT2_HOOK_INSTALLED = True
     return True
@@ -1105,6 +1485,7 @@ def install_cert2_runner_sample_hook() -> bool:
                 self._nemochonk_draft_cert2_ctx = None
                 if spec is not None:
                     spec._nemochonk_draft_cert2_ctx = None
+                    spec._nemochonk_draft_all_greedy_pending = False
                 return orig_sample(self, hidden_states, input_batch, grammar_output, *args, **kwargs)
 
             num_logit_rows = int(input_batch.logits_indices.shape[0])
@@ -1113,6 +1494,7 @@ def install_cert2_runner_sample_hook() -> bool:
             temps_np = states.temperature.np[idx_np]
             min_ps_np = states.min_p.np[idx_np]
             needs_coupled_gumbel = bool(np.any((temps_np > 0.0) & (min_ps_np <= 0.0)))
+            draft_all_greedy = bool(np.all(temps_np == 0.0))
             seeds_gpu = None
             pos_gpu = None
             if needs_coupled_gumbel:
@@ -1123,6 +1505,7 @@ def install_cert2_runner_sample_hook() -> bool:
                     self._nemochonk_draft_cert2_ctx = None
                     if spec is not None:
                         spec._nemochonk_draft_cert2_ctx = None
+                        spec._nemochonk_draft_all_greedy_pending = False
                     return orig_sample(
                         self, hidden_states, input_batch, grammar_output, *args, **kwargs
                     )
@@ -1136,7 +1519,11 @@ def install_cert2_runner_sample_hook() -> bool:
                 seeds_gpu=seeds_gpu,
                 pos_gpu=pos_gpu,
             )
-            if is_mtp_shared_cert2_enabled() and getattr(input_batch, "idx_mapping", None) is not None:
+            if (
+                is_mtp_shared_cert2_enabled()
+                and not needs_coupled_gumbel
+                and getattr(input_batch, "idx_mapping", None) is not None
+            ):
                 draft_ctx = Cert2SamplingContext(
                     expanded_idx_mapping=input_batch.idx_mapping,
                     temperature_gpu=states.temperature.gpu,
@@ -1146,10 +1533,12 @@ def install_cert2_runner_sample_hook() -> bool:
                 self._nemochonk_draft_cert2_ctx = draft_ctx
                 if spec is not None:
                     spec._nemochonk_draft_cert2_ctx = draft_ctx
+                    spec._nemochonk_draft_all_greedy_pending = draft_all_greedy
             else:
                 self._nemochonk_draft_cert2_ctx = None
                 if spec is not None:
                     spec._nemochonk_draft_cert2_ctx = None
+                    spec._nemochonk_draft_all_greedy_pending = False
 
             if not args and not kwargs:
                 greedy_fast = _try_greedy_top_tokens_sample(self, hidden_states, input_batch)

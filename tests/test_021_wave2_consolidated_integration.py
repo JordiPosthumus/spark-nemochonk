@@ -81,6 +81,7 @@ from spark_nemochonk import (  # noqa: E402
     pretrim_moe,
     prompt_logprobs,
     roce_guard,
+    scheduler_pacing,
     sm121_dsa,
     sm121_gdp,
     tp_padding,
@@ -700,9 +701,10 @@ def test_plugin_register_installs_all_wave1_and_wave2_hooks_cleanly(
     monkeypatch.setattr(direct_io, "install_mm_encoder_heap_trim_hook", _rec("mm_heap_trim"))
     monkeypatch.setattr(direct_io, "install_apiserver_heap_trim_hooks", _rec("apiserver_heap_trim"))
     monkeypatch.setattr(roce_guard, "install_roce_worker_busy_hook", _rec("roce_guard"))
-    monkeypatch.setattr(draft_depth, "install_earned_draft_depth_hooks", _rec("earned_draft_depth"))
     monkeypatch.setattr(cert2_lmhead, "install_cert2_logits_processor_hook", _rec("cert2_logits"))
     monkeypatch.setattr(cert2_lmhead, "install_mtp_shared_cert2_hook", _rec("mtp_shared_cert2"))
+    monkeypatch.setattr(draft_depth, "install_earned_draft_depth_hooks", _rec("earned_draft_depth"))
+    monkeypatch.setattr(scheduler_pacing, "install_deep_prompt_pacing_hook", _rec("deep_prompt_pacing"))
     monkeypatch.setattr(cert2_lmhead, "install_cert2_runner_sample_hook", _rec("cert2_sample"))
     monkeypatch.setattr(prompt_logprobs, "install_chunked_prompt_logprobs_hook", _rec("prompt_logprobs"))
     monkeypatch.setattr(
@@ -724,9 +726,10 @@ def test_plugin_register_installs_all_wave1_and_wave2_hooks_cleanly(
         "mm_heap_trim",
         "apiserver_heap_trim",
         "roce_guard",
-        "earned_draft_depth",
         "cert2_logits",
         "mtp_shared_cert2",
+        "earned_draft_depth",
+        "deep_prompt_pacing",
         "cert2_sample",
         "prompt_logprobs",
         "fused_roce_wideresidual",
@@ -745,8 +748,8 @@ def test_plugin_register_installs_all_wave1_and_wave2_hooks_cleanly(
 def test_full_35_patch_stack_dockerfile_8_libs_and_probe_sm121_wave2_selftest(
     tmp_path: Path,
 ) -> None:
-    """Verify `0.2.1` version, attribution, 8 `.so` Dockerfile Stage 4/5 checks, 35 patches (`--fuzz=0`), `py_compile`, and `probe_sm121_wave2.py --self-test`."""
-    assert spark_nemochonk.__version__ == "0.2.1"
+    """Verify `0.2.2` version, attribution, 8 `.so` Dockerfile Stage 4/5 checks, 35 patches (`--fuzz=0`), `py_compile`, and `probe_sm121_wave2.py --self-test`."""
+    assert spark_nemochonk.__version__ == "0.2.2"
 
     # 1. Upfront attribution & lossless standing invariants:
     readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
@@ -780,10 +783,10 @@ def test_full_35_patch_stack_dockerfile_8_libs_and_probe_sm121_wave2_selftest(
 
     # 2. Verify all 8 `.so` libraries + `probe_sm121_wave2.py` in `docker/Dockerfile`:
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
-    assert "ARG SPARK_NEMOCHONK_VERSION=0.2.1" in dockerfile
+    assert "ARG SPARK_NEMOCHONK_VERSION=0.2.2" in dockerfile
     for expected_so, abi_check in (
         ("/opt/spark-nemochonk/libzskip.so", "zskip.zs_abi_version() == 3"),
-        ("/opt/spark-nemochonk/libbf12_unpack_gemm.so", "bf12ug.bf12ug_abi_version() == 1"),
+        ("/opt/spark-nemochonk/libbf12_unpack_gemm.so", "bf12ug.bf12ug_abi_version() == 2"),
         ("/opt/spark-nemochonk/libcert2_lmhead.so", "cert2.cert2_abi_version() == 2"),
         ("/opt/spark-nemochonk/libl2_prefetch.so", "l2pf.l2pf_abi_version() == 2"),
         ("/opt/spark-nemochonk/libfused_roce_wideresidual.so", "frwr.frwr_abi_version() == 1"),
@@ -909,12 +912,13 @@ def test_full_35_patch_stack_dockerfile_8_libs_and_probe_sm121_wave2_selftest(
         capture_output=True,
         text=True,
     )
-    assert "offline 0.2.1 self-test OK" in proc.stdout
+    assert "offline 0.2.2 self-test OK" in proc.stdout
     doc = json.loads(out_json.read_text(encoding="utf-8"))
     assert doc["ok"] is True
-    assert doc["version"] == "0.2.1"
+    assert doc["version"] == "0.2.2"
     assert len(doc["cuda_so_expected"]) == 7
     assert doc["cuobjdump_parser_7libs"] is True
+    assert doc["host_cpp17_wave2_abis"]["libbf12_unpack_gemm"] == 2
     assert doc["host_cpp17_wave2_abis"]["libzskip"] == 3
     assert doc["host_cpp17_wave2_abis"]["gdp_zero_ulp"] is True
     assert doc["direct_pread"]["pretrim_light_shard"]["padded_fill_bytes"] == 0

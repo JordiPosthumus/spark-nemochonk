@@ -507,10 +507,12 @@ def apply_tp_padding_to_vllm_config(vllm_config: Any) -> NemoChonkTPGeometry | N
             text_config, tp_size, preserve_pattern=pattern
         )
 
+    from .cert2_lmhead import is_mtp_shared_cert2_enabled
+
     spec_cfg = getattr(vllm_config, "speculative_config", None)
     if (
         spec_cfg is not None
-        and os.environ.get("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "0") == "1"
+        and is_mtp_shared_cert2_enabled()
         and getattr(spec_cfg, "draft_lm_head_quantization", None) is not None
     ):
         logger.info(

@@ -1497,28 +1497,28 @@ class TestSparkNemoChonk013Candidate2Offline(unittest.TestCase):
         import spark_nemochonk.cert2_lmhead as c2
         from scripts import recipe
 
-        # 1. Version `0.2.1` & recipe environment invariants:
-        self.assertEqual(spark_nemochonk.__version__, "0.2.1")
+        # 1. Version `0.2.2` & recipe environment invariants:
+        self.assertEqual(spark_nemochonk.__version__, "0.2.2")
         self.assertTrue(is_fused_roce_wideresidual_enabled())
         self.assertEqual(fused_roce_max_tokens(), 184)
 
         cluster_doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
         upstreams_doc = json.loads((REPO_ROOT / "upstreams.lock.json").read_text(encoding="utf-8"))
-        self.assertEqual(upstreams_doc["generated_from_baseline"], "spark-nemochonk-0.2.1")
-        self.assertEqual(upstreams_doc["sources"]["spark_nemochonk"]["version"], "0.2.1")
+        self.assertEqual(upstreams_doc["generated_from_baseline"], "spark-nemochonk-0.2.2")
+        self.assertEqual(upstreams_doc["sources"]["spark_nemochonk"]["version"], "0.2.2")
 
         resolved = recipe.resolve(cluster_doc, "tp3-triangle")
-        self.assertEqual(resolved["container"]["image"], "spark-nemochonk:0.2.1")
+        self.assertEqual(resolved["container"]["image"], "spark-nemochonk:0.2.2")
         self.assertEqual(
             resolved["container"]["expected_labels"]["local.spark-nemochonk.spark_nemochonk.version"],
-            "0.2.1",
+            "0.2.2",
         )
         env = resolved["environment"]
         self.assertEqual(env["VLLM_NEMOCHONK_FUSED_ROCE_WIDERESIDUAL"], "1")
         self.assertEqual(env["VLLM_NEMOCHONK_L2_PREFETCH_CTAS"], "4")
         self.assertEqual(env["VLLM_NEMOCHONK_L2_PREFETCH_MAX_TOKENS"], "16")
         self.assertEqual(env["VLLM_NEMOCHONK_L2_PREFETCH_WO_MB"], "8")
-        self.assertEqual(env["VLLM_NEMOCHONK_MTP_SHARED_CERT2"], "0")
+        self.assertEqual(env["VLLM_NEMOCHONK_MTP_SHARED_CERT2"], "1")
         self.assertEqual(env["VLLM_HUMMING_BATCH_INVARIANT"], "1")
 
         # 2. Test `VLLM_NEMOCHONK_MTP_SHARED_CERT2` ("0" keeps "nvfp4"; "1" clears to None in config & EagleSpeculator):
