@@ -436,12 +436,41 @@ def _is_batch_cert2_eligible(runner: Any, input_batch: Any, grammar_output: Any)
     idx_np = input_batch.idx_mapping_np
     if sampler.get_logprobs_dims(idx_np) is not None:
         return False
-    if np.any(sampler.logit_bias_state.use_logit_bias[idx_np]):
+    if getattr(sampler, "trace_replay_state", None) is not None:
         return False
-    if np.any(sampler.penalties_state.use_penalty[idx_np]):
+    rej = getattr(runner, "rejection_sampler", None)
+    if rej is not None and getattr(rej, "watermark_sampler", None) is not None:
         return False
-    if np.any(sampler.bad_words_state.num_bad_words.np[idx_np] > 0):
-        return False
+
+    # Inspect vLLM V1's unified `sampler.logits_processors` pipeline (and legacy attributes if present).
+    procs = getattr(sampler, "logits_processors", None)
+    if procs is not None:
+        for proc in procs:
+            if hasattr(proc, "use_logit_bias"):
+                if np.any(proc.use_logit_bias[idx_np]):
+                    return False
+            elif hasattr(proc, "use_penalty"):
+                if np.any(proc.use_penalty[idx_np]):
+                    return False
+            elif hasattr(proc, "num_bad_words"):
+                bw = proc.num_bad_words
+                bw_arr = bw.np if hasattr(bw, "np") else bw
+                if np.any(bw_arr[idx_np] > 0):
+                    return False
+            else:
+                # Unknown custom logits processor: fail closed to full dense logits.
+                return False
+    else:
+        lb_state = getattr(sampler, "logit_bias_state", None)
+        if lb_state is not None and np.any(lb_state.use_logit_bias[idx_np]):
+            return False
+        pen_state = getattr(sampler, "penalties_state", None)
+        if pen_state is not None and np.any(pen_state.use_penalty[idx_np]):
+            return False
+        bw_state = getattr(sampler, "bad_words_state", None)
+        if bw_state is not None and np.any(bw_state.num_bad_words.np[idx_np] > 0):
+            return False
+
     tb = getattr(sampler, "thinking_budget_state", None)
     if tb is not None and getattr(tb, "enabled", False) and np.any(tb.use_thinking_budget[idx_np]):
         return False

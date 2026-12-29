@@ -639,6 +639,48 @@ class TestSparkNemoChonk011(unittest.TestCase):
             [],
         )
 
+    def test_cert2_eligibility_matches_vllm_v036_logits_processors_layout(self) -> None:
+        from spark_nemochonk.cert2_lmhead import _is_batch_cert2_eligible
+
+        logit_bias_proc = SimpleNamespace(use_logit_bias=np.array([False, False]))
+        penalties_proc = SimpleNamespace(use_penalty=np.array([False, False]))
+        bad_words_proc = SimpleNamespace(
+            num_bad_words=SimpleNamespace(np=np.array([0, 0], dtype=np.int32))
+        )
+        sampling_states = SimpleNamespace(
+            temperature=SimpleNamespace(np=np.array([1.0, 0.0], dtype=np.float32)),
+            min_p=SimpleNamespace(np=np.array([0.005, 0.0], dtype=np.float32)),
+        )
+        # Match vLLM v0.36.0rc1 Sampler (no `.logit_bias_state` or `.bad_words_state` attribute):
+        sampler = SimpleNamespace(
+            compute_nans=False,
+            return_sampling_mask=False,
+            trace_replay_state=None,
+            get_logprobs_dims=lambda idx: None,
+            logits_processors=[logit_bias_proc, penalties_proc, bad_words_proc],
+            thinking_budget_state=SimpleNamespace(enabled=False),
+            sampling_states=sampling_states,
+        )
+        runner = SimpleNamespace(
+            batch_sharder=None,
+            masked_token_ids=None,
+            sampler=sampler,
+            rejection_sampler=SimpleNamespace(watermark_sampler=None),
+        )
+        batch = SimpleNamespace(
+            num_reqs=2,
+            idx_mapping_np=np.array([0, 1], dtype=np.int32),
+        )
+        self.assertTrue(_is_batch_cert2_eligible(runner, batch, grammar_output=None))
+
+        # Enabling logit_bias, penalties, bad_words, or a custom processor disables CERT=2:
+        logit_bias_proc.use_logit_bias[0] = True
+        self.assertFalse(_is_batch_cert2_eligible(runner, batch, grammar_output=None))
+        logit_bias_proc.use_logit_bias[0] = False
+
+        sampler.logits_processors.append(SimpleNamespace(custom=True))
+        self.assertFalse(_is_batch_cert2_eligible(runner, batch, grammar_output=None))
+
 
 if __name__ == "__main__":
     unittest.main()

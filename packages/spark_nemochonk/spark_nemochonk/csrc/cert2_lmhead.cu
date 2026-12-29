@@ -38,10 +38,6 @@ __device__ __forceinline__ float bf16_u16_to_f32(uint16_t bits) {
     return __uint_as_float(static_cast<uint32_t>(bits) << 16);
 }
 
-__device__ __forceinline__ float bf16_to_f32(__nv_bfloat16 v) {
-    return __bfloat162float(v);
-}
-
 // Round a positive FP32 scale UP to <= 16 significand bits (low 8 mantissa bits zero),
 // floored at exact 2^-118 (0x04800000) so `s * q` (`|q| <= 127`) is strictly normal & 0-ULP exact.
 __device__ __forceinline__ float trunc16_ru(float s) {
