@@ -183,9 +183,9 @@ def check_cuobjdump_zero_spills_wave4(lib_dir: Path, cuobjdump_bin: str) -> dict
     bf12_cdll.bf12ug_abi_version.argtypes = []
     bf12_cdll.bf12ug_abi_version.restype = ctypes.c_int
     abi_ver = int(bf12_cdll.bf12ug_abi_version())
-    if abi_ver != 3:
+    if abi_ver < 3:
         raise RuntimeError(
-            f"Expected libbf12_unpack_gemm.so ABI v3 in {lib_dir}, got ABI v{abi_ver}"
+            f"Expected libbf12_unpack_gemm.so ABI >= v3 in {lib_dir}, got ABI v{abi_ver}"
         )
 
     bf12_entries = int(libs["libbf12_unpack_gemm.so"]["entry_count"])
@@ -222,9 +222,9 @@ def probe_bf12_aot_gemv_m1_16(
     os.environ["VLLM_NEMOCHONK_BF12_UNPACK_LIB"] = str(lib_dir / "libbf12_unpack_gemm.so")
     bf12_mod._BF12UG_LIB_PATH_LOADED = None
     lib = load_bf12_unpack_gemm_lib()
-    if lib is None or int(lib.bf12ug_abi_version()) != 3:
+    if lib is None or int(lib.bf12ug_abi_version()) < 3:
         raise RuntimeError(
-            f"Expected libbf12_unpack_gemm.so ABI v3 in {lib_dir}"
+            f"Expected libbf12_unpack_gemm.so ABI >= v3 in {lib_dir}"
         )
 
     m_list = (1, 2, 3, 4, 8, 12, 16)
@@ -378,7 +378,7 @@ def probe_bf12_aot_gemv_m1_16(
 
     return {
         "ok": True,
-        "abi_version": 3,
+        "abi_version": int(lib.bf12ug_abi_version()),
         "shapes": shapes_report,
     }
 
@@ -411,7 +411,7 @@ def run_offline_self_test() -> dict[str, Any]:
     csrc_dir = PKG_SRC / "spark_nemochonk" / "csrc"
     gdp_src = (csrc_dir / "sm121_gdp.cu").read_text(encoding="utf-8")
     for required_gdp_token in (
-        "ld.global.nc.L1::no_allocate.L2::evict_first.v4.f32",
+        "ld.global.cs.v4.f32",
         "st.global.cs.v4.f32",
         "cudaFuncAttributePreferredSharedMemoryCarveout",
     ):
@@ -436,8 +436,8 @@ def run_offline_self_test() -> dict[str, Any]:
             os.environ["VLLM_NEMOCHONK_BF12_UNPACK_LIB"] = str(bf12_so)
             bf12_mod._BF12UG_LIB_PATH_LOADED = None
             lib = load_bf12_unpack_gemm_lib()
-            if lib is None or int(lib.bf12ug_abi_version()) != 3:
-                raise RuntimeError("Failed to bind host ABI v3 libbf12_unpack_gemm")
+            if lib is None or int(lib.bf12ug_abi_version()) < 3:
+                raise RuntimeError("Failed to bind host ABI >= v3 libbf12_unpack_gemm")
 
             g = torch.Generator().manual_seed(20260502)
             n_t, k_t = 320, 1536  # 12 K-chunks = 1 full 8-chunk SMEM stage + 4-chunk tail stage
@@ -510,7 +510,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.2.3",
+        "version": "0.2.4",
         "ok": True,
         "wave3_self_test": wave3_self["ok"],
         "bf12_gemv_m1_16_abi3_host_zero_ulp": True,
@@ -580,8 +580,8 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave4] offline 0.2.3 self-test OK in {report['elapsed_seconds']:.2f}s "
-            f"(8 .so parser, BF12 AoT GEMV ABI v3 M=1..16 0-ULP, L2 prefetch routing, GDP L2 PTX)"
+            f"[probe_sm121_wave4] offline 0.2.4 self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"(8 .so parser, BF12 AoT GEMV ABI v3+ M=1..16 0-ULP, L2 prefetch routing, GDP L2 PTX)"
         )
         return 0
 
@@ -641,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "mode": "sm121_silicon_probe_wave4",
-        "version": "0.2.3",
+        "version": "0.2.4",
         "ok": True,
         "device_name": dev_name,
         "compute_capability": list(cap),
@@ -670,7 +670,7 @@ def main(argv: list[str] | None = None) -> int:
     gemv_m3 = bf12_gemv_rep["shapes"]["gdp_wqkv_gate_19008x5632"]["rows"]["3"]["speedup_x"]
     tc_m64 = bf12_tc_rep["shapes"]["qkv_10752x5632"]["rows"]["64"]["speedup_x"]
     print(
-        f"[probe_sm121_wave4] SM121 0.2.3 Wave-4 probe PASSED in {elapsed:.2f}s on {dev_name}: "
+        f"[probe_sm121_wave4] SM121 0.2.4 Wave-4 probe PASSED in {elapsed:.2f}s on {dev_name}: "
         f"8 .so libs 0 spills, BF12 AoT GEMV 19008x5632 M=1 {gemv_m1:.2f}x / M=3 {gemv_m3:.2f}x, "
         f"BF12 TC GEMM M=64 {tc_m64:.2f}x, GDP M=4 {gdp_rep['rows']['4']['aot_median_us']:.1f} us."
     )

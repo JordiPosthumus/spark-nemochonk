@@ -65,6 +65,41 @@ __device__ __forceinline__ float bf16_u16_to_f32(uint16_t bits) {
     return __uint_as_float(static_cast<uint32_t>(bits) << 16);
 }
 
+// Streaming cold `538.5 MiB` `lm_head` INT8 weight/bound loads via SM121 `ld.global.cs`
+// (`LDG.E.EF` evict-first in L1 & L2) so vocabulary screening never wipes GB10's 24 MiB L2.
+__device__ __forceinline__ int4 cert2_ld_stream_i4(const int4* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t x, y, z, w;
+    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(x), "=r"(y), "=r"(z), "=r"(w)
+        : "l"(ptr));
+    return make_int4(
+        static_cast<int>(x),
+        static_cast<int>(y),
+        static_cast<int>(z),
+        static_cast<int>(w)
+    );
+#elif defined(__CUDA_ARCH__)
+    return __ldg(ptr);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ float cert2_ld_stream_f32(const float* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    float v;
+    asm("ld.global.cs.f32 %0, [%1];"
+        : "=f"(v)
+        : "l"(ptr));
+    return v;
+#elif defined(__CUDA_ARCH__)
+    return __ldg(ptr);
+#else
+    return *ptr;
+#endif
+}
+
 // Round a positive FP32 scale UP to <= 16 significand bits (low 8 mantissa bits zero),
 // floored at exact 2^-118 (0x04800000) so `s * q` (`|q| <= 127`) is strictly normal & 0-ULP exact.
 __device__ __forceinline__ float trunc16_ru(float s) {
@@ -646,13 +681,13 @@ void cert2_screen_gemv_v2_kernel(
         for (int g_base = 0; g_base < G; g_base += 4) {
             const int g = g_base + sub_g;
             const bool g_ok = (g < G);
-            const int4 w16 = g_ok ? __ldg(w_row + g_base * 8 + lane) : make_int4(0, 0, 0, 0);
+            const int4 w16 = g_ok ? cert2_ld_stream_i4(w_row + g_base * 8 + lane) : make_int4(0, 0, 0, 0);
 
             float sw = 0.0f, rwe = 0.0f, rwh = 0.0f;
             if (sub_l == 0 && g_ok) {
-                sw = __ldg(s_w + w_meta_base + g);
-                rwe = __ldg(rw_err + w_meta_base + g);
-                rwh = __ldg(rw_hat_norm + w_meta_base + g);
+                sw = cert2_ld_stream_f32(s_w + w_meta_base + g);
+                rwe = cert2_ld_stream_f32(rw_err + w_meta_base + g);
+                rwh = cert2_ld_stream_f32(rw_hat_norm + w_meta_base + g);
             }
 
             int32_t dots[BM];
@@ -1535,6 +1570,39 @@ int launch_cert2_quant_act_and_screen_impl(
 
     if (M <= 4) {
         // Keep ultra-low-latency persistent SIMT `128-bit int4` (`4x __dp4a`) path for `M <= 4`.
+        // Request 100% SMEM carveout (`99 KiB/SM`) once per device so `<4, 48>` (`28,160 B/CTA`)
+        // schedules 3 CTAs/SM (`24 warps/SM`) on every `M = 2..4` MTP verify step instead of 1 CTA/SM!
+#ifdef CUDART_VERSION
+        static std::atomic<uint32_t> s_gemv_carveout_mask{0u};
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 32) {
+            const uint32_t dev_bit = 1u << static_cast<uint32_t>(dev);
+            if ((s_gemv_carveout_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
+                (void)cudaFuncSetAttribute(
+                    cert2_screen_gemv_v2_kernel<1, 48>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    100
+                );
+                (void)cudaFuncSetAttribute(
+                    cert2_screen_gemv_v2_kernel<4, 48>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    100
+                );
+                (void)cudaFuncSetAttribute(
+                    cert2_screen_gemv_v2_kernel<1, 64>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    100
+                );
+                (void)cudaFuncSetAttribute(
+                    cert2_screen_gemv_v2_kernel<4, 64>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    100
+                );
+                (void)cudaGetLastError();
+                s_gemv_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
+            }
+        }
+#endif
         if (G <= 48) {
             if (M == 1) {
                 cert2_screen_gemv_v2_kernel<1, 48><<<288, 256, 0, st>>>(

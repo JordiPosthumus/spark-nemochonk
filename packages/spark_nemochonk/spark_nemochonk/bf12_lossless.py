@@ -100,13 +100,20 @@ _SCRATCH_BUFFERS: dict[tuple[Any, int, Any], Any] = {}
 _COLSKIP_WORKSPACES: dict[tuple[Any, int], Any] = {}
 _PENDING_BF12_SPECS: list[tuple[int, int, int, Any, Any, Any]] = []
 _REGISTERED_COLSKIP_W2: dict[int, weakref.ReferenceType[Any]] = {}
+_REGISTERED_LATENT_MOE: dict[int, weakref.ReferenceType[Any]] = {}
 _L2_PREFETCHED_PTRS: set[int] = set()
+_L2_PREFETCHED_BYTES_BY_PTR: dict[int, int] = {}
 _AOT_GEMV_CACHES_BY_PTR: dict[int, list[weakref.ReferenceType[Any]]] = {}
 _LAST_AOT_GEMV_STREAM_L2_EVICT: int | None = None
+_LAST_AOT_GEMV_L2_PREFETCHED_BYTES: int | None = None
 
 _BF12UG_LIB: ctypes.CDLL | None = None
 _BF12UG_LIB_PATH_LOADED: str | None = None
+_BF12UG_ABI_LOADED: int = 0
 _BF12UG_GEMV_FN: Any = None
+_BF12UG_GEMV_V4_FN: Any = None
+_LATENT_MOE_CUSTOM_OP_REGISTERED = False
+_LATENT_MOE_CLS_HOOKED = False
 
 
 def flush_pending_bf12_compiles() -> int:
@@ -157,11 +164,20 @@ def bf12_aot_gemv_max_m() -> int:
 
 
 def is_bf12_w2_zeroskip_enabled() -> bool:
-    return os.environ.get("VLLM_NEMOCHONK_BF12_W2_ZEROSKIP", "1") == "1"
+    return os.environ.get("VLLM_NEMOCHONK_BF12_W2_ZEROSKIP", "0") == "1"
 
 
 def bf12_w2_zeroskip_max_m() -> int:
     return int(os.environ.get("VLLM_NEMOCHONK_BF12_W2_ZEROSKIP_MAX_M", "16"))
+
+
+def is_fused_latent_moe_up_enabled() -> bool:
+    raw = os.environ.get("VLLM_NEMOCHONK_FUSED_LATENT_MOE_UP", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
+def is_routed_expert_up_proj_layer_name(layer_name: str) -> bool:
+    return layer_name == "routed_expert_up_proj" or layer_name.endswith(".routed_expert_up_proj")
 
 
 def bf12_unpack_gemm_lib_path() -> str:
@@ -172,14 +188,16 @@ def bf12_unpack_gemm_lib_path() -> str:
 
 
 def load_bf12_unpack_gemm_lib() -> ctypes.CDLL | None:
-    """Load `/opt/spark-nemochonk/libbf12_unpack_gemm.so` (`ABI v3`), returning None if absent."""
-    global _BF12UG_LIB, _BF12UG_LIB_PATH_LOADED, _BF12UG_GEMV_FN
+    """Load `/opt/spark-nemochonk/libbf12_unpack_gemm.so` (`ABI v4` / `v3`), returning None if absent."""
+    global _BF12UG_LIB, _BF12UG_LIB_PATH_LOADED, _BF12UG_ABI_LOADED, _BF12UG_GEMV_FN, _BF12UG_GEMV_V4_FN
     path = bf12_unpack_gemm_lib_path()
     if _BF12UG_LIB_PATH_LOADED == path:
         return _BF12UG_LIB
     _BF12UG_LIB_PATH_LOADED = path
     _BF12UG_LIB = None
+    _BF12UG_ABI_LOADED = 0
     _BF12UG_GEMV_FN = None
+    _BF12UG_GEMV_V4_FN = None
     if not path or not os.path.isfile(path):
         return None
     try:
@@ -191,8 +209,9 @@ def load_bf12_unpack_gemm_lib() -> ctypes.CDLL | None:
 
         lib.bf12ug_abi_version.argtypes = []
         lib.bf12ug_abi_version.restype = ci
-        if int(lib.bf12ug_abi_version()) != 3:
-            logger.warning("[bf12_lossless] ABI mismatch in %s", path)
+        abi = int(lib.bf12ug_abi_version())
+        if abi not in (3, 4):
+            logger.warning("[bf12_lossless] ABI mismatch in %s (got %d)", path, abi)
             return None
 
         lib.bf12ug_workspace_bytes.argtypes = [ci, ci]
@@ -226,7 +245,17 @@ def load_bf12_unpack_gemm_lib() -> ctypes.CDLL | None:
         ]
         lib.bf12ug_gemv_m1_16.restype = ci
 
+        if abi >= 4:
+            lib.bf12ug_gemv_m1_16_v4.argtypes = [
+                vp, ci, ci, vp, cf,
+                vp, vp, vp, vp, vp, vp, vp,
+                ci, ci, ci, ci, u32, u32, u32, u32, ci, vp,
+            ]
+            lib.bf12ug_gemv_m1_16_v4.restype = ci
+            _BF12UG_GEMV_V4_FN = lib.bf12ug_gemv_m1_16_v4
+
         _BF12UG_LIB = lib
+        _BF12UG_ABI_LOADED = abi
         _BF12UG_GEMV_FN = lib.bf12ug_gemv_m1_16
         return lib
     except OSError as exc:
@@ -253,7 +282,7 @@ def pack_exp_lut_u32(exp_lut: Sequence[int] | Any) -> tuple[int, int, int, int]:
 
 
 def is_eligible_bf12_shape(
-    n: int, k: int, *, min_n: int = 256, min_k: int = 512
+    n: int, k: int, *, min_n: int = 256, min_k: int = 128
 ) -> bool:
     """Return True if a `(N, K)` BF16 linear meets BF12+CSR geometry and size floors."""
     return (
@@ -262,6 +291,13 @@ def is_eligible_bf12_shape(
         and n % 16 == 0
         and k % 128 == 0
         and k <= 65535
+    )
+
+
+def _is_excluded_bf12_trunk_layer(layer_name: str) -> bool:
+    """Exclude standalone router `.gate`, `.w_decay_beta`, and `.conv1d` while keeping `self_attn.wqkv_gate`."""
+    return layer_name in ("w_decay_beta", "conv1d", "gate") or layer_name.endswith(
+        (".w_decay_beta", ".conv1d", ".gate")
     )
 
 
@@ -490,7 +526,7 @@ def fast_unpack_bf12_csr_weight(
 
 
 class BF12AotGemvCache:
-    """Pre-cached raw C integer pointers & metadata for zero-lookup `bf12ug_gemv_m1_16` dispatch."""
+    """Pre-cached raw C integer pointers & metadata for zero-lookup `bf12ug_gemv_m1_16_v4` dispatch."""
 
     __slots__ = (
         "__weakref__",
@@ -505,6 +541,7 @@ class BF12AotGemvCache:
         "k_cols",
         "nnz",
         "l2_prefetched_flag",
+        "l2_prefetched_bytes",
         "packed_ref",
     )
 
@@ -522,6 +559,7 @@ class BF12AotGemvCache:
         k_cols: int,
         nnz: int,
         l2_prefetched_flag: bool,
+        l2_prefetched_bytes: int = 0,
         packed_ref: Any = None,
     ) -> None:
         self.packed_dense_ptr = packed_dense_ptr
@@ -535,27 +573,46 @@ class BF12AotGemvCache:
         self.k_cols = k_cols
         self.nnz = nnz
         self.l2_prefetched_flag = l2_prefetched_flag
+        self.l2_prefetched_bytes = int(l2_prefetched_bytes)
         self.packed_ref = packed_ref
 
 
-def _sync_packed_l2_flag(packed: Any, prefetched: bool) -> None:
+def _sync_packed_l2_flag(packed: Any, prefetched: bool, prefetched_bytes: int) -> None:
     if packed is None:
         return
     try:
         object.__setattr__(packed, "l2_prefetched_flag", bool(prefetched))
+        object.__setattr__(packed, "l2_prefetched_bytes", int(prefetched_bytes))
     except Exception:  # noqa: BLE001
         pass
 
 
-def register_bf12_l2_prefetched_ptr(ptr: int, *, prefetched: bool = True) -> None:
-    """Record a GPU weight pointer registered with `l2_prefetch` and update cached AoT flags."""
+def register_bf12_l2_prefetched_ptr(
+    ptr: int,
+    *,
+    prefetched: bool = True,
+    prefetched_bytes: int | None = None,
+) -> None:
+    """Record a GPU weight pointer (and exact prefetched head byte range) registered with `l2_prefetch`."""
     p = int(ptr)
     if p <= 0:
         return
     if prefetched:
         _L2_PREFETCHED_PTRS.add(p)
+        if prefetched_bytes is None or int(prefetched_bytes) < 0:
+            _L2_PREFETCHED_BYTES_BY_PTR[p] = -1
+        else:
+            nb = int(prefetched_bytes)
+            prev_nb = _L2_PREFETCHED_BYTES_BY_PTR.get(p)
+            if prev_nb == -1:
+                _L2_PREFETCHED_BYTES_BY_PTR[p] = -1
+            else:
+                _L2_PREFETCHED_BYTES_BY_PTR[p] = max(int(prev_nb or 0), nb)
+        resolved_bytes = int(_L2_PREFETCHED_BYTES_BY_PTR[p])
     else:
         _L2_PREFETCHED_PTRS.discard(p)
+        _L2_PREFETCHED_BYTES_BY_PTR.pop(p, None)
+        resolved_bytes = 0
     refs = _AOT_GEMV_CACHES_BY_PTR.get(p)
     if not refs:
         return
@@ -564,8 +621,9 @@ def register_bf12_l2_prefetched_ptr(ptr: int, *, prefetched: bool = True) -> Non
         cache = ref()
         if cache is not None:
             cache.l2_prefetched_flag = bool(prefetched)
+            cache.l2_prefetched_bytes = resolved_bytes
             packed = cache.packed_ref() if cache.packed_ref is not None else None
-            _sync_packed_l2_flag(packed, bool(prefetched))
+            _sync_packed_l2_flag(packed, bool(prefetched), resolved_bytes)
             alive.append(ref)
     if alive:
         _AOT_GEMV_CACHES_BY_PTR[p] = alive
@@ -573,7 +631,12 @@ def register_bf12_l2_prefetched_ptr(ptr: int, *, prefetched: bool = True) -> Non
         _AOT_GEMV_CACHES_BY_PTR.pop(p, None)
 
 
-def register_bf12_l2_prefetched_weight(target: Any, *, prefetched: bool = True) -> None:
+def register_bf12_l2_prefetched_weight(
+    target: Any,
+    *,
+    prefetched: bool = True,
+    prefetched_bytes: int | None = None,
+) -> None:
     """Mark a `LinearBase` module, `BF12CSRWeight`, or `packed_dense` tensor as `l2_prefetch`-managed."""
     if target is None:
         return
@@ -583,19 +646,35 @@ def register_bf12_l2_prefetched_weight(target: Any, *, prefetched: bool = True) 
     dense = getattr(target, "packed_dense", None)
     if torch is not None and isinstance(dense, torch.Tensor):
         ensure_bf12_aot_gemv_cache(target)
-        register_bf12_l2_prefetched_ptr(int(dense.data_ptr()), prefetched=prefetched)
+        register_bf12_l2_prefetched_ptr(
+            int(dense.data_ptr()),
+            prefetched=prefetched,
+            prefetched_bytes=prefetched_bytes,
+        )
         csr_cv = getattr(target, "csr_col_val", None)
         if isinstance(csr_cv, torch.Tensor) and csr_cv.numel() > 0:
-            register_bf12_l2_prefetched_ptr(int(csr_cv.data_ptr()), prefetched=prefetched)
+            register_bf12_l2_prefetched_ptr(
+                int(csr_cv.data_ptr()),
+                prefetched=prefetched,
+                prefetched_bytes=None if prefetched_bytes is None else prefetched_bytes,
+            )
         return
     if torch is not None and isinstance(target, torch.Tensor) and target.numel() > 0:
-        register_bf12_l2_prefetched_ptr(int(target.data_ptr()), prefetched=prefetched)
+        register_bf12_l2_prefetched_ptr(
+            int(target.data_ptr()),
+            prefetched=prefetched,
+            prefetched_bytes=prefetched_bytes,
+        )
+
+
+_AOT_LIVE_CACHE_BY_DENSE_PTR: dict[int, tuple[Any, BF12AotGemvCache]] = {}
 
 
 def clear_bf12_l2_prefetched_registry() -> None:
-    """Clear all registered `l2_prefetch` pointers and reset cached `l2_prefetched_flag` slots."""
+    """Clear all registered `l2_prefetch` pointers and reset cached `l2_prefetched_flag` / `l2_prefetched_bytes`."""
     ptrs = list(_L2_PREFETCHED_PTRS)
     _L2_PREFETCHED_PTRS.clear()
+    _L2_PREFETCHED_BYTES_BY_PTR.clear()
     for p in ptrs:
         register_bf12_l2_prefetched_ptr(p, prefetched=False)
 
@@ -607,9 +686,21 @@ def ensure_bf12_aot_gemv_cache(
 ) -> BF12AotGemvCache:
     """Pre-cache raw C integer pointers & LUT words directly on `packed` (`0` runtime lookups)."""
     existing = getattr(packed, "_aot_gemv_cache", None)
-    dense_ptr = int(packed.packed_dense.data_ptr())
+    dense_tensor = packed.packed_dense
+    dense_ptr = int(dense_tensor.data_ptr())
     if isinstance(existing, BF12AotGemvCache) and existing.packed_dense_ptr == dense_ptr:
         return existing
+
+    live_entry = _AOT_LIVE_CACHE_BY_DENSE_PTR.get(dense_ptr)
+    if live_entry is not None:
+        prev_dense_ref, prev_cache = live_entry
+        if prev_dense_ref() is dense_tensor:
+            return prev_cache
+        # Address `dense_ptr` was recycled after a previous tensor was freed:
+        _AOT_LIVE_CACHE_BY_DENSE_PTR.pop(dense_ptr, None)
+        _AOT_GEMV_CACHES_BY_PTR.pop(dense_ptr, None)
+        _L2_PREFETCHED_PTRS.discard(dense_ptr)
+        _L2_PREFETCHED_BYTES_BY_PTR.pop(dense_ptr, None)
 
     if lut_u32 is None:
         lut_u32 = getattr(packed, "lut_u32", None) or pack_exp_lut_u32(packed.exp_lut)
@@ -627,6 +718,13 @@ def ensure_bf12_aot_gemv_cache(
         or getattr(packed, "l2_prefetched_flag", False)
         or getattr(packed.packed_dense, "_l2_prefetched", False)
     )
+    if dense_ptr in _L2_PREFETCHED_BYTES_BY_PTR:
+        prefetched_bytes = int(_L2_PREFETCHED_BYTES_BY_PTR[dense_ptr])
+    elif prefetched:
+        raw_pb = getattr(packed, "l2_prefetched_bytes", None)
+        prefetched_bytes = int(raw_pb) if (raw_pb is not None and int(raw_pb) != 0) else -1
+    else:
+        prefetched_bytes = 0
 
     try:
         packed_ref = weakref.ref(packed)
@@ -645,9 +743,22 @@ def ensure_bf12_aot_gemv_cache(
         k_cols=k_cols,
         nnz=nnz,
         l2_prefetched_flag=prefetched,
+        l2_prefetched_bytes=prefetched_bytes,
         packed_ref=packed_ref,
     )
     _AOT_GEMV_CACHES_BY_PTR.setdefault(dense_ptr, []).append(weakref.ref(cache))
+    try:
+        def _on_dense_dead(_r: Any, _p: int = dense_ptr) -> None:
+            cur = _AOT_LIVE_CACHE_BY_DENSE_PTR.get(_p)
+            if cur is not None and cur[0] is _r:
+                _AOT_LIVE_CACHE_BY_DENSE_PTR.pop(_p, None)
+
+        _AOT_LIVE_CACHE_BY_DENSE_PTR[dense_ptr] = (
+            weakref.ref(dense_tensor, _on_dense_dead),
+            cache,
+        )
+    except TypeError:
+        pass
 
     try:
         object.__setattr__(packed, "packed_dense_ptr", dense_ptr)
@@ -660,27 +771,40 @@ def ensure_bf12_aot_gemv_cache(
         object.__setattr__(packed, "n_rows", n_rows)
         object.__setattr__(packed, "k_cols", k_cols)
         object.__setattr__(packed, "l2_prefetched_flag", prefetched)
+        object.__setattr__(packed, "l2_prefetched_bytes", prefetched_bytes)
         object.__setattr__(packed, "_aot_gemv_cache", cache)
     except Exception:  # noqa: BLE001
         pass
     return cache
 
 
-def resolve_bf12_aot_gemv_stream_l2_evict(packed_or_cache: Any) -> int:
-    """Return `0` (`__ldg`) when `l2_prefetch`-registered or stream-L2 disabled, else `1` (`L2::evict_first`)."""
+def resolve_bf12_aot_gemv_l2_prefetched_bytes(packed_or_cache: Any) -> int:
+    """Return `-1` (all `__ldg`), `0` (all `L2::evict_first`), or `> 0` head byte threshold (`ABI v4`)."""
     cache = (
         packed_or_cache
         if isinstance(packed_or_cache, BF12AotGemvCache)
         else ensure_bf12_aot_gemv_cache(packed_or_cache)
     )
-    if cache.l2_prefetched_flag or not is_bf12_aot_gemv_stream_l2_enabled():
+    if not is_bf12_aot_gemv_stream_l2_enabled():
+        return -1
+    if not cache.l2_prefetched_flag:
         return 0
-    return 1
+    return int(cache.l2_prefetched_bytes) if int(cache.l2_prefetched_bytes) != 0 else -1
+
+
+def resolve_bf12_aot_gemv_stream_l2_evict(packed_or_cache: Any) -> int:
+    """Return `0` (`__ldg`) when `l2_prefetch`-registered or stream-L2 disabled, else `1` (`L2::evict_first`)."""
+    return 1 if resolve_bf12_aot_gemv_l2_prefetched_bytes(packed_or_cache) == 0 else 0
 
 
 def last_bf12_aot_gemv_stream_l2_evict() -> int | None:
-    """Return the `stream_l2_evict` flag passed on the most recent `bf12ug_gemv_m1_16` call."""
+    """Return the `stream_l2_evict` flag passed on the most recent `bf12ug_gemv_m1_16*` call."""
     return _LAST_AOT_GEMV_STREAM_L2_EVICT
+
+
+def last_bf12_aot_gemv_l2_prefetched_bytes() -> int | None:
+    """Return the `l2_prefetched_bytes` threshold passed on the most recent `bf12ug_gemv_m1_16_v4` call."""
+    return _LAST_AOT_GEMV_L2_PREFETCHED_BYTES
 
 
 def apply_bf12_aot_gemv_m1_16(
@@ -692,12 +816,13 @@ def apply_bf12_aot_gemv_m1_16(
     out: torch.Tensor | None = None,
     out_f32: torch.Tensor | None = None,
     stream_l2_evict: int | None = None,
+    l2_prefetched_bytes: int | None = None,
 ) -> torch.Tensor | None:
-    """Execute AoT SM121 zero-split-K warp-specialized `BF12+CSR` decode GEMV (`M = 1..16`, `ABI v3`)."""
-    global _LAST_AOT_GEMV_STREAM_L2_EVICT
+    """Execute AoT SM121 zero-split-K warp-specialized `BF12+CSR` decode GEMV (`M = 1..16`, `ABI v4`/`v3`)."""
+    global _LAST_AOT_GEMV_STREAM_L2_EVICT, _LAST_AOT_GEMV_L2_PREFETCHED_BYTES
     if not is_bf12_aot_gemv_enabled():
         return None
-    if load_bf12_unpack_gemm_lib() is None or _BF12UG_GEMV_FN is None:
+    if load_bf12_unpack_gemm_lib() is None or (_BF12UG_GEMV_V4_FN is None and _BF12UG_GEMV_FN is None):
         return None
     if x_in.dtype != torch.bfloat16:
         raise RuntimeError(f"bf12_gemv_m1_16 expects bfloat16 activations, got {x_in.dtype}")
@@ -729,24 +854,178 @@ def apply_bf12_aot_gemv_m1_16(
         if isinstance(bias, torch.Tensor) and bias.dtype == torch.bfloat16
         else None
     )
-    evict_flag = (
-        int(stream_l2_evict)
-        if stream_l2_evict is not None
-        else (0 if (cache.l2_prefetched_flag or not is_bf12_aot_gemv_stream_l2_enabled()) else 1)
-    )
+    if l2_prefetched_bytes is not None:
+        l2_bytes = int(l2_prefetched_bytes)
+    elif stream_l2_evict is not None:
+        l2_bytes = 0 if int(stream_l2_evict) != 0 else -1
+    else:
+        l2_bytes = resolve_bf12_aot_gemv_l2_prefetched_bytes(cache)
+    evict_flag = 1 if l2_bytes == 0 else 0
     _LAST_AOT_GEMV_STREAM_L2_EVICT = evict_flag
+    _LAST_AOT_GEMV_L2_PREFETCHED_BYTES = l2_bytes
+    stream_ptr = (
+        int(torch.cuda.current_stream(flat.device).cuda_stream)
+        if flat.device.type == "cuda"
+        else 0
+    )
+    if _BF12UG_GEMV_V4_FN is not None:
+        err = int(
+            _BF12UG_GEMV_V4_FN(
+                flat.data_ptr(),
+                cache.k_cols,
+                0,
+                0,
+                1e-5,
+                cache.packed_dense_ptr,
+                cache.csr_row_ptr_ptr,
+                cache.csr_col_val_ptr,
+                bias_contig.data_ptr() if bias_contig is not None else 0,
+                0,
+                out.data_ptr(),
+                out_f32.data_ptr() if out_f32 is not None else 0,
+                m,
+                cache.n_rows,
+                cache.k_cols,
+                cache.nnz,
+                cache.lut0,
+                cache.lut1,
+                cache.lut2,
+                cache.lut3,
+                l2_bytes,
+                stream_ptr,
+            )
+        )
+    else:
+        err = int(
+            _BF12UG_GEMV_FN(
+                flat.data_ptr(),
+                cache.packed_dense_ptr,
+                cache.csr_row_ptr_ptr,
+                cache.csr_col_val_ptr,
+                bias_contig.data_ptr() if bias_contig is not None else 0,
+                out.data_ptr(),
+                out_f32.data_ptr() if out_f32 is not None else 0,
+                m,
+                cache.n_rows,
+                cache.k_cols,
+                cache.nnz,
+                cache.lut0,
+                cache.lut1,
+                cache.lut2,
+                cache.lut3,
+                evict_flag,
+                stream_ptr,
+            )
+        )
+    if err != 0:
+        raise RuntimeError(f"bf12ug_gemv_m1_16 failed with code {err}")
+    if bias is not None and bias_contig is None:
+        out = out + bias
+    return out if x_in.ndim == 2 else out.reshape(*orig_prefix, cache.n_rows)
+
+
+def apply_bf12_fused_rmsnorm_slice_gemv_m1_16(
+    packed: Any,
+    x_full: torch.Tensor,
+    *,
+    slice_col_offset: int = 0,
+    rms_weight: torch.Tensor | None = None,
+    rms_eps: float = 1e-5,
+    residual_add: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    lut_u32: tuple[int, int, int, int] | None = None,
+    out: torch.Tensor | None = None,
+    out_f32: torch.Tensor | None = None,
+    l2_prefetched_bytes: int | None = None,
+) -> torch.Tensor | None:
+    """Execute AoT SM121 `ABI v4` fused `RMSNorm(full_k)` + strided TP slice + `BF12+CSR` GEMV + BF16 `residual_add`."""
+    global _LAST_AOT_GEMV_STREAM_L2_EVICT, _LAST_AOT_GEMV_L2_PREFETCHED_BYTES
+    if not is_bf12_aot_gemv_enabled():
+        return None
+    if load_bf12_unpack_gemm_lib() is None or _BF12UG_GEMV_V4_FN is None:
+        return None
+    if x_full.dtype != torch.bfloat16:
+        raise RuntimeError(f"bf12ug_gemv_m1_16_v4 expects bfloat16 activations, got {x_full.dtype}")
+    if x_full.device != packed.packed_dense.device:
+        raise RuntimeError(
+            f"activation device {x_full.device} != weight device {packed.packed_dense.device}"
+        )
+
+    cache = getattr(packed, "_aot_gemv_cache", None)
+    if not isinstance(cache, BF12AotGemvCache):
+        cache = ensure_bf12_aot_gemv_cache(packed, lut_u32=lut_u32)
+
+    orig_prefix = x_full.shape[:-1]
+    flat = x_full if x_full.ndim == 2 else x_full.reshape(-1, x_full.shape[-1])
+    if not flat.is_contiguous():
+        flat = flat.contiguous()
+    m = int(flat.shape[0])
+    full_k = int(flat.shape[1])
+    col_off = int(slice_col_offset)
+    if col_off < 0 or col_off + cache.k_cols > full_k:
+        raise ValueError(
+            f"invalid slice_col_offset={col_off} + K={cache.k_cols} for full_k={full_k}"
+        )
+    if m > 16 or m > bf12_aot_gemv_max_m():
+        return None
+
+    rms_w_contig: torch.Tensor | None = None
+    if rms_weight is not None:
+        if rms_weight.dtype != torch.bfloat16 or rms_weight.ndim != 1 or int(rms_weight.shape[0]) != full_k:
+            raise ValueError(
+                f"rms_weight must be 1D bfloat16 [{full_k}], got {rms_weight.dtype} {tuple(rms_weight.shape)}"
+            )
+        rms_w_contig = rms_weight if rms_weight.is_contiguous() else rms_weight.contiguous()
+
+    res_contig: torch.Tensor | None = None
+    if residual_add is not None:
+        if residual_add.dtype != torch.bfloat16:
+            raise ValueError(f"residual_add must be bfloat16, got {residual_add.dtype}")
+        res_2d = (
+            residual_add
+            if residual_add.ndim == 2
+            else residual_add.reshape(-1, residual_add.shape[-1])
+        )
+        if tuple(int(d) for d in res_2d.shape) != (m, cache.n_rows):
+            raise ValueError(
+                f"residual_add shape {tuple(res_2d.shape)} != expected ({m}, {cache.n_rows})"
+            )
+        res_contig = res_2d if res_2d.is_contiguous() else res_2d.contiguous()
+
+    if out is None:
+        out = torch.empty((m, cache.n_rows), dtype=torch.bfloat16, device=flat.device)
+    if m == 0:
+        return out if x_full.ndim == 2 else out.reshape(*orig_prefix, cache.n_rows)
+
+    bias_contig = (
+        (bias if bias.is_contiguous() else bias.contiguous())
+        if isinstance(bias, torch.Tensor) and bias.dtype == torch.bfloat16
+        else None
+    )
+    l2_bytes = (
+        int(l2_prefetched_bytes)
+        if l2_prefetched_bytes is not None
+        else resolve_bf12_aot_gemv_l2_prefetched_bytes(cache)
+    )
+    _LAST_AOT_GEMV_L2_PREFETCHED_BYTES = l2_bytes
+    _LAST_AOT_GEMV_STREAM_L2_EVICT = 1 if l2_bytes == 0 else 0
     stream_ptr = (
         int(torch.cuda.current_stream(flat.device).cuda_stream)
         if flat.device.type == "cuda"
         else 0
     )
     err = int(
-        _BF12UG_GEMV_FN(
+        _BF12UG_GEMV_V4_FN(
             flat.data_ptr(),
+            full_k,
+            col_off,
+            rms_w_contig.data_ptr() if rms_w_contig is not None else 0,
+            float(rms_eps),
             cache.packed_dense_ptr,
             cache.csr_row_ptr_ptr,
             cache.csr_col_val_ptr,
             bias_contig.data_ptr() if bias_contig is not None else 0,
+            res_contig.data_ptr() if res_contig is not None else 0,
             out.data_ptr(),
             out_f32.data_ptr() if out_f32 is not None else 0,
             m,
@@ -757,15 +1036,15 @@ def apply_bf12_aot_gemv_m1_16(
             cache.lut1,
             cache.lut2,
             cache.lut3,
-            evict_flag,
+            l2_bytes,
             stream_ptr,
         )
     )
     if err != 0:
-        raise RuntimeError(f"bf12ug_gemv_m1_16 failed with code {err}")
+        raise RuntimeError(f"bf12ug_gemv_m1_16_v4 failed with code {err}")
     if bias is not None and bias_contig is None:
         out = out + bias
-    return out if x_in.ndim == 2 else out.reshape(*orig_prefix, cache.n_rows)
+    return out if x_full.ndim == 2 else out.reshape(*orig_prefix, cache.n_rows)
 
 
 def apply_bf12_tc_gemm_m17_128(
@@ -1054,7 +1333,7 @@ def pack_linear_layer_bf12_inplace(
     # Skip vision tower & router gates / tiny decay-beta projections.
     if "vision_encoder" in layer_name or "vision_language" in layer_name or "patch_merger" in layer_name:
         return False
-    if layer_name.endswith(("w_decay_beta", "conv1d", "gate")):
+    if _is_excluded_bf12_trunk_layer(layer_name):
         return False
 
     weight = getattr(layer, "weight", None)
@@ -1168,7 +1447,7 @@ def apply_bf12_linear_if_packed(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Execute `x @ W^T (+ bias)` if `layer` holds `BF12CSRWeight` or `BF12ColSkipWeight`."""
-    global _LAST_AOT_GEMV_STREAM_L2_EVICT
+    global _LAST_AOT_GEMV_STREAM_L2_EVICT, _LAST_AOT_GEMV_L2_PREFETCHED_BYTES
     colskip: Any = getattr(layer, "_bf12_colskip_weight", None)
     if isinstance(colskip, BF12ColSkipWeight):
         if x.dtype != torch.bfloat16 or not x.is_cuda:
@@ -1195,10 +1474,12 @@ def apply_bf12_linear_if_packed(
     # Ultra-low-overhead hot decode fast path (`1 <= M <= 16`): single direct ctypes call
     # using pre-cached raw C integer pointers on `BF12AotGemvCache` (`0` dict/tuple lookups).
     if 1 <= m <= 16 and m <= bf12_aot_gemv_max_m() and is_bf12_aot_gemv_enabled():
+        gemv_v4_fn = _BF12UG_GEMV_V4_FN
         gemv_fn = _BF12UG_GEMV_FN
-        if gemv_fn is None and load_bf12_unpack_gemm_lib() is not None:
+        if gemv_v4_fn is None and gemv_fn is None and load_bf12_unpack_gemm_lib() is not None:
+            gemv_v4_fn = _BF12UG_GEMV_V4_FN
             gemv_fn = _BF12UG_GEMV_FN
-        if gemv_fn is not None:
+        if gemv_v4_fn is not None or gemv_fn is not None:
             cache = getattr(layer, "_bf12_aot_gemv_cache", None)
             if not isinstance(cache, BF12AotGemvCache):
                 cache = ensure_bf12_aot_gemv_cache(
@@ -1213,38 +1494,64 @@ def apply_bf12_linear_if_packed(
                 if isinstance(bias, torch.Tensor) and bias.dtype == torch.bfloat16
                 else None
             )
-            evict_flag = (
-                0
-                if (cache.l2_prefetched_flag or not is_bf12_aot_gemv_stream_l2_enabled())
-                else 1
-            )
+            l2_bytes = resolve_bf12_aot_gemv_l2_prefetched_bytes(cache)
+            evict_flag = 1 if l2_bytes == 0 else 0
+            _LAST_AOT_GEMV_L2_PREFETCHED_BYTES = l2_bytes
             _LAST_AOT_GEMV_STREAM_L2_EVICT = evict_flag
             stream_ptr = (
                 int(torch.cuda.current_stream(flat.device).cuda_stream)
                 if flat.device.type == "cuda"
                 else 0
             )
-            err = int(
-                gemv_fn(
-                    flat.data_ptr(),
-                    cache.packed_dense_ptr,
-                    cache.csr_row_ptr_ptr,
-                    cache.csr_col_val_ptr,
-                    bias_contig.data_ptr() if bias_contig is not None else 0,
-                    out.data_ptr(),
-                    0,
-                    m,
-                    cache.n_rows,
-                    cache.k_cols,
-                    cache.nnz,
-                    cache.lut0,
-                    cache.lut1,
-                    cache.lut2,
-                    cache.lut3,
-                    evict_flag,
-                    stream_ptr,
+            if gemv_v4_fn is not None:
+                err = int(
+                    gemv_v4_fn(
+                        flat.data_ptr(),
+                        cache.k_cols,
+                        0,
+                        0,
+                        1e-5,
+                        cache.packed_dense_ptr,
+                        cache.csr_row_ptr_ptr,
+                        cache.csr_col_val_ptr,
+                        bias_contig.data_ptr() if bias_contig is not None else 0,
+                        0,
+                        out.data_ptr(),
+                        0,
+                        m,
+                        cache.n_rows,
+                        cache.k_cols,
+                        cache.nnz,
+                        cache.lut0,
+                        cache.lut1,
+                        cache.lut2,
+                        cache.lut3,
+                        l2_bytes,
+                        stream_ptr,
+                    )
                 )
-            )
+            else:
+                err = int(
+                    gemv_fn(
+                        flat.data_ptr(),
+                        cache.packed_dense_ptr,
+                        cache.csr_row_ptr_ptr,
+                        cache.csr_col_val_ptr,
+                        bias_contig.data_ptr() if bias_contig is not None else 0,
+                        out.data_ptr(),
+                        0,
+                        m,
+                        cache.n_rows,
+                        cache.k_cols,
+                        cache.nnz,
+                        cache.lut0,
+                        cache.lut1,
+                        cache.lut2,
+                        cache.lut3,
+                        evict_flag,
+                        stream_ptr,
+                    )
+                )
             if err != 0:
                 raise RuntimeError(f"bf12ug_gemv_m1_16 failed with code {err}")
             if bias is not None and bias_contig is None:
@@ -1395,12 +1702,371 @@ class _BF12QuantMethodProxy:
         return out
 
 
+def register_latent_moe_layer(moe_mod: Any) -> int:
+    moe_id = id(moe_mod)
+    _REGISTERED_LATENT_MOE[moe_id] = weakref.ref(moe_mod)
+    return moe_id
+
+
+def try_fused_latent_moe_up(
+    moe: Any,
+    routed_output: torch.Tensor,
+    shared_output: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Attempt 1-launch AoT SM121 `ABI v4` `RMSNorm(full_k) + slice + BF12+CSR GEMV (+ shared_output)`."""
+    if not is_fused_latent_moe_up_enabled() or not is_bf12_aot_gemv_enabled():
+        return None
+    if torch is None or not isinstance(routed_output, torch.Tensor):
+        return None
+    if routed_output.dtype != torch.bfloat16 or not routed_output.is_cuda:
+        return None
+
+    up_proj = getattr(moe, "routed_expert_up_proj", None)
+    norm = getattr(moe, "routed_expert_norm", None)
+    if up_proj is None or norm is None:
+        return None
+    packed = getattr(up_proj, "_bf12_csr_weight", None)
+    if packed is None:
+        return None
+    norm_w = getattr(norm, "weight", None)
+    if not isinstance(norm_w, torch.Tensor) or norm_w.dtype != torch.bfloat16:
+        return None
+    rms_eps = float(
+        getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-5))
+    )
+
+    flat_routed = (
+        routed_output
+        if routed_output.ndim == 2
+        else routed_output.reshape(-1, routed_output.shape[-1])
+    )
+    m = int(flat_routed.shape[0])
+    full_k = int(flat_routed.shape[1])
+    if m < 1 or m > 16 or m > bf12_aot_gemv_max_m():
+        return None
+
+    cache = getattr(up_proj, "_bf12_aot_gemv_cache", None)
+    if not isinstance(cache, BF12AotGemvCache):
+        cache = ensure_bf12_aot_gemv_cache(
+            packed, lut_u32=getattr(up_proj, "_bf12_lut_u32", None)
+        )
+        up_proj._bf12_aot_gemv_cache = cache  # type: ignore[attr-defined]
+
+    k_shard = cache.k_cols
+    tp_size = int(getattr(up_proj, "tp_size", 1) or 1)
+    input_is_parallel = bool(getattr(up_proj, "input_is_parallel", True))
+    if not input_is_parallel and tp_size > 1:
+        tp_rank = int(getattr(up_proj, "tp_rank", 0) or 0)
+        if k_shard * tp_size != full_k or not (0 <= tp_rank < tp_size):
+            return None
+        slice_col_offset = tp_rank * k_shard
+    else:
+        if k_shard != full_k:
+            return None
+        slice_col_offset = 0
+
+    bias = (
+        getattr(up_proj, "bias", None)
+        if not getattr(up_proj, "skip_bias_add", False)
+        else None
+    )
+    out = apply_bf12_fused_rmsnorm_slice_gemv_m1_16(
+        packed,
+        routed_output,
+        slice_col_offset=slice_col_offset,
+        rms_weight=norm_w,
+        rms_eps=rms_eps,
+        residual_add=shared_output,
+        bias=bias,
+        lut_u32=getattr(up_proj, "_bf12_lut_u32", None),
+    )
+    if out is None:
+        return None
+
+    l2_plan = getattr(up_proj, "_nemochonk_l2pf_plan", None)
+    if l2_plan is not None and routed_output.is_cuda:
+        from .l2_prefetch import L2Prefetcher
+
+        L2Prefetcher.get(routed_output.device).issue(l2_plan, m)
+    return out
+
+
+def apply_registered_fused_latent_moe_up(
+    moe_id: int,
+    routed_output: torch.Tensor,
+    shared_output: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Custom-op runtime dispatch for `MistralLatentMoE.routed_expert_up_proj` (`M = 1..16` fused, `M > 16` stock fallback)."""
+    ref = _REGISTERED_LATENT_MOE.get(int(moe_id))
+    moe = ref() if ref is not None else None
+    if moe is None:
+        raise RuntimeError(f"unregistered MistralLatentMoE layer id {moe_id}")
+
+    fused = try_fused_latent_moe_up(moe, routed_output, shared_output=shared_output)
+    if fused is not None:
+        return fused
+
+    normed = moe.routed_expert_norm(routed_output)
+    routed_up, _ = moe.routed_expert_up_proj(normed)
+    if shared_output is not None:
+        return shared_output + routed_up
+    return routed_up
+
+
+def _ensure_latent_moe_custom_op_registered() -> bool:
+    global _LATENT_MOE_CUSTOM_OP_REGISTERED
+    if _LATENT_MOE_CUSTOM_OP_REGISTERED:
+        return True
+    try:
+        from vllm.utils.torch_utils import direct_register_custom_op
+    except ImportError:
+        return False
+
+    def _nemochonk_fused_latent_moe_up(
+        routed_output: torch.Tensor,
+        shared_output: torch.Tensor,
+        moe_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        del out_features
+        return apply_registered_fused_latent_moe_up(
+            int(moe_id), routed_output, shared_output=shared_output
+        )
+
+    def _nemochonk_fused_latent_moe_up_fake(
+        routed_output: torch.Tensor,
+        shared_output: torch.Tensor,
+        moe_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        del shared_output, moe_id
+        return routed_output.new_empty((*routed_output.shape[:-1], int(out_features)))
+
+    def _nemochonk_fused_latent_moe_up_nores(
+        routed_output: torch.Tensor,
+        moe_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        del out_features
+        return apply_registered_fused_latent_moe_up(
+            int(moe_id), routed_output, shared_output=None
+        )
+
+    def _nemochonk_fused_latent_moe_up_nores_fake(
+        routed_output: torch.Tensor,
+        moe_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        del moe_id
+        return routed_output.new_empty((*routed_output.shape[:-1], int(out_features)))
+
+    if not hasattr(getattr(torch.ops, "vllm", None), "nemochonk_fused_latent_moe_up"):
+        direct_register_custom_op(
+            op_name="nemochonk_fused_latent_moe_up",
+            op_func=_nemochonk_fused_latent_moe_up,
+            fake_impl=_nemochonk_fused_latent_moe_up_fake,
+        )
+    if not hasattr(getattr(torch.ops, "vllm", None), "nemochonk_fused_latent_moe_up_nores"):
+        direct_register_custom_op(
+            op_name="nemochonk_fused_latent_moe_up_nores",
+            op_func=_nemochonk_fused_latent_moe_up_nores,
+            fake_impl=_nemochonk_fused_latent_moe_up_nores_fake,
+        )
+    _LATENT_MOE_CUSTOM_OP_REGISTERED = True
+    return True
+
+
+def _make_latent_moe_forward_wrapper(
+    orig_forward: Any,
+    *,
+    all_reduce_fn: Any = None,
+    overlap_reg: Any = None,
+    local_router_logits_fn: Any = None,
+) -> Any:
+    if getattr(orig_forward, "_spark_nemochonk_fused_latent_up_wrapped", False):
+        return orig_forward
+
+    def wrapped_latent_moe_forward(
+        self: Any,
+        ffn_input: Any,
+        router_input: Any,
+        down_proj_input: Any,
+        *,
+        scatter: Any = None,
+        gather_routed: Any = None,
+    ) -> Any:
+        if (
+            not is_fused_latent_moe_up_enabled()
+            or scatter is not None
+            or gather_routed is not None
+            or torch is None
+        ):
+            return orig_forward(
+                self,
+                ffn_input,
+                router_input,
+                down_proj_input,
+                scatter=scatter,
+                gather_routed=gather_routed,
+            )
+
+        moe_id = getattr(self, "_nemochonk_latent_moe_id", None)
+        if moe_id is None:
+            moe_id = register_latent_moe_layer(self)
+            self._nemochonk_latent_moe_id = moe_id
+
+        router_logits, _ = self.gate(router_input)
+        routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+        routed_output = self.experts(routed_input, router_logits)
+
+        ar_fn = all_reduce_fn
+        if ar_fn is None:
+            try:
+                from vllm.distributed import tensor_model_parallel_all_reduce as ar_fn
+            except ImportError:
+                ar_fn = lambda t: t  # noqa: E731
+
+        out_dim = int(
+            getattr(
+                self,
+                "hidden_size",
+                getattr(
+                    self.routed_expert_up_proj,
+                    "output_size",
+                    getattr(self.routed_expert_up_proj, "_bf12_orig_shape", (5632, 0))[0],
+                ),
+            )
+        )
+        has_vllm_ops = _ensure_latent_moe_custom_op_registered() and hasattr(
+            getattr(torch.ops, "vllm", None), "nemochonk_fused_latent_moe_up"
+        )
+
+        overlap_active = (
+            bool(getattr(self, "_overlap_shared_experts", False))
+            and isinstance(ffn_input, torch.Tensor)
+            and overlap_reg is not None
+            and id(self) in overlap_reg
+            and hasattr(getattr(torch.ops, "vllm", None), "ml5_shared_experts_fork")
+        )
+        def _issue_post_join_prefetch_if_any() -> None:
+            post_join_plan = getattr(self, "_nemochonk_l2pf_post_join_plan", None)
+            if (
+                post_join_plan is not None
+                and isinstance(routed_output, torch.Tensor)
+                and routed_output.is_cuda
+            ):
+                from .l2_prefetch import L2Prefetcher
+
+                self._nemochonk_l2pf_post_join_issued = True
+                num_toks = int(routed_output.reshape(-1, routed_output.shape[-1]).shape[0])
+                L2Prefetcher.get(routed_output.device).issue(post_join_plan, num_toks)
+
+        if overlap_active:
+            overlap_reg[id(self)][2].record(torch.cuda.current_stream(ffn_input.device))
+            routed_output = ar_fn(routed_output)
+            tok = torch.ops.vllm.ml5_shared_experts_fork(
+                ffn_input, routed_output, id(self)
+            )
+            shared_output = torch.ops.vllm.ml5_shared_experts_join(
+                tok, ffn_input, routed_output, id(self), out_dim
+            )
+            if has_vllm_ops:
+                combined = torch.ops.vllm.nemochonk_fused_latent_moe_up(
+                    routed_output, shared_output, int(moe_id), out_dim
+                )
+            else:
+                combined = apply_registered_fused_latent_moe_up(
+                    int(moe_id), routed_output, shared_output=shared_output
+                )
+            _issue_post_join_prefetch_if_any()
+            if getattr(self, "reduce_combined", False):
+                combined = ar_fn(combined)
+            return None, combined
+
+        if bool(getattr(self, "_overlap_shared_experts", False)):
+            routed_output = ar_fn(routed_output)
+
+        if bool(getattr(self, "up_sharded", False)):
+            shared_output = self.shared_experts(ffn_input)
+            if has_vllm_ops:
+                combined = torch.ops.vllm.nemochonk_fused_latent_moe_up(
+                    routed_output, shared_output, int(moe_id), out_dim
+                )
+            else:
+                combined = apply_registered_fused_latent_moe_up(
+                    int(moe_id), routed_output, shared_output=shared_output
+                )
+            _issue_post_join_prefetch_if_any()
+            if getattr(self, "reduce_combined", False):
+                combined = ar_fn(combined)
+            return None, combined
+
+        if has_vllm_ops:
+            routed_up = torch.ops.vllm.nemochonk_fused_latent_moe_up_nores(
+                routed_output, int(moe_id), out_dim
+            )
+        else:
+            routed_up = apply_registered_fused_latent_moe_up(
+                int(moe_id), routed_output, shared_output=None
+            )
+        shared_output = self.shared_experts(ffn_input)
+        _issue_post_join_prefetch_if_any()
+        return routed_up, shared_output
+
+    wrapped_latent_moe_forward._spark_nemochonk_fused_latent_up_wrapped = True  # type: ignore[attr-defined]
+    wrapped_latent_moe_forward._spark_nemochonk_orig = orig_forward  # type: ignore[attr-defined]
+    return wrapped_latent_moe_forward
+
+
+def install_fused_latent_moe_up_hook(root: Any = None) -> bool:
+    """Idempotently wrap `MistralLatentMoE.forward` for fused `RMSNorm + slice + BF12+CSR GEMV + residual_add`."""
+    global _LATENT_MOE_CLS_HOOKED
+    _ensure_latent_moe_custom_op_registered()
+    hooked_any = False
+
+    try:
+        from vllm.models.mistral.mistral_large5.nvidia import moe as moe_mod
+
+        cls = getattr(moe_mod, "MistralLatentMoE", None)
+        if cls is not None and hasattr(cls, "forward"):
+            orig_fwd = cls.forward
+            if not getattr(orig_fwd, "_spark_nemochonk_fused_latent_up_wrapped", False):
+                cls.forward = _make_latent_moe_forward_wrapper(
+                    orig_fwd,
+                    all_reduce_fn=getattr(moe_mod, "tensor_model_parallel_all_reduce", None),
+                    overlap_reg=getattr(moe_mod, "_OVERLAP_SHARED_REG", None),
+                    local_router_logits_fn=getattr(moe_mod, "local_router_logits", None),
+                )
+            _LATENT_MOE_CLS_HOOKED = True
+            hooked_any = True
+    except ImportError:
+        pass
+
+    if root is not None and hasattr(root, "named_modules"):
+        for _, mod in root.named_modules():
+            if (
+                mod.__class__.__name__ == "MistralLatentMoE"
+                or hasattr(mod, "routed_expert_up_proj")
+                and hasattr(mod, "routed_expert_norm")
+            ):
+                register_latent_moe_layer(mod)
+                cls_m = mod.__class__
+                if hasattr(cls_m, "forward") and not getattr(
+                    cls_m.forward, "_spark_nemochonk_fused_latent_up_wrapped", False
+                ):
+                    cls_m.forward = _make_latent_moe_forward_wrapper(cls_m.forward)
+                hooked_any = True
+
+    return hooked_any or _LATENT_MOE_CLS_HOOKED
+
+
 def install_bf12_trunk_hooks(root: Any, *, parent_for_lm_head: Any = None) -> int:
-    """Attach `_BF12QuantMethodProxy`, SM121 DSA/Indexer hooks, and SM121 L2 prefetch windows under `root`."""
+    """Attach `_BF12QuantMethodProxy`, SM121 DSA/Indexer hooks, fused LatentMoE up-proj, and SM121 L2 prefetch windows under `root`."""
     from .l2_prefetch import install_model_l2_prefetch_hooks
     from .sm121_dsa import install_sm121_dsa_hooks
 
     install_sm121_dsa_hooks(root=root)
+    install_fused_latent_moe_up_hook(root=root)
     install_model_l2_prefetch_hooks(root, parent_for_lm_head=parent_for_lm_head)
     if not is_bf12_trunk_enabled():
         return 0
@@ -1408,9 +2074,7 @@ def install_bf12_trunk_hooks(root: Any, *, parent_for_lm_head: Any = None) -> in
     for name, mod in root.named_modules():
         if "vision_encoder" in name or "vision_language" in name or "patch_merger" in name:
             continue
-        if name in ("w_decay_beta", "conv1d", "gate") or name.endswith(
-            (".w_decay_beta", ".conv1d", ".gate")
-        ):
+        if _is_excluded_bf12_trunk_layer(name):
             continue
         qm = getattr(mod, "quant_method", None)
         if qm is None or isinstance(qm, _BF12QuantMethodProxy):
@@ -1442,9 +2106,11 @@ __all__ = [
     "BF12_OUTLIER_CODE",
     "apply_bf12_aot_gemv_m1_16",
     "apply_bf12_colskip_w2",
+    "apply_bf12_fused_rmsnorm_slice_gemv_m1_16",
     "apply_bf12_linear_if_packed",
     "apply_bf12_tc_gemm_m17_128",
     "apply_registered_clamped_relu2_w2",
+    "apply_registered_fused_latent_moe_up",
     "bf12_aot_gemv_max_m",
     "bf12_max_gemv_rows",
     "bf12_tc_gemm_min_m",
@@ -1456,6 +2122,7 @@ __all__ = [
     "fast_unpack_bf12_csr_weight",
     "flush_pending_bf12_compiles",
     "install_bf12_trunk_hooks",
+    "install_fused_latent_moe_up_hook",
     "is_bf12_aot_gemv_enabled",
     "is_bf12_aot_gemv_stream_l2_enabled",
     "is_bf12_fast_unpack_enabled",
@@ -1465,7 +2132,10 @@ __all__ = [
     "is_bf12_w2_zeroskip_enabled",
     "is_eligible_bf12_colskip_shape",
     "is_eligible_bf12_shape",
+    "is_fused_latent_moe_up_enabled",
+    "is_routed_expert_up_proj_layer_name",
     "is_w2_colskip_layer_name",
+    "last_bf12_aot_gemv_l2_prefetched_bytes",
     "last_bf12_aot_gemv_stream_l2_evict",
     "load_bf12_unpack_gemm_lib",
     "pack_bf12_colskip_weight",
@@ -1475,7 +2145,10 @@ __all__ = [
     "register_bf12_l2_prefetched_ptr",
     "register_bf12_l2_prefetched_weight",
     "register_colskip_w2_layer",
+    "register_latent_moe_layer",
+    "resolve_bf12_aot_gemv_l2_prefetched_bytes",
     "resolve_bf12_aot_gemv_stream_l2_evict",
+    "try_fused_latent_moe_up",
     "unpack_bf12_any_weight",
     "unpack_bf12_colskip_weight_reference",
 ]

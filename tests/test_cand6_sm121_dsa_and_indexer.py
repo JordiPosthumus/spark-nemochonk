@@ -1910,7 +1910,7 @@ class TestCand6SM121DsaAndIndexer(unittest.TestCase):
         self.assertIn("sm121_dsa_indexer.cu", dockerfile_txt)
         self.assertIn("/opt/spark-nemochonk/libsm121_dsa_indexer.so", dockerfile_txt)
         self.assertIn("-arch=sm_121", dockerfile_txt)
-        self.assertIn("sm121_dsa_abi_version() == 1", dockerfile_txt)
+        self.assertIn("sm121_dsa_abi_version() == 2", dockerfile_txt)
 
         plugin_txt = (PKG_SRC / "spark_nemochonk" / "plugin.py").read_text(encoding="utf-8")
         self.assertIn("install_sm121_dsa_hooks", plugin_txt)

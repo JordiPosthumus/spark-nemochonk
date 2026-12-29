@@ -36,6 +36,7 @@
 #include <cstring>
 
 #ifdef __CUDACC__
+#include <cuda_runtime.h>
 #define DSA_HD __host__ __device__ __forceinline__
 #define DSA_UNROLL _Pragma("unroll")
 #else
@@ -54,6 +55,9 @@ constexpr int kIndexerDefaultTopK = 2048;
 constexpr int kIndexerMaxTopK = 4096;
 constexpr int kIndexerTopKThreads = 512;
 constexpr int kIndexerScoreThreads = 128;
+constexpr int kIndexerPrologueMaxM = 64;
+constexpr int kIndexerPrologueThreads = 256;
+constexpr float kFp8E4M3Max = 448.0f;
 
 // Mistral 5 Flash Sparse MQA fixed `0-ULP` segment-tree constants:
 constexpr int kMqaHeadDim = 256;
@@ -67,7 +71,7 @@ constexpr int kMqaBlockI = 64;
 constexpr int kMqaSegChunks = 2;
 constexpr int kMqaSegmentKeys = kMqaBlockI * kMqaSegChunks;  // 128 keys/segment
 constexpr int kMqaCtaThreads = 256;                          // 8 warps x 32 lanes
-constexpr int kMqaDefaultDecodeMaxM = 7;                     // M < 8 -> decode, M >= 8 -> extend
+constexpr int kMqaDefaultDecodeMaxM = 47;                    // M <= 47 -> split-I decode (saturates 48 SMs!), M >= 48 -> extend
 
 // Base-2 <-> natural-log conversion constants matching `vllm.triton_utils` (`LOG2E`, `LOGE2`):
 constexpr float kLog2Ef = 1.4426950408889634f;
@@ -162,6 +166,98 @@ DSA_HD float dsa_log2f(float x) {
 #endif
 }
 
+DSA_HD float dsa_fsqrt_rn(float a) {
+#if defined(__CUDA_ARCH__)
+    return __fsqrt_rn(a);
+#else
+    return std::sqrt(a);
+#endif
+}
+
+DSA_HD float dsa_fabs(float a) {
+#if defined(__CUDA_ARCH__)
+    return fabsf(a);
+#else
+    return std::fabs(a);
+#endif
+}
+
+// Exact Mistral 5 Flash `_ue8m0_scale_from_amax` (`vllm/.../nvidia/indexer.py`):
+//   amax = maximum(amax, amax_floor)
+//   scale = bitcast_f32((bitcast_u32(amax / 448.0f) + 0x007FFFFFu) & 0x7F800000u)
+//   quant_scale = (scale == 0.0f) ? 0.0f : (1.0f / scale)
+DSA_HD void dsa_ue8m0_scale_from_amax(
+    float amax,
+    float amax_floor,
+    float& out_scale,
+    float& out_quant_scale,
+    uint32_t& out_scale_bits
+) {
+    const float eff_amax = dsa_fmax(amax, amax_floor);
+    const float raw = dsa_fdiv_rn(eff_amax, kFp8E4M3Max);
+    const uint32_t scale_bits = (dsa_f32_to_u32(raw) + 0x007FFFFFu) & 0x7F800000u;
+    const float scale = dsa_u32_to_f32(scale_bits);
+    out_scale = scale;
+    out_quant_scale = (scale == 0.0f) ? 0.0f : dsa_fdiv_rn(1.0f, scale);
+    out_scale_bits = scale_bits;
+}
+
+// Encode planar 4-byte scale word in `MistralIndexerCache` (FP32 scale or `pack_ue8m0_x4`):
+DSA_HD uint32_t dsa_encode_k_scale_word(uint32_t scale_bits, int use_mx_scale) {
+    if (use_mx_scale != 0) {
+        const uint32_t exp_u8 = (scale_bits >> 23) & 0xFFu;
+        return exp_u8 * 0x01010101u;
+    }
+    return scale_bits;
+}
+
+// Exact IEEE-754 round-to-nearest-even + finite-saturating `float32 -> float8_e4m3fn` (`0-ULP`
+// parity with `torch.clamp(val, -448.0, 448.0).to(torch.float8_e4m3fn)` & `cvt.rn.satfinite.e4m3x2.f32`).
+DSA_HD uint8_t dsa_f32_to_fp8_e4m3fn_rn_sat(float val) {
+    const uint32_t raw_bits = dsa_f32_to_u32(val);
+    const uint32_t sign = (raw_bits >> 24) & 0x80u;
+    const uint32_t abs_bits = raw_bits & 0x7FFFFFFFu;
+    if (abs_bits > 0x7F800000u) {
+        return static_cast<uint8_t>(sign | 0x7Fu);
+    }
+    if (abs_bits >= 0x43E00000u) {  // |val| >= 448.0f
+        return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    if (abs_bits == 0u) {
+        return static_cast<uint8_t>(sign);
+    }
+    const uint32_t f32_exp = (abs_bits >> 23) & 0xFFu;
+    const uint32_t f32_mant = abs_bits & 0x7FFFFFu;
+    if (f32_exp < 121u) {
+        const uint32_t sig = (f32_exp > 0u) ? ((1u << 23) | f32_mant) : (f32_mant << 1);
+        const uint32_t shift = 141u - f32_exp;
+        if (shift > 25u) {
+            return static_cast<uint8_t>(sign);
+        }
+        uint32_t q = sig >> shift;
+        const uint32_t rem = sig & ((1u << shift) - 1u);
+        const uint32_t half = 1u << (shift - 1u);
+        if (rem > half || (rem == half && (q & 1u) != 0u)) {
+            ++q;
+        }
+        return static_cast<uint8_t>(sign | q);
+    }
+    uint32_t e8 = f32_exp - 120u;
+    uint32_t q = f32_mant >> 20;
+    const uint32_t rem = f32_mant & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (q & 1u) != 0u)) {
+        ++q;
+        if (q == 8u) {
+            q = 0u;
+            ++e8;
+        }
+    }
+    if (e8 > 15u || (e8 == 15u && q >= 7u)) {
+        return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    return static_cast<uint8_t>(sign | (e8 << 3) | q);
+}
+
 // Exact IEEE-754 round-to-nearest-even binary32 -> bfloat16 matching SM121 `cvt.rn.bf16.f32`.
 DSA_HD uint16_t dsa_f32_to_bf16_rn(float f) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -203,6 +299,28 @@ DSA_HD float dsa_fp8_e4m3fn_to_f32(uint8_t b) {
         return (sign != 0u) ? -mag : mag;
     }
     return dsa_u32_to_f32(sign | ((exp + 120u) << 23) | (mant << 20));
+}
+
+// Hardware SM89+/SM121 paired `float8_e4m3fn x 2 -> float16x2 -> float32 x 2` (`0-ULP` exact
+// across all 254 finite `e4m3fn` byte values since min subnormal `2^-9` is normal in IEEE-754 FP16).
+DSA_HD void dsa_fp8x2_e4m3fn_to_f32x2(uint16_t pair_u16, float& f0, float& f1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    asm(
+        "{\n\t"
+        ".reg .b32 h2;\n\t"
+        ".reg .b16 lo, hi;\n\t"
+        "cvt.rn.f16x2.e4m3x2 h2, %2;\n\t"
+        "mov.b32 {lo, hi}, h2;\n\t"
+        "cvt.f32.f16 %0, lo;\n\t"
+        "cvt.f32.f16 %1, hi;\n\t"
+        "}"
+        : "=f"(f0), "=f"(f1)
+        : "h"(pair_u16)
+    );
+#else
+    f0 = dsa_fp8_e4m3fn_to_f32(static_cast<uint8_t>(pair_u16 & 0xFFu));
+    f1 = dsa_fp8_e4m3fn_to_f32(static_cast<uint8_t>((pair_u16 >> 8) & 0xFFu));
+#endif
 }
 
 // Order-preserving bijection over IEEE-754 float32 scores (`-0.0f` and `+0.0f` canonicalized

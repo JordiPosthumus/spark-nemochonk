@@ -426,9 +426,10 @@ def try_cert2_screened_get_logits(
     )
     if int(exp_idx.shape[0]) < m or max_num_reqs <= 0:
         return None
+    exp_idx = exp_idx[:m]
     if exp_idx.dtype != torch.int64:
         exp_idx = exp_idx.to(torch.int64)
-    exp_idx_c = exp_idx[:m].contiguous()
+    exp_idx_c = exp_idx.contiguous()
 
     use_coupled_gumbel = (
         ctx.seeds_gpu is not None

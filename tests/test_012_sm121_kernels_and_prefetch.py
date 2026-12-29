@@ -528,7 +528,8 @@ class TestSparkNemoChonk012(unittest.TestCase):
         self.assertEqual(env["VLLM_ML5_GDP_FUSED_DECODE_PREP"], "1")
         self.assertEqual(env["VLLM_ML5_MTP_DRAFT_LMHEAD_BITS"], "3")
         self.assertEqual(env["VLLM_NEMOCHONK_CERT2_MAX_M"], "64")
-        self.assertEqual(env["VLLM_NEMOCHONK_EARNED_DRAFT_DEPTH"], "1")
+        self.assertEqual(env["VLLM_NEMOCHONK_EARNED_DRAFT_DEPTH"], "0")
+        self.assertEqual(env["VLLM_NEMOCHONK_EOS_DRAFT_STOP"], "0")
         self.assertEqual(env["VLLM_NEMOCHONK_L2_PREFETCH"], "1")
         self.assertEqual(env["VLLM_NEMOCHONK_ZERO_SKIP_SHARED_W2_MIN_M"], "2")
         spec_idx = resolved["serve_args"].index("--speculative-config") + 1

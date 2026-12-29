@@ -11,7 +11,7 @@
 // v3 SM121 upgrades (`zs_abi_version() == 3`):
 //   1. GB10 24 MiB L2 Cache Protection: all streaming cold expert weight & UE8M0 scale
 //      loads (`w1`, `sf`, `W`, `Z`) use inline PTX
-//      `ld.global.nc.L1::no_allocate.L2::evict_first.{u32,v2.u32,v4.u32}`, preventing
+//      `ld.global.cs.{u32,v2.u32,v4.u32}` (`LDG.E.EF` evict-first in L1 & L2), preventing
 //      512-expert MoE scans from evicting `L2::evict_last`-prefetched BF12 trunk weights
 //      and hot activations.
 //   2. Full-bandwidth `64-bit uint2` (`TR_PAIR = 512`, `NT_PAIRS = 3`, `256 B/warp`)
@@ -34,6 +34,7 @@
 //       zero_skip.cu -o libzskip_host.dylib
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +45,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if !defined(__NVCC__) && !defined(__launch_bounds__)
+#define __launch_bounds__(...)
+#endif
 #define ZS_HD __host__ __device__ __forceinline__
 #define ZS_DEV __device__ __forceinline__
 #else
@@ -93,7 +97,7 @@ struct Slot {
     int r[MR];
 };
 
-ZS_HD uint32_t f32_as_u32(float f) {
+[[maybe_unused]] ZS_HD uint32_t f32_as_u32(float f) {
 #ifdef __CUDA_ARCH__
     return __float_as_uint(f);
 #else
@@ -131,11 +135,21 @@ ZS_HD uint32_t byte_perm_u32(uint32_t a, uint32_t b, uint32_t sel) {
 #endif
 }
 
-// Streaming cold expert weight/scale global loads with SM121 L1 no-allocate + L2 evict-first.
+// Bijective 512-float SMEM bank-conflict-free swizzle (`0` extra SMEM bytes):
+// eliminates the 16-way bank conflict on `red[w][l * 16 + j]` writes and `red[k][i]` reads.
+ZS_HD int swiz512(int seg, int j) {
+    return (j << 5) | ((seg & 1) << 4) | ((seg >> 1) ^ j);
+}
+
+ZS_HD int swiz512_idx(int i) {
+    return swiz512(i >> 4, i & 15);
+}
+
+// Streaming cold expert weight/scale global loads with SM121 `ld.global.cs` (`LDG.E.EF` evict-first).
 ZS_HD uint32_t ld_stream_u32(const void* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t v;
-    asm("ld.global.nc.L1::no_allocate.L2::evict_first.u32 %0, [%1];"
+    asm("ld.global.cs.u32 %0, [%1];"
         : "=r"(v)
         : "l"(ptr));
     return v;
@@ -151,7 +165,7 @@ ZS_HD uint32_t ld_stream_u32(const void* ptr) {
 ZS_HD uint2 ld_stream_u2(const void* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint2 v;
-    asm("ld.global.nc.L1::no_allocate.L2::evict_first.v2.u32 {%0, %1}, [%2];"
+    asm("ld.global.cs.v2.u32 {%0, %1}, [%2];"
         : "=r"(v.x), "=r"(v.y)
         : "l"(ptr));
     return v;
@@ -167,7 +181,7 @@ ZS_HD uint2 ld_stream_u2(const void* ptr) {
 ZS_HD uint4 ld_stream_u4(const void* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint4 v;
-    asm("ld.global.nc.L1::no_allocate.L2::evict_first.v4.u32 {%0, %1, %2, %3}, [%4];"
+    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
         : "l"(ptr));
     return v;
@@ -206,7 +220,7 @@ ZS_HD void dec4(uint32_t x, float& a, float& b, float& c, float& d) {
     d = u32_as_f32(q & 0xFFFF0000u);
 }
 
-ZS_HD uint16_t f32_to_bf16_satfinite_rn(float f) {
+[[maybe_unused]] ZS_HD uint16_t f32_to_bf16_satfinite_rn(float f) {
 #ifdef __CUDA_ARCH__
     uint32_t r;
     asm("cvt.rn.satfinite.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(0.0f), "f"(f));
@@ -381,7 +395,7 @@ __global__ void tile_cols(const uint8_t* src, uint32_t* dst) {
 }
 
 // v3 `sparse_w2`: `NT_PAIRS = 3` (`TR_PAIR = 512`), 64-bit `uint2` (`256 B/warp`)
-// `L1::no_allocate.L2::evict_first` streaming loads, static-quarter warp column
+// `ld.global.cs` streaming loads, static-quarter warp column
 // assignment (`w = (c >> 3) & 3`), and per-slot `sum[r, K]` output.
 template <int N, class ID, int NW, int U, int P, bool PREACT>
 __global__ void sparse_w2(
@@ -492,12 +506,13 @@ __global__ void sparse_w2(
         }
     }
     #pragma unroll
-    for (int j = 0; j < 16; j++) red[w][l * 16 + j] = acc[j];
+    for (int j = 0; j < 16; j++) red[w][swiz512(l, j)] = acc[j];
     __syncthreads();
     const float r_weight = rw[r];
     for (int i = t; i < TR_PAIR; i += NW * 32) {
+        const int si = swiz512_idx(i);
         float p = 0.0f;
-        for (int k = 0; k < NW; k++) p += red[k][i];
+        for (int k = 0; k < NW; k++) p += red[k][si];
         atomicAdd(&out[size_t(r) * K + tile_pair * TR_PAIR + i], p * r_weight);
     }
 }
@@ -706,7 +721,7 @@ __device__ __forceinline__ void second_shared(
     #pragma unroll
     for (int m = 0; m < M; m++) {
         #pragma unroll
-        for (int j = 0; j < 16; j++) red[w][m][l * 16 + j] = acc[m][j];
+        for (int j = 0; j < 16; j++) red[w][m][swiz512(l, j)] = acc[m][j];
     }
     __syncthreads();
     #pragma unroll
@@ -714,16 +729,17 @@ __device__ __forceinline__ void second_shared(
         const int r = q.r[m];
         const float r_weight = rw[r];
         for (int i = t; i < TR_PAIR; i += NW * 32) {
+            const int si = swiz512_idx(i);
             float p = 0.0f;
             #pragma unroll
-            for (int k = 0; k < NW; k++) p += red[k][m][i];
+            for (int k = 0; k < NW; k++) p += red[k][m][si];
             atomicAdd(&out[size_t(r) * K + tile_pair * TR_PAIR + i], p * r_weight);
         }
     }
 }
 
 template <int N, int NW, int U, int P, bool PREACT>
-__global__ void fc2_shared(
+__global__ __launch_bounds__(128, 3) void fc2_shared(
     const Slot* slots, const float* inter, const uint8_t* W, const uint8_t* Z,
     const float* rw, float* out, int n_valid, float s, float is
 ) {
@@ -888,12 +904,49 @@ struct Ops {
         return launch_run<true>(inter, W, S, ids, id64, rw, sum, out, rt, topk, E, n_valid, s, st);
     }
 
+    static void ensure_shared_smem_carveout() {
+#ifdef CUDART_VERSION
+        static std::atomic<uint64_t> s_carveout_mask{0};
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+            return;
+        }
+        const uint64_t dev_bit = 1ULL << static_cast<unsigned>(dev);
+        if ((s_carveout_mask.load(std::memory_order_relaxed) & dev_bit) != 0ULL) {
+            return;
+        }
+        (void)cudaFuncSetAttribute(
+            fc1_shared<N, 1, 2, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            fc1_shared<N, 1, 2, true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            fc2_shared<N, 4, 8, P, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            fc2_shared<N, 4, 8, P, true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaGetLastError();
+        s_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
+#endif
+    }
+
     template <bool FUSE_RELU2>
     static int launch_fc1(
         const void* ids, int id64, void* slots, const void* a, const void* w1,
         const void* sf, void* inter, int rt, int topk, int E, int n_valid, float s, cudaStream_t st
     ) {
         if (rt > 512 || E > 512) return -1;
+        ensure_shared_smem_carveout();
         if (id64) group_slots<int64_t><<<1, 256, 0, st>>>((const int64_t*)ids, (Slot*)slots, rt, E);
         else group_slots<int32_t><<<1, 256, 0, st>>>((const int32_t*)ids, (Slot*)slots, rt, E);
         if (n_valid > 0) {
@@ -926,6 +979,7 @@ struct Ops {
         const void* rw, void* sum, void* out, int rt, int topk, int n_valid, float s, cudaStream_t st
     ) {
         if (n_valid > 0) {
+            ensure_shared_smem_carveout();
             fc2_shared<N, 4, 8, P, PREACT><<<rt * NT_PAIRS * P, 128, 0, st>>>(
                 (const Slot*)slots, (const float*)inter, (const uint8_t*)W,
                 (const uint8_t*)S, (const float*)rw, (float*)sum, n_valid, s, 1.f / s
@@ -1292,14 +1346,15 @@ struct HostOps {
                                 }
                             }
                         }
-                        for (int j = 0; j < 16; ++j) red[w][l * 16 + j] = acc[j];
+                        for (int j = 0; j < 16; ++j) red[w][swiz512(l, j)] = acc[j];
                     }
                 }
 
                 const float r_weight = rw_f[r];
                 for (int i = 0; i < TR_PAIR; ++i) {
+                    const int si = swiz512_idx(i);
                     float p = 0.0f;
-                    for (int k = 0; k < NW; ++k) p += red[k][i];
+                    for (int k = 0; k < NW; ++k) p += red[k][si];
                     sum_f[static_cast<size_t>(r) * K + tile_pair * TR_PAIR + i] += p * r_weight;
                 }
             }
@@ -1472,7 +1527,7 @@ struct HostOps {
                             }
                         }
                         for (int m = 0; m < q.n; ++m) {
-                            for (int j = 0; j < 16; ++j) red[w][m][l * 16 + j] = acc[m][j];
+                            for (int j = 0; j < 16; ++j) red[w][m][swiz512(l, j)] = acc[m][j];
                         }
                     }
                 }
@@ -1481,8 +1536,9 @@ struct HostOps {
                     const int r = q.r[m];
                     const float r_weight = rw_f[r];
                     for (int i = 0; i < TR_PAIR; ++i) {
+                        const int si = swiz512_idx(i);
                         float p = 0.0f;
-                        for (int k = 0; k < NW; ++k) p += red[k][m][i];
+                        for (int k = 0; k < NW; ++k) p += red[k][m][si];
                         sum_f[static_cast<size_t>(r) * K + tile_pair * TR_PAIR + i] += p * r_weight;
                     }
                 }

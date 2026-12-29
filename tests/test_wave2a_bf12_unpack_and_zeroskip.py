@@ -561,6 +561,7 @@ def test_patch_0019_clamped_relu2_ffn_zero_fuzz_and_trim_moe_compat(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("VLLM_NEMOCHONK_BF12_UNPACK_LIB", compiled_wave2a_libs["bf12_so_path"])
+    monkeypatch.setenv("VLLM_NEMOCHONK_BF12_W2_ZEROSKIP", "1")
     monkeypatch.setenv("VLLM_NEMOCHONK_BF12_W2_ZEROSKIP_MAX_M", "16")
 
     # 1. Extract `mlp.py` from `0001` and apply `0019`'s `mlp.py` diff with `--fuzz=0`:
@@ -757,13 +758,13 @@ def test_zero_skip_cu_v3_ptx_cache_hints_and_cudacc_typecheck(
     assert zs_lib.zs_abi_version() == 3
 
     cu_src = (CSRC_DIR / "zero_skip.cu").read_text(encoding="utf-8")
-    assert "ld.global.nc.L1::no_allocate.L2::evict_first.u32" in cu_src
-    assert "ld.global.nc.L1::no_allocate.L2::evict_first.v2.u32" in cu_src
-    assert "ld.global.nc.L1::no_allocate.L2::evict_first.v4.u32" in cu_src
+    assert "ld.global.cs.u32" in cu_src
+    assert "ld.global.cs.v2.u32" in cu_src
+    assert "ld.global.cs.v4.u32" in cu_src
 
     bf12_cu_src = (CSRC_DIR / "bf12_unpack_gemm.cu").read_text(encoding="utf-8")
-    assert "ld.global.nc.L1::no_allocate.L2::evict_first.u32" in bf12_cu_src
-    assert "ld.global.nc.L1::no_allocate.L2::evict_first.v4.u32" in bf12_cu_src
+    assert "ld.global.cs.u32" in bf12_cu_src
+    assert "ld.global.cs.v4.u32" in bf12_cu_src
 
     # Typecheck `__CUDACC__` kernel AST & template instantiations across both `.cu` files:
     stub_hdr = """
@@ -791,8 +792,13 @@ inline uint2 make_uint2(uint32_t x, uint32_t y) { return {x, y}; }
 inline uint4 make_uint4(uint32_t x, uint32_t y, uint32_t z, uint32_t w) { return {x, y, z, w}; }
 inline float2 make_float2(float x, float y) { return {x, y}; }
 using cudaStream_t = void*;
+#define CUDART_VERSION 13050
+constexpr int cudaSuccess = 0;
 constexpr int cudaMemcpyDeviceToHost = 2;
+enum cudaFuncAttribute { cudaFuncAttributePreferredSharedMemoryCarveout = 9 };
 inline int cudaGetLastError() { return 0; }
+inline int cudaGetDevice(int* d) { if (d) *d = 0; return 0; }
+template <typename F> inline int cudaFuncSetAttribute(F*, cudaFuncAttribute, int) { return 0; }
 inline int cudaMemcpyAsync(void*, const void*, size_t, int, cudaStream_t) { return 0; }
 inline int cudaStreamSynchronize(cudaStream_t) { return 0; }
 inline void __syncthreads() {}
@@ -1024,14 +1030,14 @@ def test_wave2a_dockerfile_doctor_and_cluster_recipe_invariants() -> None:
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
     assert "/workspace/spark_nemochonk/spark_nemochonk/csrc/bf12_unpack_gemm.cu" in dockerfile
     assert "/opt/spark-nemochonk/libbf12_unpack_gemm.so" in dockerfile
-    assert "bf12ug.bf12ug_abi_version() == 3" in dockerfile
+    assert "bf12ug.bf12ug_abi_version() == 4" in dockerfile
     assert "zskip.zs_abi_version() == 3" in dockerfile
 
     cluster_doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
     env = cluster_doc["environment"]
     assert env["VLLM_HUMMING_BATCH_INVARIANT"] == "1"
     assert env["VLLM_NEMOCHONK_BF12_FAST_UNPACK"] == "1"
-    assert env["VLLM_NEMOCHONK_BF12_W2_ZEROSKIP"] == "1"
+    assert env["VLLM_NEMOCHONK_BF12_W2_ZEROSKIP"] == "0"
     assert env["VLLM_NEMOCHONK_BF12_W2_ZEROSKIP_MAX_M"] == "16"
     assert env["VLLM_NEMOCHONK_ZERO_SKIP_SHARED_W2_MIN_M"] == "2"
 

@@ -1313,8 +1313,9 @@ def run_offline_self_test() -> dict[str, Any]:
             )
 
         bf12_lib = ctypes.CDLL(str(bf12_so))
-        if int(bf12_lib.bf12ug_abi_version()) != 3:
-            raise RuntimeError("bf12_unpack_gemm host ABI != 3")
+        bf12_abi = int(bf12_lib.bf12ug_abi_version())
+        if bf12_abi < 3:
+            raise RuntimeError(f"bf12_unpack_gemm host ABI {bf12_abi} < 3")
 
         zs_lib = ctypes.CDLL(str(zs_so))
         if int(zs_lib.zs_abi_version()) != 3:
@@ -1408,13 +1409,13 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.2.3",
+        "version": "0.2.4",
         "ok": True,
         "cuda_so_expected": list(CUDA_SO_NAMES_WAVE2),
         "cuobjdump_parser_7libs": True,
         "wave1_self_test": wave1_self["ok"],
         "host_cpp17_wave2_abis": {
-            "libbf12_unpack_gemm": 3,
+            "libbf12_unpack_gemm": bf12_abi,
             "libsm121_gdp": 1,
             "libzskip": 3,
             "gdp_zero_ulp": True,
@@ -1483,7 +1484,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave2] offline 0.2.3 self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave2] offline 0.2.4 self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(7 CUDA libs parser, C++17 host ABIs, direct_pread={report['direct_pread']['io_backend']})"
         )
         return 0
@@ -1538,7 +1539,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "mode": "sm121_silicon_probe_wave2",
-        "version": "0.2.3",
+        "version": "0.2.4",
         "ok": True,
         "device_name": dev_name,
         "compute_capability": list(cap),

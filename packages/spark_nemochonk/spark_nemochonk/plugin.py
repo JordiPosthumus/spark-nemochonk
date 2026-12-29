@@ -9,8 +9,9 @@ logger = logging.getLogger(__name__)
 
 
 def register() -> None:
-    """Install Spark NemoChonk 0.2.3 Wave-1..4 uneven-TP, pretrim_moe, trim_moe, BF12+CSR + AoT GEMV (M=1..16, ABI v3) + AoT TC GEMM (M=17..128) + AoT unpack + BF12ColSkipWeight, CERT=2 (M=1..64) + zero-copy MTP shared CERT=2, Earned DraftDepth, deep-prompt scheduler pacing, chunked prompt_logprobs, SM121 DSA/Indexer, SM121 GDP (L2 streaming state + 100% SMEM carveout), fused RoCE WideResidual, L2-prefetch, io_uring/O_DIRECT shard loader, and zero-skip v3 hooks."""
+    """Install Spark NemoChonk 0.2.4 Wave-1..5 uneven-TP, pretrim_moe, trim_moe, BF12+CSR + AoT GEMV (M=1..16, ABI v4 byte-range l2_prefetched_bytes + fused RMSNorm/slice/residual_add LatentMoE up_proj) + AoT TC GEMM (M=17..128) + AoT unpack + BF12ColSkipWeight, CERT=2 (M=1..64) + zero-copy MTP shared CERT=2, Earned DraftDepth, deep-prompt scheduler pacing, chunked prompt_logprobs, SM121 DSA/Indexer (ABI v2 fused Indexer prologue + AoT q_quant_scale_clear), SM121 GDP (L2 streaming state + 100% SMEM carveout), fused RoCE WideResidual, L2-prefetch, io_uring/O_DIRECT shard loader, and zero-skip v3 hooks."""
     from . import is_sm120_family
+    from .bf12_lossless import install_fused_latent_moe_up_hook
     from .cert2_lmhead import (
         install_cert2_logits_processor_hook,
         install_cert2_runner_sample_hook,
@@ -54,10 +55,11 @@ def register() -> None:
     install_cert2_runner_sample_hook()
     install_chunked_prompt_logprobs_hook()
     install_fused_roce_wideresidual_hook()
+    install_fused_latent_moe_up_hook()
     install_sm121_dsa_hooks()
     install_sm121_gdp_hook()
     if is_sm120_family():
         from .zero_skip import maybe_install_multi_tp_zero_skip
 
         maybe_install_multi_tp_zero_skip()
-    logger.debug("Registered spark_nemochonk 0.2.3 plugin.")
+    logger.debug("Registered spark_nemochonk 0.2.4 plugin.")

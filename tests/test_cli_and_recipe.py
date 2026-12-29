@@ -53,13 +53,13 @@ def test_all_recipe_shapes_resolve_with_zero_offline_problems() -> None:
         idx = args.index("--limit-mm-per-prompt")
         assert args[idx + 1] == "{}"
 
-        # Enforce spark_nemochonk 0.2.3 Wave-4 image, plugin activation & lossless env invariants.
-        assert cluster["container"]["image"] == "spark-nemochonk:0.2.3"
+        # Enforce spark_nemochonk 0.2.4 Wave-5 image, plugin activation & lossless env invariants.
+        assert cluster["container"]["image"] == "spark-nemochonk:0.2.4"
         assert (
             cluster["container"]["expected_labels"][
                 "local.spark-nemochonk.spark_nemochonk.version"
             ]
-            == "0.2.3"
+            == "0.2.4"
         )
         assert (
             cluster["container"]["expected_labels"][
@@ -78,8 +78,12 @@ def test_all_recipe_shapes_resolve_with_zero_offline_problems() -> None:
         assert env0["VLLM_NEMOCHONK_FUSED_ROCE_WIDERESIDUAL"] == "1"
         assert env0["VLLM_NEMOCHONK_L2_PREFETCH_MAX_TOKENS"] == "16"
         assert env0["VLLM_NEMOCHONK_CERT2_MAX_M"] == "64"
-        assert env0["VLLM_NEMOCHONK_EARNED_DRAFT_DEPTH"] == "1"
-        assert env0["VLLM_NEMOCHONK_EOS_DRAFT_STOP"] == "1"
+        assert env0["VLLM_NEMOCHONK_EARNED_DRAFT_DEPTH"] == "0"
+        assert env0["VLLM_NEMOCHONK_EOS_DRAFT_STOP"] == "0"
+        assert env0["VLLM_NEMOCHONK_BF12_W2_ZEROSKIP"] == "0"
+        assert env0["VLLM_NEMOCHONK_L2_PREFETCH_WO_MB"] == "0"
+        assert env0["VLLM_NEMOCHONK_FUSED_LATENT_MOE_UP"] == "1"
+        assert env0["VLLM_NEMOCHONK_SM121_INDEXER_PROLOGUE"] == "1"
         assert env0["VLLM_NEMOCHONK_MTP_SHARED_CERT2"] == "1"
         assert env0["VLLM_NEMOCHONK_DEEP_PROMPT_PACING"] == "1"
         assert env0["VLLM_NEMOCHONK_TRIM_PADDED_MOE"] == "1"

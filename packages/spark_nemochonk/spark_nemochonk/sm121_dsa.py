@@ -21,6 +21,10 @@ kernels in `christopherowen/spark-ds41f` (Apache-2.0, Copyright 2026 Christopher
 
 Environment controls:
 - `VLLM_NEMOCHONK_SM121_INDEXER` (default `"1"`): enable AoT SM121 Lightning Indexer.
+- `VLLM_NEMOCHONK_SM121_INDEXER_PROLOGUE` (default `"1"`): enable AoT SM121 fused Indexer
+  prologue (`q_input_norm + wk_weights_proj + k_norm + UE8M0 k_cache write`, `1 <= M <= 64`,
+  `-26` launches/step) + AoT SM121 `q_quant_scale_clear` (`1 <= M <= 64`, `-13` Triton
+  dispatcher calls/step = `-39` total Indexer launches/step across `13` DSA layers).
 - `VLLM_NEMOCHONK_SM121_SPARSE_MQA` (default `"1"`): enable AoT SM121 Sparse MQA.
 - `VLLM_NEMOCHONK_SM121_DSA_LIB` (default `"/opt/spark-nemochonk/libsm121_dsa_indexer.so"`).
 - `VLLM_NEMOCHONK_SM121_INDEXER_MAX_SCRATCH_MB` (default `"128"`): max per-device scratch MiB.
@@ -35,6 +39,7 @@ import inspect
 import logging
 import os
 from typing import Any
+import weakref
 
 import numpy as np
 
@@ -48,6 +53,7 @@ logger = logging.getLogger(__name__)
 FP8_MQA_ROW_BYTES = 528
 INDEXER_FP8_ROW_BYTES = 132
 INDEXER_HEAD_DIM = 128
+INDEXER_PROLOGUE_MAX_M = 64
 MQA_HEAD_DIM = 256
 BLOCKMAX_THRESHOLD = 32768
 
@@ -59,6 +65,10 @@ def _env_flag(name: str, default: str = "1") -> bool:
 
 def is_sm121_indexer_enabled() -> bool:
     return _env_flag("VLLM_NEMOCHONK_SM121_INDEXER", "1")
+
+
+def is_sm121_indexer_prologue_enabled() -> bool:
+    return _env_flag("VLLM_NEMOCHONK_SM121_INDEXER_PROLOGUE", "1")
 
 
 def is_sm121_sparse_mqa_enabled() -> bool:
@@ -78,7 +88,11 @@ def sm121_indexer_max_scratch_bytes() -> int:
 
 
 def sm121_sparse_mqa_decode_max_m() -> int:
-    return max(0, int(os.environ.get("VLLM_NEMOCHONK_SM121_SPARSE_MQA_DECODE_MAX_M", "7")))
+    raw = os.environ.get(
+        "VLLM_NEMOCHONK_SM121_SPARSE_MQA_DECODE_MAX_M",
+        os.environ.get("VLLM_NEMOCHONK_SM121_MQA_DECODE_MAX_M", "47"),
+    )
+    return max(0, int(raw))
 
 
 _DSA_LIB: Any | None = None
@@ -88,7 +102,8 @@ _DSA_LIB_LOADED = False
 def _configure_dsa_cdll(lib: ctypes.CDLL) -> bool:
     lib.sm121_dsa_abi_version.argtypes = []
     lib.sm121_dsa_abi_version.restype = ctypes.c_int
-    if int(lib.sm121_dsa_abi_version()) != 1:
+    abi = int(lib.sm121_dsa_abi_version())
+    if abi not in (1, 2):
         return False
 
     vp = ctypes.c_void_p
@@ -129,6 +144,36 @@ def _configure_dsa_cdll(lib: ctypes.CDLL) -> bool:
         ci, ci, ci, vp,          # is_fp8, schedule_mode, decode_max_m, stream_ptr
     ]
     lib.sm121_sparse_mqa_launch.restype = ci
+
+    if abi >= 2:
+        lib.sm121_indexer_prologue_scratch_bytes.argtypes = [ci]
+        lib.sm121_indexer_prologue_scratch_bytes.restype = csz
+
+        lib.sm121_indexer_prologue_launch.argtypes = [
+            vp, ci64,                # hidden_states, stride_h_row
+            vp, vp, cf,              # q_norm_w, q_norm_b, q_norm_eps
+            vp,                      # wk_weight_bf16
+            vp, vp, cf, cf,          # k_norm_w, k_norm_b, k_norm_eps, k_amax_floor
+            vp, vp,                  # q_in_bf16_out, weights_bf16_out
+            vp, ci, ci, ci64, ci,    # indexer_k_cache, cache_num_blocks, cache_block_size, cache_block_stride_bytes, use_mx_scale
+            vp, ci, ci,              # slot_mapping, num_slot_tokens, slot_is_i64
+            vp, csz,                 # scratch, scratch_bytes
+            ci, ci, ci, vp,          # M, H, n_heads, stream_ptr
+        ]
+        lib.sm121_indexer_prologue_launch.restype = ci
+
+        lib.sm121_indexer_q_quant_scale_clear_launch.argtypes = [
+            vp, ci64, ci64,          # q_bf16, q_s0, q_s1
+            vp, ci64, ci,            # weights_in, w_in_s0, weights_is_f32
+            vp, ci64, ci64,          # q_fp8_out, q_fp8_s0, q_fp8_s1
+            vp, ci64,                # weights_f32_out, w_out_s0
+            vp, ci64, ci,            # topk_indices_out, topk_stride, topk_tokens
+            cf, cf,                  # weights_scale, q_amax_floor
+            ci, ci, ci, vp,          # M, n_heads, n_heads_padded, stream_ptr
+        ]
+        lib.sm121_indexer_q_quant_scale_clear_launch.restype = ci
+
+    lib._sm121_dsa_abi = abi  # type: ignore[attr-defined]
     return True
 
 
@@ -169,6 +214,7 @@ def _restore_sm121_dsa_lib_for_testing(prev: tuple[Any | None, bool]) -> None:
 
 _INDEXER_SCRATCH: dict[Any, Any] = {}
 _MQA_SCRATCH: dict[Any, Any] = {}
+_PROLOGUE_SCRATCH: dict[Any, Any] = {}
 
 
 def _is_stream_capturing(device: Any) -> bool:
@@ -191,9 +237,10 @@ def _get_indexer_scratch(lib: Any, device: Any, m_rows: int, max_width: int) -> 
     cap = sm121_indexer_max_scratch_bytes()
     one_row = int(lib.sm121_indexer_scratch_bytes(1, max(1, max_width)))
     full_req = int(lib.sm121_indexer_scratch_bytes(max(1, m_rows), max(1, max_width)))
-    # Pre-size up to `cap` when `max_width >= 262144` outside capture so subsequent CUDA
-    # graph captures never need to grow the buffer.
-    target = max(one_row, min(cap, max(full_req, cap if max_width >= 262144 else full_req)))
+    # Always pre-allocate directly to `cap` (`128 MiB`) outside CUDA graph capture so
+    # eager warmup (`meta_max_sl = 1..4`) never leaves `_INDEXER_SCRATCH` under-allocated
+    # when subsequent `with torch.cuda.graph(...)` capture requests full `dec_max_w`!
+    target = max(one_row, cap, min(cap, full_req))
     buf = _INDEXER_SCRATCH.get(device)
     if buf is None or int(buf.numel()) < target:
         if _is_stream_capturing(device):
@@ -208,7 +255,8 @@ def _get_indexer_scratch(lib: Any, device: Any, m_rows: int, max_width: int) -> 
 def _get_mqa_scratch(lib: Any, device: Any, s_q: int, h_q: int, index_topk: int) -> tuple[int, int]:
     if torch is None:
         return 0, 0
-    max_dec = max(8, sm121_sparse_mqa_decode_max_m(), s_q if s_q <= max(8, sm121_sparse_mqa_decode_max_m()) else 8)
+    dec_floor = max(47, sm121_sparse_mqa_decode_max_m())
+    max_dec = max(dec_floor, s_q if s_q <= dec_floor else 47)
     max_h = max(32, h_q)
     max_k = max(2048, index_topk)
     needed = int(lib.sm121_sparse_mqa_scratch_bytes(max_dec, max_h, max_k))
@@ -220,6 +268,27 @@ def _get_mqa_scratch(lib: Any, device: Any, s_q: int, h_q: int, index_topk: int)
             return 0, 0
         buf = torch.empty((needed,), dtype=torch.uint8, device=device)
         _MQA_SCRATCH[device] = buf
+    return int(buf.data_ptr()), int(buf.numel())
+
+
+def _get_prologue_scratch(lib: Any, device: Any, m_rows: int = INDEXER_PROLOGUE_MAX_M) -> tuple[int, int] | None:
+    if torch is None:
+        return None
+    if getattr(device, "type", "") != "cuda":
+        return 0, 0
+    if not hasattr(lib, "sm121_indexer_prologue_scratch_bytes"):
+        return None
+    needed = int(lib.sm121_indexer_prologue_scratch_bytes(max(INDEXER_PROLOGUE_MAX_M, max(1, m_rows))))
+    min_req = int(lib.sm121_indexer_prologue_scratch_bytes(max(1, m_rows)))
+    buf = _PROLOGUE_SCRATCH.get(device)
+    if buf is None or int(buf.numel()) < needed:
+        if _is_stream_capturing(device):
+            if buf is not None and int(buf.numel()) >= min_req:
+                return int(buf.data_ptr()), int(buf.numel())
+            return None
+        # Zero-initialized so `arrival_cnt[bg]` starts at `0` and wraps `0..15 -> 0` every launch.
+        buf = torch.zeros((needed,), dtype=torch.uint8, device=device)
+        _PROLOGUE_SCRATCH[device] = buf
     return int(buf.data_ptr()), int(buf.numel())
 
 
@@ -377,6 +446,16 @@ def _detect_dcp_world_size() -> int:
     return 1
 
 
+def _detect_max_model_len() -> int:
+    with contextlib.suppress(Exception):
+        from vllm.config import get_current_vllm_config_or_none
+
+        cfg = get_current_vllm_config_or_none()
+        if cfg is not None and getattr(cfg, "model_config", None) is not None:
+            return int(getattr(cfg.model_config, "max_model_len", 0) or 0)
+    return 0
+
+
 def try_sm121_dsa_indexer_from_metadata(
     *,
     q_fp8: Any,
@@ -476,9 +555,12 @@ def try_sm121_dsa_indexer_from_metadata(
         else:
             return False
         table_cap = int(bt.shape[1]) * page_size
-        # During CUDA graph capture, use the full table capacity so replay works at any dynamic `seq_len`:
+        # Cap `table_cap` by `max_model_len` (e.g. `1,048,576` = `4.125 MiB/row` so `24` rows
+        # fit in one `128 MiB` tile during CUDA graph capture without sub-batch splitting!):
         meta_max_sl = int(getattr(metadata, "max_seq_len", 0) or 0)
-        dec_max_w = table_cap if (_is_stream_capturing(dev) or meta_max_sl <= 0) else min(table_cap, meta_max_sl)
+        max_model_len = int(getattr(metadata, "max_model_len", 0) or 0) or _detect_max_model_len()
+        eff_cap = min(table_cap, max_model_len) if max_model_len > 0 else table_cap
+        dec_max_w = eff_cap if (_is_stream_capturing(dev) or meta_max_sl <= 0) else min(eff_cap, meta_max_sl)
         dec_max_w = max(1, dec_max_w)
         if _get_indexer_scratch(lib, dev, num_decode_tokens, dec_max_w) is None:
             return False
@@ -629,12 +711,285 @@ def try_sm121_dsa_indexer_from_metadata(
 
 
 # ---------------------------------------------------------------------------
+# 2b. SM121 ABI v2 Fused DSA Indexer Prologue (`q_input_norm` + `wk_weights_proj`
+#     + `k_norm` + UE8M0 `k_cache` Write) & AoT `q_quant_scale_clear` (`1 <= M <= 64`)
+# ---------------------------------------------------------------------------
+
+
+def _default_fp8_dtype() -> Any:
+    with contextlib.suppress(Exception):
+        from vllm.platforms import current_platform
+
+        return current_platform.fp8_dtype()
+    if torch is not None and hasattr(torch, "float8_e4m3fn"):
+        return torch.float8_e4m3fn
+    return torch.uint8 if torch is not None else None
+
+
+def try_sm121_indexer_q_quant_scale_clear(
+    q: Any,
+    weights: Any,
+    n_heads_padded: int,
+    weights_scale: float,
+    amax_floor: float,
+    topk_indices_buffer: Any = None,
+    *,
+    fp8_dtype: Any = None,
+    allow_cpu: bool = False,
+) -> tuple[Any, Any] | None:
+    """Attempt AoT SM121 `q_quant_scale_clear` (`1 <= M <= 64`); return `None` to fall back cleanly."""
+    if not is_sm121_indexer_prologue_enabled() or torch is None:
+        return None
+    lib = load_sm121_dsa_lib()
+    if lib is None or not hasattr(lib, "sm121_indexer_q_quant_scale_clear_launch"):
+        return None
+    if not (isinstance(q, torch.Tensor) and isinstance(weights, torch.Tensor)):
+        return None
+    dev = q.device
+    if weights.device != dev:
+        return None
+    if dev.type != "cuda" and not (allow_cpu and dev.type == "cpu"):
+        return None
+    if q.ndim != 3 or weights.ndim != 2:
+        return None
+    if q.dtype != torch.bfloat16 or weights.dtype not in (torch.bfloat16, torch.float32):
+        return None
+    if int(q.stride(-1)) != 1 or int(weights.stride(-1)) != 1:
+        return None
+
+    m_tok, n_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    if head_dim != INDEXER_HEAD_DIM:
+        return None
+    if tuple(int(x) for x in weights.shape) != (m_tok, n_heads):
+        return None
+    n_pad = int(n_heads_padded)
+    if n_heads < 1 or n_pad < n_heads or n_pad > 64:
+        return None
+
+    out_dtype = fp8_dtype if fp8_dtype is not None else _default_fp8_dtype()
+    if m_tok == 0:
+        return (
+            torch.empty((0, n_pad, INDEXER_HEAD_DIM), dtype=out_dtype, device=dev),
+            torch.empty((0, n_pad), dtype=torch.float32, device=dev),
+        )
+    if m_tok < 1 or m_tok > INDEXER_PROLOGUE_MAX_M:
+        return None
+
+    topk_ptr = 0
+    topk_stride = 0
+    topk_tokens = 0
+    if topk_indices_buffer is not None:
+        if (
+            not isinstance(topk_indices_buffer, torch.Tensor)
+            or topk_indices_buffer.device != dev
+            or topk_indices_buffer.dtype != torch.int32
+            or topk_indices_buffer.ndim != 2
+            or int(topk_indices_buffer.stride(-1)) != 1
+            or int(topk_indices_buffer.shape[0]) < m_tok
+        ):
+            return None
+        topk_ptr = int(topk_indices_buffer.data_ptr())
+        topk_stride = int(topk_indices_buffer.stride(0))
+        topk_tokens = int(topk_indices_buffer.shape[1])
+
+    q_fp8 = torch.empty((m_tok, n_pad, INDEXER_HEAD_DIM), dtype=out_dtype, device=dev)
+    weights_out = torch.empty((m_tok, n_pad), dtype=torch.float32, device=dev)
+    weights_is_f32 = 1 if weights.dtype == torch.float32 else 0
+
+    rc = int(
+        lib.sm121_indexer_q_quant_scale_clear_launch(
+            ctypes.c_void_p(int(q.data_ptr())),
+            int(q.stride(0)),
+            int(q.stride(1)),
+            ctypes.c_void_p(int(weights.data_ptr())),
+            int(weights.stride(0)),
+            weights_is_f32,
+            ctypes.c_void_p(int(q_fp8.data_ptr())),
+            int(q_fp8.stride(0)),
+            int(q_fp8.stride(1)),
+            ctypes.c_void_p(int(weights_out.data_ptr())),
+            int(weights_out.stride(0)),
+            ctypes.c_void_p(topk_ptr),
+            topk_stride,
+            topk_tokens,
+            ctypes.c_float(float(weights_scale)),
+            ctypes.c_float(float(amax_floor)),
+            m_tok,
+            n_heads,
+            n_pad,
+            ctypes.c_void_p(_current_cuda_stream_ptr(dev)),
+        )
+    )
+    if rc != 0:
+        logger.warning("[sm121_dsa] sm121_indexer_q_quant_scale_clear_launch returned %d; falling back.", rc)
+        return None
+    return q_fp8, weights_out
+
+
+def try_sm121_indexer_prologue(
+    hidden_states: Any,
+    q_norm_weight: Any,
+    q_norm_bias: Any,
+    q_norm_eps: float,
+    wk_weight: Any,
+    k_norm_weight: Any,
+    k_norm_bias: Any,
+    k_norm_eps: float,
+    k_amax_floor: float,
+    indexer_k_cache: Any = None,
+    slot_mapping: Any = None,
+    *,
+    n_heads: int = 8,
+    use_mx_scale: bool | None = None,
+    allow_cpu: bool = False,
+) -> tuple[Any, Any] | None:
+    """Attempt 1-launch AoT SM121 DSA Indexer prologue (`1 <= M <= 64`); return `None` on fallback."""
+    if not is_sm121_indexer_prologue_enabled() or torch is None:
+        return None
+    lib = load_sm121_dsa_lib()
+    if lib is None or not hasattr(lib, "sm121_indexer_prologue_launch"):
+        return None
+    if not (
+        isinstance(hidden_states, torch.Tensor)
+        and isinstance(q_norm_weight, torch.Tensor)
+        and isinstance(q_norm_bias, torch.Tensor)
+        and isinstance(wk_weight, torch.Tensor)
+        and isinstance(k_norm_weight, torch.Tensor)
+        and isinstance(k_norm_bias, torch.Tensor)
+    ):
+        return None
+
+    dev = hidden_states.device
+    if dev.type != "cuda" and not (allow_cpu and dev.type == "cpu"):
+        return None
+    if hidden_states.dtype != torch.bfloat16 or hidden_states.ndim < 2:
+        return None
+
+    flat_h = hidden_states if hidden_states.ndim == 2 else hidden_states.reshape(-1, hidden_states.shape[-1])
+    if int(flat_h.stride(-1)) != 1:
+        flat_h = flat_h.contiguous()
+
+    m_tok, h_dim = int(flat_h.shape[0]), int(flat_h.shape[1])
+    if h_dim <= 0 or h_dim > 8192 or (h_dim % 128) != 0 or n_heads <= 0 or n_heads > 64:
+        return None
+
+    for param_t, expected_shape in (
+        (q_norm_weight, (h_dim,)),
+        (q_norm_bias, (h_dim,)),
+        (wk_weight, (INDEXER_HEAD_DIM + n_heads, h_dim)),
+        (k_norm_weight, (INDEXER_HEAD_DIM,)),
+        (k_norm_bias, (INDEXER_HEAD_DIM,)),
+    ):
+        if (
+            param_t.device != dev
+            or param_t.dtype != torch.bfloat16
+            or tuple(int(x) for x in param_t.shape) != expected_shape
+            or not param_t.is_contiguous()
+        ):
+            return None
+
+    if m_tok == 0:
+        return (
+            torch.empty_like(hidden_states),
+            torch.empty((0, n_heads), dtype=torch.bfloat16, device=dev),
+        )
+    if m_tok < 1 or m_tok > INDEXER_PROLOGUE_MAX_M:
+        return None
+
+    slot_ptr = 0
+    num_slot_tokens = 0
+    slot_is_i64 = 0
+    cache_ptr = 0
+    cache_num_blocks = 0
+    cache_block_size = 0
+    cache_block_stride_bytes = 0
+
+    if isinstance(slot_mapping, torch.Tensor) and int(slot_mapping.numel()) > 0:
+        if (
+            slot_mapping.device != dev
+            or slot_mapping.ndim != 1
+            or int(slot_mapping.stride(-1)) != 1
+            or slot_mapping.dtype not in (torch.int32, torch.int64)
+        ):
+            return None
+        fp8_dtypes = {torch.uint8}
+        if hasattr(torch, "float8_e4m3fn"):
+            fp8_dtypes.add(torch.float8_e4m3fn)
+        if (
+            not isinstance(indexer_k_cache, torch.Tensor)
+            or indexer_k_cache.device != dev
+            or indexer_k_cache.dtype not in fp8_dtypes
+            or indexer_k_cache.ndim != 3
+            or int(indexer_k_cache.shape[2]) != INDEXER_FP8_ROW_BYTES
+            or int(indexer_k_cache.stride(-1)) != 1
+            or int(indexer_k_cache.shape[0]) <= 0
+            or int(indexer_k_cache.shape[1]) <= 0
+        ):
+            return None
+        slot_ptr = int(slot_mapping.data_ptr())
+        num_slot_tokens = int(slot_mapping.shape[0])
+        slot_is_i64 = 1 if slot_mapping.dtype == torch.int64 else 0
+        cache_ptr = int(indexer_k_cache.data_ptr())
+        cache_num_blocks = int(indexer_k_cache.shape[0])
+        cache_block_size = int(indexer_k_cache.shape[1])
+        cache_block_stride_bytes = int(indexer_k_cache.stride(0)) * int(indexer_k_cache.element_size())
+
+    scratch_info = _get_prologue_scratch(lib, dev, m_tok)
+    if scratch_info is None:
+        return None
+    s_ptr, s_bytes = scratch_info
+
+    q_in_flat = torch.empty((m_tok, h_dim), dtype=torch.bfloat16, device=dev)
+    weights_out = torch.empty((m_tok, n_heads), dtype=torch.bfloat16, device=dev)
+    mx_flag = 1 if (use_mx_scale if use_mx_scale is not None else _detect_mx_scales()) else 0
+
+    rc = int(
+        lib.sm121_indexer_prologue_launch(
+            ctypes.c_void_p(int(flat_h.data_ptr())),
+            int(flat_h.stride(0)),
+            ctypes.c_void_p(int(q_norm_weight.data_ptr())),
+            ctypes.c_void_p(int(q_norm_bias.data_ptr())),
+            ctypes.c_float(float(q_norm_eps)),
+            ctypes.c_void_p(int(wk_weight.data_ptr())),
+            ctypes.c_void_p(int(k_norm_weight.data_ptr())),
+            ctypes.c_void_p(int(k_norm_bias.data_ptr())),
+            ctypes.c_float(float(k_norm_eps)),
+            ctypes.c_float(float(k_amax_floor)),
+            ctypes.c_void_p(int(q_in_flat.data_ptr())),
+            ctypes.c_void_p(int(weights_out.data_ptr())),
+            ctypes.c_void_p(cache_ptr),
+            cache_num_blocks,
+            cache_block_size,
+            cache_block_stride_bytes,
+            mx_flag,
+            ctypes.c_void_p(slot_ptr),
+            num_slot_tokens,
+            slot_is_i64,
+            ctypes.c_void_p(s_ptr),
+            s_bytes,
+            m_tok,
+            h_dim,
+            int(n_heads),
+            ctypes.c_void_p(_current_cuda_stream_ptr(dev)),
+        )
+    )
+    if rc != 0:
+        logger.warning("[sm121_dsa] sm121_indexer_prologue_launch returned %d; falling back.", rc)
+        return None
+    q_in_out = q_in_flat if hidden_states.ndim == 2 else q_in_flat.reshape(*hidden_states.shape)
+    return q_in_out, weights_out
+
+
+# ---------------------------------------------------------------------------
 # 3. Runtime Overlay Hook Installation (`plugin.py` + `bf12_lossless.py`)
 # ---------------------------------------------------------------------------
 
 _CUSTOM_OP_REGISTER_HOOKED = False
 _SPARSE_MQA_TRITON_HOOKED = False
 _SPARSE_ATTN_INDEXER_CLS_HOOKED = False
+_ML5_INDEXER_CLS_HOOKED = False
+_PROLOGUE_CUSTOM_OP_REGISTERED = False
+_REGISTERED_ML5_INDEXERS: dict[int, weakref.ReferenceType[Any]] = {}
 
 
 def _make_sparse_mqa_wrapper(orig_fn: Any, *, is_fp8: bool) -> Any:
@@ -761,8 +1116,326 @@ def _make_sparse_attn_indexer_op_wrapper(orig_op_fn: Any) -> Any:
     return wrapped_sparse_attn_indexer
 
 
+def _make_q_quant_scale_op_wrapper(orig_op_fn: Any) -> Any:
+    if getattr(orig_op_fn, "_spark_nemochonk_sm121_q_quant_wrapped", False):
+        return orig_op_fn
+
+    def wrapped_q_quant_scale(
+        q: Any,
+        weights: Any,
+        n_heads_padded: int,
+        weights_scale: float,
+        amax_floor: float,
+        topk_indices_buffer: Any = None,
+    ) -> Any:
+        res = try_sm121_indexer_q_quant_scale_clear(
+            q,
+            weights,
+            n_heads_padded,
+            weights_scale,
+            amax_floor,
+            topk_indices_buffer,
+        )
+        if res is not None:
+            return res
+        return orig_op_fn(
+            q,
+            weights,
+            n_heads_padded,
+            weights_scale,
+            amax_floor,
+            topk_indices_buffer,
+        )
+
+    wrapped_q_quant_scale._spark_nemochonk_sm121_q_quant_wrapped = True  # type: ignore[attr-defined]
+    wrapped_q_quant_scale._spark_nemochonk_orig = orig_op_fn  # type: ignore[attr-defined]
+    return wrapped_q_quant_scale
+
+
+def register_ml5_indexer_layer(idx_mod: Any) -> int:
+    idx_id = id(idx_mod)
+    _REGISTERED_ML5_INDEXERS[idx_id] = weakref.ref(idx_mod)
+    if torch is not None and is_sm121_indexer_prologue_enabled():
+        with contextlib.suppress(Exception):
+            w = getattr(getattr(idx_mod, "q_input_norm", None), "weight", None)
+            if isinstance(w, torch.Tensor) and w.device.type == "cuda":
+                lib = load_sm121_dsa_lib()
+                if lib is not None:
+                    _get_prologue_scratch(lib, w.device, INDEXER_PROLOGUE_MAX_M)
+    return idx_id
+
+
+def apply_registered_ml5_indexer_prologue(
+    idx_id: int,
+    hidden_states: Any,
+    indexer_k_cache: Any,
+    k_cache_prefix: Any,
+) -> tuple[Any, Any]:
+    ref = _REGISTERED_ML5_INDEXERS.get(int(idx_id))
+    idx_mod = ref() if ref is not None else None
+    if idx_mod is None:
+        raise RuntimeError(f"MistralLarge5Indexer {idx_id} is no longer registered")
+
+    if is_sm121_indexer_prologue_enabled():
+        q_norm = getattr(idx_mod, "q_input_norm", None)
+        wk_proj = getattr(idx_mod, "wk_weights_proj", None)
+        k_norm = getattr(idx_mod, "k_norm", None)
+        wk_w = getattr(wk_proj, "weight", None)
+        if (
+            q_norm is not None
+            and k_norm is not None
+            and isinstance(wk_w, torch.Tensor)
+            and getattr(wk_proj, "_bf12_csr_weight", None) is None
+        ):
+            meta, _ = _resolve_layer_attn_metadata(k_cache_prefix)
+            slot_mapping = getattr(meta, "slot_mapping", None) if meta is not None else None
+            q_eps = float(getattr(q_norm, "eps", getattr(q_norm, "variance_epsilon", 1e-6)))
+            k_eps = float(getattr(k_norm, "eps", getattr(k_norm, "variance_epsilon", 1e-6)))
+            fused_res = try_sm121_indexer_prologue(
+                hidden_states,
+                getattr(q_norm, "weight", None),
+                getattr(q_norm, "bias", None),
+                q_eps,
+                wk_w,
+                getattr(k_norm, "weight", None),
+                getattr(k_norm, "bias", None),
+                k_eps,
+                float(getattr(idx_mod, "k_amax_floor", 1e-10)),
+                indexer_k_cache=indexer_k_cache,
+                slot_mapping=slot_mapping,
+                n_heads=int(getattr(idx_mod, "n_heads", 8)),
+            )
+            if fused_res is not None:
+                return fused_res
+
+    # Clean fallback for `M > 64` prefill chunks or `VLLM_NEMOCHONK_SM121_INDEXER_PROLOGUE="0"`:
+    q_in = idx_mod.q_input_norm(hidden_states)
+    kw, _ = idx_mod.wk_weights_proj(hidden_states)
+    k, weights = kw.split([int(idx_mod.head_dim), int(idx_mod.n_heads)], dim=-1)
+    if (
+        torch is not None
+        and hasattr(torch.ops, "vllm")
+        and hasattr(torch.ops.vllm, "mistral_large5_indexer_k_norm_cache_write")
+    ):
+        torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
+            k,
+            idx_mod.k_norm.weight,
+            idx_mod.k_norm.bias,
+            float(getattr(idx_mod.k_norm, "eps", getattr(idx_mod.k_norm, "variance_epsilon", 1e-6))),
+            indexer_k_cache,
+            k_cache_prefix,
+            float(getattr(idx_mod, "k_amax_floor", 1e-10)),
+        )
+    return q_in, weights
+
+
+def _ensure_prologue_custom_op_registered() -> bool:
+    global _PROLOGUE_CUSTOM_OP_REGISTERED
+    if _PROLOGUE_CUSTOM_OP_REGISTERED:
+        return True
+    if torch is None:
+        return False
+    try:
+        from vllm.utils.torch_utils import direct_register_custom_op
+    except ImportError:
+        return False
+
+    if hasattr(torch.ops, "vllm") and hasattr(torch.ops.vllm, "nemochonk_sm121_indexer_prologue"):
+        _PROLOGUE_CUSTOM_OP_REGISTERED = True
+        return True
+
+    def _prologue_op(
+        hidden_states: torch.Tensor,
+        indexer_k_cache: torch.Tensor,
+        idx_id: int,
+        n_heads: int,
+        k_cache_prefix: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        del n_heads
+        return apply_registered_ml5_indexer_prologue(
+            idx_id,
+            hidden_states,
+            indexer_k_cache,
+            k_cache_prefix,
+        )
+
+    def _prologue_op_fake(
+        hidden_states: torch.Tensor,
+        indexer_k_cache: torch.Tensor,
+        idx_id: int,
+        n_heads: int,
+        k_cache_prefix: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        del indexer_k_cache, idx_id, k_cache_prefix
+        m_rows = (
+            hidden_states.shape[0]
+            if hidden_states.ndim == 2
+            else hidden_states.reshape(-1, hidden_states.shape[-1]).shape[0]
+        )
+        return (
+            torch.empty_like(hidden_states),
+            torch.empty((m_rows, n_heads), dtype=torch.bfloat16, device=hidden_states.device),
+        )
+
+    try:
+        direct_register_custom_op(
+            op_name="nemochonk_sm121_indexer_prologue",
+            op_func=_prologue_op,
+            mutates_args=["indexer_k_cache"],
+            fake_impl=_prologue_op_fake,
+        )
+        _PROLOGUE_CUSTOM_OP_REGISTERED = True
+        return True
+    except Exception as exc:  # pragma: no cover
+        logger.debug("[sm121_dsa] custom op registration skipped: %s", exc)
+        return False
+
+
+def _make_ml5_indexer_forward_wrapper(orig_forward: Any, encode_layer_name_fn: Any = None) -> Any:
+    if getattr(orig_forward, "_spark_nemochonk_sm121_prologue_wrapped", False):
+        return orig_forward
+
+    def _encode_prefix(prefix: Any) -> Any:
+        if encode_layer_name_fn is not None:
+            return encode_layer_name_fn(prefix)
+        with contextlib.suppress(Exception):
+            from vllm.utils.torch_utils import _encode_layer_name
+
+            return _encode_layer_name(prefix)
+        return prefix
+
+    def wrapped_ml5_indexer_forward(self: Any, hidden_states: Any) -> Any:
+        is_compiling = bool(
+            torch is not None
+            and hasattr(torch, "compiler")
+            and torch.compiler.is_compiling()
+        )
+        if not getattr(self, "use_fused_fp8", False):
+            return orig_forward(self, hidden_states)
+        if not is_sm121_indexer_prologue_enabled() and not is_compiling:
+            return orig_forward(self, hidden_states)
+
+        idx_id = getattr(self, "_nemochonk_ml5_indexer_id", None)
+        if idx_id is None or int(idx_id) not in _REGISTERED_ML5_INDEXERS:
+            idx_id = register_ml5_indexer_layer(self)
+            self._nemochonk_ml5_indexer_id = idx_id  # type: ignore[attr-defined]
+
+        _ensure_prologue_custom_op_registered()
+        has_prologue_op = bool(
+            torch is not None
+            and hasattr(torch.ops, "vllm")
+            and hasattr(torch.ops.vllm, "nemochonk_sm121_indexer_prologue")
+        )
+        k_cache_obj = getattr(self, "k_cache", None)
+        kv_cache = getattr(k_cache_obj, "kv_cache", None)
+        encoded_prefix = _encode_prefix(getattr(k_cache_obj, "prefix", ""))
+
+        if has_prologue_op and isinstance(kv_cache, torch.Tensor):
+            q_in, weights = torch.ops.vllm.nemochonk_sm121_indexer_prologue(
+                hidden_states,
+                kv_cache,
+                int(idx_id),
+                int(self.n_heads),
+                encoded_prefix,
+            )
+        else:
+            q_in, weights = apply_registered_ml5_indexer_prologue(
+                int(idx_id),
+                hidden_states,
+                kv_cache,
+                encoded_prefix,
+            )
+
+        q, _ = self.wq_b(q_in)
+        q = q.view(-1, int(self.n_heads), int(self.head_dim))
+
+        if (
+            torch is not None
+            and hasattr(torch.ops, "vllm")
+            and hasattr(torch.ops.vllm, "mistral_large5_indexer_q_quant_scale")
+        ):
+            if not is_compiling and not _CUSTOM_OP_REGISTER_HOOKED:
+                aot_qw = try_sm121_indexer_q_quant_scale_clear(
+                    q,
+                    weights,
+                    int(self.n_heads_padded),
+                    float(self.weights_scale),
+                    float(self.q_amax_floor),
+                    getattr(self, "topk_indices_buffer", None),
+                )
+            else:
+                aot_qw = None
+            if aot_qw is not None:
+                q_fp8, weights = aot_qw
+            else:
+                q_fp8, weights = torch.ops.vllm.mistral_large5_indexer_q_quant_scale(
+                    q,
+                    weights,
+                    int(self.n_heads_padded),
+                    float(self.weights_scale),
+                    float(self.q_amax_floor),
+                    getattr(self, "topk_indices_buffer", None),
+                )
+        else:
+            aot_qw = try_sm121_indexer_q_quant_scale_clear(
+                q,
+                weights,
+                int(self.n_heads_padded),
+                float(self.weights_scale),
+                float(self.q_amax_floor),
+                getattr(self, "topk_indices_buffer", None),
+            )
+            if aot_qw is None:
+                return orig_forward(self, hidden_states)
+            q_fp8, weights = aot_qw
+
+        return self.indexer_op(hidden_states, q_fp8, None, weights)
+
+    wrapped_ml5_indexer_forward._spark_nemochonk_sm121_prologue_wrapped = True  # type: ignore[attr-defined]
+    wrapped_ml5_indexer_forward._spark_nemochonk_orig = orig_forward  # type: ignore[attr-defined]
+    return wrapped_ml5_indexer_forward
+
+
+def _install_ml5_indexer_prologue_hooks(root: Any = None) -> bool:
+    """Wrap `MistralLarge5Indexer.forward` for 1-launch AoT SM121 Indexer prologue + `q_quant_scale_clear`."""
+    global _ML5_INDEXER_CLS_HOOKED
+    _ensure_prologue_custom_op_registered()
+    hooked_any = False
+
+    with contextlib.suppress(ImportError):
+        from vllm.models.mistral.mistral_large5.nvidia import indexer as ml5_idx_mod
+
+        cls = getattr(ml5_idx_mod, "MistralLarge5Indexer", None)
+        if cls is not None and hasattr(cls, "forward"):
+            if not getattr(cls.forward, "_spark_nemochonk_sm121_prologue_wrapped", False):
+                cls.forward = _make_ml5_indexer_forward_wrapper(
+                    cls.forward,
+                    encode_layer_name_fn=getattr(ml5_idx_mod, "_encode_layer_name", None),
+                )
+            _ML5_INDEXER_CLS_HOOKED = True
+            hooked_any = True
+
+    if root is not None and hasattr(root, "modules"):
+        for mod in root.modules():
+            if mod.__class__.__name__ == "MistralLarge5Indexer" or (
+                hasattr(mod, "q_input_norm")
+                and hasattr(mod, "wk_weights_proj")
+                and hasattr(mod, "k_norm")
+                and hasattr(mod, "indexer_op")
+            ):
+                register_ml5_indexer_layer(mod)
+                cls_m = mod.__class__
+                if hasattr(cls_m, "forward") and not getattr(
+                    cls_m.forward, "_spark_nemochonk_sm121_prologue_wrapped", False
+                ):
+                    cls_m.forward = _make_ml5_indexer_forward_wrapper(cls_m.forward)
+                hooked_any = True
+
+    return hooked_any or _ML5_INDEXER_CLS_HOOKED
+
+
 def _install_custom_op_registration_hook() -> bool:
-    """Wrap `vllm.utils.torch_utils.direct_register_custom_op` before `sparse_attn_indexer` loads."""
+    """Wrap `vllm.utils.torch_utils.direct_register_custom_op` before `sparse_attn_indexer` & `indexer` load."""
     global _CUSTOM_OP_REGISTER_HOOKED
     if _CUSTOM_OP_REGISTER_HOOKED:
         return True
@@ -783,6 +1456,8 @@ def _install_custom_op_registration_hook() -> bool:
     ) -> Any:
         if op_name == "sparse_attn_indexer":
             op_func = _make_sparse_attn_indexer_op_wrapper(op_func)
+        elif op_name == "mistral_large5_indexer_q_quant_scale":
+            op_func = _make_q_quant_scale_op_wrapper(op_func)
         return orig_reg(op_name, op_func, *args, **kwargs)
 
     wrapped_direct_register_custom_op._spark_nemochonk_sm121_reg_hook = True  # type: ignore[attr-defined]
@@ -910,11 +1585,12 @@ def _install_sparse_mqa_module_hooks(root: Any = None) -> bool:
 
 
 def install_sm121_dsa_hooks(root: Any = None) -> bool:
-    """Idempotently install SM121 Lightning Indexer & `0-ULP` Sparse MQA hooks."""
+    """Idempotently install SM121 Lightning Indexer, Fused Indexer Prologue, & `0-ULP` Sparse MQA hooks."""
     ok_reg = _install_custom_op_registration_hook()
     ok_cls = _install_post_import_sparse_attn_indexer_cls_hook()
+    ok_pro = _install_ml5_indexer_prologue_hooks(root=root)
     ok_mqa = _install_sparse_mqa_module_hooks(root=root)
-    return bool(ok_reg or ok_cls or ok_mqa)
+    return bool(ok_reg or ok_cls or ok_pro or ok_mqa)
 
 
 # ---------------------------------------------------------------------------
@@ -960,22 +1636,254 @@ def reference_bf16_u16_to_f32(arr_u16: np.ndarray) -> np.ndarray:
     return u32.view(np.float32)
 
 
+def reference_ue8m0_scale_from_amax(amax: np.ndarray, amax_floor: float = 1e-10) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact `0-ULP` UE8M0 power-of-two scale matching `_ue8m0_scale_from_amax` in `indexer.py`."""
+    amax_f = np.maximum(np.asarray(amax, dtype=np.float32), np.float32(amax_floor))
+    raw_scale = (amax_f / np.float32(448.0)).astype(np.float32)
+    raw_bits = raw_scale.view(np.uint32)
+    scale_bits = ((raw_bits + np.uint32(0x007FFFFF)) & np.uint32(0x7F800000)).astype(np.uint32)
+    scale_bits = np.maximum(scale_bits, np.uint32(0x00800000))
+    scale = scale_bits.view(np.float32)
+    quant_scale_bits = (np.uint32(0x7F000000) - scale_bits).astype(np.uint32)
+    quant_scale = quant_scale_bits.view(np.float32)
+    return scale, quant_scale, scale_bits
+
+
+def reference_f32_to_fp8_e4m3fn_u8(arr_f32: np.ndarray) -> np.ndarray:
+    """Exact IEEE-754 RNE saturating `[-448, 448]` `float32 -> float8_e4m3fn` (`uint8`) conversion."""
+    clamped = np.clip(np.asarray(arr_f32, dtype=np.float32), np.float32(-448.0), np.float32(448.0))
+    if torch is not None and hasattr(torch, "float8_e4m3fn"):
+        return torch.from_numpy(clamped.copy()).to(torch.float8_e4m3fn).view(torch.uint8).numpy().copy()
+    bits = clamped.view(np.uint32)
+    out = np.zeros(bits.shape, dtype=np.uint8)
+    flat_b = bits.reshape(-1)
+    flat_o = out.reshape(-1)
+    for idx, b_raw in enumerate(flat_b):
+        b = int(b_raw)
+        sign = (b >> 24) & 0x80
+        ab = b & 0x7FFFFFFF
+        if ab > 0x7F800000:
+            flat_o[idx] = sign | 0x7F
+            continue
+        if ab >= 0x43E00000:
+            flat_o[idx] = sign | 0x7E
+            continue
+        if ab < 0x3A800000:
+            flat_o[idx] = sign
+            continue
+        if ab < 0x3C000000:
+            exp32 = ab >> 23
+            mant24 = (1 << 23) | (ab & 0x7FFFFF)
+            shift = 143 - exp32
+            shifted = mant24 >> shift
+            rem = mant24 & ((1 << shift) - 1)
+            half = 1 << (shift - 1)
+            if rem > half or (rem == half and (shifted & 1)):
+                shifted += 1
+            flat_o[idx] = sign | (0x08 if shifted >= 8 else shifted)
+            continue
+        exp8 = (ab >> 23) - 120
+        mant23 = ab & 0x7FFFFF
+        m3 = mant23 >> 20
+        rem = mant23 & 0xFFFFF
+        if rem > 0x80000 or (rem == 0x80000 and (m3 & 1)):
+            m3 += 1
+            if m3 == 8:
+                m3 = 0
+                exp8 += 1
+        if exp8 > 15 or (exp8 == 15 and m3 >= 7):
+            flat_o[idx] = sign | 0x7E
+        else:
+            flat_o[idx] = sign | (exp8 << 3) | m3
+    return out
+
+
+def _warp_tree_sum32_f32(vals_32: np.ndarray) -> np.ndarray:
+    """Exact 32-lane balanced binary summation tree (`off = 16, 8, 4, 2, 1`) in `float32`."""
+    v = np.asarray(vals_32, dtype=np.float32).copy()
+    for off in (16, 8, 4, 2, 1):
+        v[..., :off] = (v[..., :off] + v[..., off : 2 * off]).astype(np.float32)
+    return v[..., 0]
+
+
+def reference_sm121_indexer_prologue(
+    hidden_states_u16: np.ndarray,
+    q_norm_w_u16: np.ndarray,
+    q_norm_b_u16: np.ndarray,
+    q_norm_eps: float,
+    wk_weight_u16: np.ndarray,
+    k_norm_w_u16: np.ndarray,
+    k_norm_b_u16: np.ndarray,
+    k_norm_eps: float,
+    k_amax_floor: float,
+    indexer_k_cache_u8: np.ndarray | None = None,
+    slot_mapping: np.ndarray | None = None,
+    *,
+    n_heads: int = 8,
+    use_mx_scale: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact `0-ULP` IEEE-754 float32 tree reference for `sm121_indexer_prologue_qnorm_wk_kcache_kernel`."""
+    h_u16 = np.asarray(hidden_states_u16, dtype=np.uint16)
+    m_tok, h_dim = h_u16.shape
+    x_f32 = reference_bf16_u16_to_f32(h_u16)
+    qw_f32 = reference_bf16_u16_to_f32(q_norm_w_u16)
+    qb_f32 = reference_bf16_u16_to_f32(q_norm_b_u16)
+    wk_f32 = reference_bf16_u16_to_f32(wk_weight_u16)
+    kw_f32 = reference_bf16_u16_to_f32(k_norm_w_u16)
+    kb_f32 = reference_bf16_u16_to_f32(k_norm_b_u16)
+
+    q_in_out = np.empty((m_tok, h_dim), dtype=np.uint16)
+    weights_out = np.empty((m_tok, n_heads), dtype=np.uint16)
+    inv_h = np.float32(h_dim)
+
+    # 1. Exact 256-thread (`8` warps x `32` lanes, stride `256 * 8 = 2048`) `q_input_norm`:
+    for tok in range(m_tok):
+        row = x_f32[tok]
+        t_sums = np.zeros((256,), dtype=np.float32)
+        for it in range(4):
+            c0 = it * 2048
+            if c0 < h_dim:
+                cnt_t = min(256, (h_dim - c0) // 8)
+                blk = row[c0 : c0 + cnt_t * 8].reshape(cnt_t, 8)
+                for d in range(8):
+                    t_sums[:cnt_t] = (t_sums[:cnt_t] + blk[:, d]).astype(np.float32)
+        w_sums = _warp_tree_sum32_f32(t_sums.reshape(8, 32))
+        tot_s = (
+            ((w_sums[0] + w_sums[4]).astype(np.float32) + (w_sums[2] + w_sums[6]).astype(np.float32)).astype(np.float32)
+            + ((w_sums[1] + w_sums[5]).astype(np.float32) + (w_sums[3] + w_sums[7]).astype(np.float32)).astype(np.float32)
+        ).astype(np.float32)
+        mean = (tot_s / inv_h).astype(np.float32)
+
+        t_vars = np.zeros((256,), dtype=np.float32)
+        for it in range(4):
+            c0 = it * 2048
+            if c0 < h_dim:
+                cnt_t = min(256, (h_dim - c0) // 8)
+                blk = row[c0 : c0 + cnt_t * 8].reshape(cnt_t, 8)
+                for d in range(8):
+                    df = (blk[:, d] - mean).astype(np.float32)
+                    t_vars[:cnt_t] = (t_vars[:cnt_t] + (df * df).astype(np.float32)).astype(np.float32)
+        w_vars = _warp_tree_sum32_f32(t_vars.reshape(8, 32))
+        tot_v = (
+            ((w_vars[0] + w_vars[4]).astype(np.float32) + (w_vars[2] + w_vars[6]).astype(np.float32)).astype(np.float32)
+            + ((w_vars[1] + w_vars[5]).astype(np.float32) + (w_vars[3] + w_vars[7]).astype(np.float32)).astype(np.float32)
+        ).astype(np.float32)
+        var = (tot_v / inv_h).astype(np.float32)
+        rstd = (np.float32(1.0) / np.sqrt((var + np.float32(q_norm_eps)).astype(np.float32)).astype(np.float32)).astype(np.float32)
+
+        yn = (((row - mean).astype(np.float32) * rstd).astype(np.float32) * qw_f32).astype(np.float32)
+        yn = (yn + qb_f32).astype(np.float32)
+        q_in_out[tok] = reference_f32_to_bf16_u16_rne(yn)
+
+        # 2. Exact 1-warp-per-row (`32` lanes x `4` elems per 128-col chunk) `wk_weights_proj`:
+        total_out = INDEXER_HEAD_DIM + n_heads
+        num_chunks = h_dim // 128
+        row_chunks = row.reshape(num_chunks, 32, 4)
+        w_chunks = wk_f32[:total_out].reshape(total_out, num_chunks, 32, 4)
+        lane_acc = np.zeros((total_out, 32), dtype=np.float32)
+        for kc in range(num_chunks):
+            for d in range(4):
+                prod = (w_chunks[:, kc, :, d].astype(np.float64) * row_chunks[kc, :, d].astype(np.float64)) + lane_acc.astype(np.float64)
+                lane_acc = prod.astype(np.float32)
+        out_u16 = reference_f32_to_bf16_u16_rne(_warp_tree_sum32_f32(lane_acc))
+        k_u16 = out_u16[:INDEXER_HEAD_DIM]
+        weights_out[tok] = out_u16[INDEXER_HEAD_DIM:]
+
+        # 3. Exact 1-warp `k_norm` + BF16 round + UE8M0 FP8 `indexer_k_cache` scatter:
+        if slot_mapping is not None and indexer_k_cache_u8 is not None and tok < len(slot_mapping):
+            slot_idx = int(slot_mapping[tok])
+            num_blocks, block_size, _ = indexer_k_cache_u8.shape
+            if slot_idx >= 0 and block_size > 0:
+                b_idx = slot_idx // block_size
+                b_off = slot_idx % block_size
+                if 0 <= b_idx < num_blocks:
+                    kf = reference_bf16_u16_to_f32(k_u16)
+                    kf_l = kf.reshape(32, 4)
+                    ksum_l = ((kf_l[:, 0] + kf_l[:, 1]).astype(np.float32) + (kf_l[:, 2] + kf_l[:, 3]).astype(np.float32)).astype(np.float32)
+                    k_mean = (_warp_tree_sum32_f32(ksum_l) / np.float32(128.0)).astype(np.float32)
+                    kdf = (kf_l - k_mean).astype(np.float32)
+                    kdf2 = (kdf * kdf).astype(np.float32)
+                    kvar_l = ((kdf2[:, 0] + kdf2[:, 1]).astype(np.float32) + (kdf2[:, 2] + kdf2[:, 3]).astype(np.float32)).astype(np.float32)
+                    k_var = (_warp_tree_sum32_f32(kvar_l) / np.float32(128.0)).astype(np.float32)
+                    k_rstd = (np.float32(1.0) / np.sqrt((k_var + np.float32(k_norm_eps)).astype(np.float32)).astype(np.float32)).astype(np.float32)
+                    k_yn = ((((kf - k_mean).astype(np.float32) * k_rstd).astype(np.float32) * kw_f32).astype(np.float32) + kb_f32).astype(np.float32)
+                    k_yn_bf16 = reference_bf16_u16_to_f32(reference_f32_to_bf16_u16_rne(k_yn))
+                    _, quant_sc, sc_bits = reference_ue8m0_scale_from_amax(
+                        np.max(np.abs(k_yn_bf16)), amax_floor=k_amax_floor
+                    )
+                    q_u8 = reference_f32_to_fp8_e4m3fn_u8((k_yn_bf16 * quant_sc).astype(np.float32))
+                    blk_flat = indexer_k_cache_u8[b_idx].reshape(-1)
+                    blk_flat[b_off * 128 : (b_off + 1) * 128] = q_u8
+                    if use_mx_scale:
+                        exp_byte = (int(sc_bits) >> 23) & 0xFF
+                        sc_word = np.uint32(exp_byte * 0x01010101)
+                    else:
+                        sc_word = np.uint32(int(sc_bits))
+                    sc_off = block_size * 128 + b_off * 4
+                    blk_flat[sc_off : sc_off + 4] = np.array([sc_word], dtype=np.uint32).view(np.uint8)
+
+    return q_in_out, weights_out
+
+
+def reference_sm121_indexer_q_quant_scale_clear(
+    q_u16: np.ndarray,
+    weights_in: np.ndarray,
+    n_heads_padded: int,
+    weights_scale: float,
+    q_amax_floor: float,
+    topk_indices_out: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact `0-ULP` reference for `sm121_indexer_q_quant_scale_clear_kernel`."""
+    q_f32 = reference_bf16_u16_to_f32(np.asarray(q_u16, dtype=np.uint16))
+    m_tok, n_heads, head_dim = q_f32.shape
+    w_arr = np.asarray(weights_in)
+    w_f32 = reference_bf16_u16_to_f32(w_arr) if w_arr.dtype == np.uint16 else w_arr.astype(np.float32)
+
+    q_fp8_out = np.zeros((m_tok, n_heads_padded, head_dim), dtype=np.uint8)
+    weights_out = np.zeros((m_tok, n_heads_padded), dtype=np.float32)
+
+    if m_tok > 0 and n_heads > 0:
+        amax = np.max(np.abs(q_f32), axis=-1)
+        q_scale, quant_scale, _ = reference_ue8m0_scale_from_amax(amax, amax_floor=q_amax_floor)
+        q_fp8_out[:, :n_heads, :] = reference_f32_to_fp8_e4m3fn_u8(
+            (q_f32 * quant_scale[..., None]).astype(np.float32)
+        )
+        weights_out[:, :n_heads] = (
+            (w_f32 * q_scale).astype(np.float32) * np.float32(weights_scale)
+        ).astype(np.float32)
+
+    if topk_indices_out is not None and m_tok > 0:
+        topk_indices_out[:m_tok, :] = np.int32(-1)
+
+    return q_fp8_out, weights_out
+
+
 __all__ = [
     "BLOCKMAX_THRESHOLD",
     "FP8_MQA_ROW_BYTES",
     "INDEXER_FP8_ROW_BYTES",
     "INDEXER_HEAD_DIM",
+    "INDEXER_PROLOGUE_MAX_M",
     "MQA_HEAD_DIM",
+    "apply_registered_ml5_indexer_prologue",
     "install_sm121_dsa_hooks",
     "is_sm121_indexer_enabled",
+    "is_sm121_indexer_prologue_enabled",
     "is_sm121_sparse_mqa_enabled",
     "load_sm121_dsa_lib",
     "reference_bf16_u16_to_f32",
     "reference_f32_to_bf16_u16_rne",
+    "reference_f32_to_fp8_e4m3fn_u8",
     "reference_fp8_e4m3fn_lut_f32",
+    "reference_sm121_indexer_prologue",
+    "reference_sm121_indexer_q_quant_scale_clear",
+    "reference_ue8m0_scale_from_amax",
+    "register_ml5_indexer_layer",
     "sm121_dsa_lib_path",
     "sm121_indexer_max_scratch_bytes",
     "sm121_sparse_mqa_decode_max_m",
     "try_sm121_dsa_indexer_from_metadata",
+    "try_sm121_indexer_prologue",
+    "try_sm121_indexer_q_quant_scale_clear",
     "try_sm121_sparse_mqa_fwd",
 ]

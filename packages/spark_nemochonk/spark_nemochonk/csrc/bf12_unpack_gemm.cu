@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Ahead-of-Time SM121 (GB10) lossless BF12+CSR fast unpacker, zero-split-K
-// warp-specialized BF12+CSR decode GEMV for M = 1..16, cp.async SMEM-staged
-// BF12+CSR Tensor-Core GEMM for M = 17..128, & fused Clamped-ReLU^2 per-column
-// zero-skipping GEMV (`ABI v3`).
+// warp-specialized BF12+CSR decode GEMV for M = 1..16 (with byte-range L2
+// eviction protection & fused RMSNorm + strided TP slice + BF16 residual-add
+// epilogue), cp.async SMEM-staged BF12+CSR Tensor-Core GEMM for M = 17..128,
+// & fused Clamped-ReLU^2 per-column zero-skipping GEMV (`ABI v4`).
 //
 // Attribution & Provenance:
 // - Lossless packed-BF16 trunk concept & SM121 L2 cache discipline modeled on
@@ -33,7 +34,7 @@
 #ifdef __CUDACC__
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#if !defined(CUDART_VERSION) && !defined(__launch_bounds__)
+#if !defined(__NVCC__) && !defined(__launch_bounds__)
 #define __launch_bounds__(...)
 #endif
 #define BF12UG_HD __host__ __device__ __forceinline__
@@ -114,6 +115,55 @@ BF12UG_HD float fadd_rn_f32(float a, float b) {
 #endif
 }
 
+BF12UG_HD float fmul_rn_f32(float a, float b) {
+#ifdef __CUDA_ARCH__
+    return __fmul_rn(a, b);
+#else
+    volatile float prod = a * b;
+    return prod;
+#endif
+}
+
+BF12UG_HD float fdiv_rn_f32(float a, float b) {
+#ifdef __CUDA_ARCH__
+    float out;
+    asm("div.rn.f32 %0, %1, %2;" : "=f"(out) : "f"(a), "f"(b));
+    return out;
+#else
+    volatile float quot = a / b;
+    return quot;
+#endif
+}
+
+BF12UG_HD float fsqrt_rn_f32(float a) {
+#ifdef __CUDA_ARCH__
+    float out;
+    asm("sqrt.rn.f32 %0, %1;" : "=f"(out) : "f"(a));
+    return out;
+#else
+    return std::sqrt(a);
+#endif
+}
+
+// Per-CTA byte-range L2 eviction policy for `BF12CSRWeight.packed_dense` (`[N/16, K/128, 3072]` uint8):
+// - `l2_prefetched_bytes < 0` (`-1`): entire tensor protected in L2 -> `0` (`ld.global.nc.u32`)
+// - `l2_prefetched_bytes == 0`: cold tensor -> `1` (`ld.global.cs.u32` -> `LDG.E.EF` evict-first)
+// - `l2_prefetched_bytes > 0`: protect `nt_idx` tiles inside the prefetched `[0, l2_prefetched_bytes)`
+//   head and stream the un-prefetched tail with `ld.global.cs` so large weights never thrash GB10's 24 MiB L2.
+BF12UG_HD int resolve_cta_l2_evict(int nt_idx, int kc_count, int l2_prefetched_bytes) {
+    if (l2_prefetched_bytes < 0) {
+        return 0;
+    }
+    if (l2_prefetched_bytes == 0) {
+        return 1;
+    }
+    const size_t tile_byte_off =
+        static_cast<size_t>(nt_idx) *
+        static_cast<size_t>(kc_count) *
+        static_cast<size_t>(kBf12ChunkBytes);
+    return (tile_byte_off < static_cast<size_t>(l2_prefetched_bytes)) ? 0 : 1;
+}
+
 [[maybe_unused]] BF12UG_HD uint32_t f32_to_u32(float f) {
 #ifdef __CUDA_ARCH__
     return __float_as_uint(f);
@@ -184,7 +234,7 @@ BF12UG_HD uint32_t prmt_b32(uint32_t a, uint32_t b, uint32_t sel) {
 BF12UG_HD uint32_t ld_stream_u32(const void* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t v;
-    asm("ld.global.nc.L1::no_allocate.L2::evict_first.u32 %0, [%1];"
+    asm("ld.global.cs.u32 %0, [%1];"
         : "=r"(v)
         : "l"(ptr));
     return v;
@@ -200,7 +250,7 @@ BF12UG_HD uint32_t ld_stream_u32(const void* ptr) {
 BF12UG_HD uint4 ld_stream_u4(const void* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint4 v;
-    asm("ld.global.nc.L1::no_allocate.L2::evict_first.v4.u32 {%0, %1, %2, %3}, [%4];"
+    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
         : "l"(ptr));
     return v;
@@ -217,7 +267,7 @@ BF12UG_HD uint32_t ld_bf12_u32(const void* ptr, int stream_l2_evict) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t v;
     if (stream_l2_evict != 0) {
-        asm("ld.global.nc.L1::no_allocate.L2::evict_first.u32 %0, [%1];"
+        asm("ld.global.cs.u32 %0, [%1];"
             : "=r"(v)
             : "l"(ptr));
     } else {
@@ -1255,7 +1305,7 @@ __global__ __launch_bounds__(256, 3) void bf12_gemv_m1_16_kernel(
     uint32_t lut1,
     uint32_t lut2,
     uint32_t lut3,
-    int stream_l2_evict
+    int l2_prefetched_bytes
 ) {
     // Stage M_CAP x 1024 BF16 activations (2 KiB @ M_CAP=1 .. 32 KiB @ M_CAP=16 -> 3..6 CTAs/SM).
     __shared__ __align__(16) uint2 s_x[M_CAP][kGemvStageChunks * 32];
@@ -1270,6 +1320,7 @@ __global__ __launch_bounds__(256, 3) void bf12_gemv_m1_16_kernel(
     const bool row_valid = (row < N);
 
     const int kc_count = K / kBf12ChunkK;
+    const int stream_l2_evict = resolve_cta_l2_evict(nt_idx, kc_count, l2_prefetched_bytes);
     const uint8_t* tile0 =
         packed_dense +
         static_cast<size_t>(nt_idx) * static_cast<size_t>(kc_count) * kBf12ChunkBytes;
@@ -1407,6 +1458,260 @@ __global__ __launch_bounds__(256, 3) void bf12_gemv_m1_16_kernel(
                 if (bias_bf16 != nullptr) {
                     y = f32_to_bf16_rn(fadd_rn_f32(bf16_to_f32(y), bias_f));
                 }
+                out_bf16[out_idx] = y;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ uint4 load_bf16x8_u4(const uint16_t* src) {
+    if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+        return ld_nc_u4(src);
+    }
+    const uint32_t w0 = static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 16);
+    const uint32_t w1 = static_cast<uint32_t>(src[2]) | (static_cast<uint32_t>(src[3]) << 16);
+    const uint32_t w2 = static_cast<uint32_t>(src[4]) | (static_cast<uint32_t>(src[5]) << 16);
+    const uint32_t w3 = static_cast<uint32_t>(src[6]) | (static_cast<uint32_t>(src[7]) << 16);
+    return make_uint4(w0, w1, w2, w3);
+}
+
+__device__ __forceinline__ uint32_t scale_bf16x2_rmsnorm(uint32_t x_pair, uint32_t w_pair, float inv_rms) {
+    const float x0 = bf16_to_f32(static_cast<uint16_t>(x_pair & 0xFFFFu));
+    const float x1 = bf16_to_f32(static_cast<uint16_t>(x_pair >> 16));
+    const float w0 = bf16_to_f32(static_cast<uint16_t>(w_pair & 0xFFFFu));
+    const float w1 = bf16_to_f32(static_cast<uint16_t>(w_pair >> 16));
+    const uint16_t y0 = f32_to_bf16_rn(fmul_rn_f32(fmul_rn_f32(x0, inv_rms), w0));
+    const uint16_t y1 = f32_to_bf16_rn(fmul_rn_f32(fmul_rn_f32(x1, inv_rms), w1));
+    return static_cast<uint32_t>(y0) | (static_cast<uint32_t>(y1) << 16);
+}
+
+// ABI v4 Fused Strided Input `RMSNorm(full_k)` + TP Rank Column Slice + `BF12+CSR` GEMV
+// + BF16 `residual_add` Epilogue (`MistralLatentMoE.routed_expert_up_proj`, 37 MoE layers).
+template <int M_CAP>
+__global__ __launch_bounds__(256, 3) void bf12_gemv_m1_16_fused_kernel(
+    const uint16_t* __restrict__ x_full_bf16,
+    int full_k,
+    int slice_col_offset,
+    const uint16_t* __restrict__ rms_weight_bf16,
+    float rms_eps,
+    const uint8_t* __restrict__ packed_dense,
+    const int32_t* __restrict__ csr_row_ptr,
+    const uint32_t* __restrict__ csr_col_val,
+    const uint16_t* __restrict__ bias_bf16,
+    const uint16_t* __restrict__ residual_add_bf16,
+    uint16_t* __restrict__ out_bf16,
+    float* __restrict__ out_f32_opt,
+    int M,
+    int N,
+    int K,
+    int nnz,
+    uint32_t lut0,
+    uint32_t lut1,
+    uint32_t lut2,
+    uint32_t lut3,
+    int l2_prefetched_bytes
+) {
+    __shared__ __align__(16) uint2 s_x[M_CAP][kGemvStageChunks * 32];
+    __shared__ float s_inv_rms[M_CAP];
+
+    const int half_tile = static_cast<int>(blockIdx.x);
+    const int nt_idx = half_tile >> 1;
+    const int half = half_tile & 1;
+    const int tid = static_cast<int>(threadIdx.x);  // 0..255 (8 warps)
+    const int r8 = tid >> 5;                        // 0..7
+    const int lane = tid & 31;                      // 0..31
+    const int row = nt_idx * kBf12TileN + half * kGemvRowsPerCta + r8;
+    const bool row_valid = (row < N);
+
+    const int kc_count = K / kBf12ChunkK;
+    const int stream_l2_evict = resolve_cta_l2_evict(nt_idx, kc_count, l2_prefetched_bytes);
+    const uint8_t* tile0 =
+        packed_dense +
+        static_cast<size_t>(nt_idx) * static_cast<size_t>(kc_count) * kBf12ChunkBytes;
+    const uint8_t* sm_ptr = tile0 + half * 1024 + r8 * 128 + lane * 4;
+    const uint8_t* exp_ptr =
+        tile0 + 2048 + r8 * 128 + (lane >> 3) * 32 + half * 16 + ((lane >> 1) & 3) * 4;
+    const uint32_t exp_shift = static_cast<uint32_t>((lane & 1) * 16);
+
+    // 1. Optional `0-ULP` batch-invariant 1-warp-per-row `RMSNorm` over `full_k` (e.g. 1536):
+    if (rms_weight_bf16 != nullptr) {
+        for (int m = r8; m < M_CAP; m += kGemvRowsPerCta) {
+            float sq = 0.0f;
+            if (m < M) {
+                const uint16_t* row_src =
+                    x_full_bf16 + static_cast<size_t>(m) * static_cast<size_t>(full_k);
+                for (int c_base = 0; c_base < full_k; c_base += kBf12ChunkK) {
+                    const int c0 = c_base + lane * 4;
+                    if (c0 + 3 < full_k) {
+                        #pragma unroll
+                        for (int d = 0; d < 4; ++d) {
+                            const float xf = bf16_to_f32(row_src[c0 + d]);
+                            sq = fadd_rn_f32(sq, fmul_rn_f32(xf, xf));
+                        }
+                    } else {
+                        for (int d = 0; d < 4 && (c0 + d) < full_k; ++d) {
+                            const float xf = bf16_to_f32(row_src[c0 + d]);
+                            sq = fadd_rn_f32(sq, fmul_rn_f32(xf, xf));
+                        }
+                    }
+                }
+                sq = fadd_rn_f32(sq, __shfl_down_sync(~0u, sq, 16));
+                sq = fadd_rn_f32(sq, __shfl_down_sync(~0u, sq, 8));
+                sq = fadd_rn_f32(sq, __shfl_down_sync(~0u, sq, 4));
+                sq = fadd_rn_f32(sq, __shfl_down_sync(~0u, sq, 2));
+                sq = fadd_rn_f32(sq, __shfl_down_sync(~0u, sq, 1));
+                if (lane == 0) {
+                    const float var = fdiv_rn_f32(sq, static_cast<float>(full_k));
+                    s_inv_rms[m] = fdiv_rn_f32(1.0f, fsqrt_rn_f32(fadd_rn_f32(var, rms_eps)));
+                }
+            } else if (lane == 0) {
+                s_inv_rms[m] = 0.0f;
+            }
+        }
+        __syncthreads();
+    }
+
+    float acc[M_CAP];
+    #pragma unroll
+    for (int m = 0; m < M_CAP; ++m) {
+        acc[m] = 0.0f;
+    }
+
+    // 2. Strided TP-rank column slice `[slice_col_offset : slice_col_offset + K]` + inline BF16 RMSNorm scale:
+    for (int kc_base = 0; kc_base < kc_count; kc_base += kGemvStageChunks) {
+        const int stage_chunks = min(kGemvStageChunks, kc_count - kc_base);
+        const int u4_valid = stage_chunks * 16;
+
+        constexpr int kTotalU4Slots = M_CAP * 128;
+        constexpr int kStageIters = (kTotalU4Slots + kGemvThreads - 1) / kGemvThreads;
+        #pragma unroll
+        for (int it = 0; it < kStageIters; ++it) {
+            const int idx = it * kGemvThreads + tid;
+            if (idx < kTotalU4Slots) {
+                const int m = idx >> 7;
+                const int c_u4 = idx & 127;
+                if (c_u4 < u4_valid) {
+                    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                    if (m < M) {
+                        const size_t full_col =
+                            static_cast<size_t>(slice_col_offset + kc_base * kBf12ChunkK + c_u4 * 8);
+                        v = load_bf16x8_u4(
+                            x_full_bf16 + static_cast<size_t>(m) * static_cast<size_t>(full_k) + full_col
+                        );
+                        if (rms_weight_bf16 != nullptr) {
+                            const uint4 wv = load_bf16x8_u4(rms_weight_bf16 + full_col);
+                            const float inv_m = s_inv_rms[m];
+                            v.x = scale_bf16x2_rmsnorm(v.x, wv.x, inv_m);
+                            v.y = scale_bf16x2_rmsnorm(v.y, wv.y, inv_m);
+                            v.z = scale_bf16x2_rmsnorm(v.z, wv.z, inv_m);
+                            v.w = scale_bf16x2_rmsnorm(v.w, wv.w, inv_m);
+                        }
+                    }
+                    *reinterpret_cast<uint4*>(&s_x[m][c_u4 * 2]) = v;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (row_valid) {
+            if (stage_chunks == kGemvStageChunks) {
+                #pragma unroll
+                for (int sc2 = 0; sc2 < kGemvStageChunks; sc2 += 2) {
+                    const uint32_t sm4_0 = ld_bf12_u32(sm_ptr, stream_l2_evict);
+                    const uint32_t exp_0 = ld_bf12_u32(exp_ptr, stream_l2_evict);
+                    const uint32_t sm4_1 = ld_bf12_u32(sm_ptr + kBf12ChunkBytes, stream_l2_evict);
+                    const uint32_t exp_1 = ld_bf12_u32(exp_ptr + kBf12ChunkBytes, stream_l2_evict);
+                    sm_ptr += 2 * kBf12ChunkBytes;
+                    exp_ptr += 2 * kBf12ChunkBytes;
+
+                    bf12_gemv_accum_chunk<M_CAP>(
+                        acc, s_x, sm4_0, (exp_0 >> exp_shift) & 0xFFFFu,
+                        lut0, lut1, lut2, lut3, sc2 * 32 + lane
+                    );
+                    bf12_gemv_accum_chunk<M_CAP>(
+                        acc, s_x, sm4_1, (exp_1 >> exp_shift) & 0xFFFFu,
+                        lut0, lut1, lut2, lut3, (sc2 + 1) * 32 + lane
+                    );
+                }
+            } else {
+                for (int sc = 0; sc < stage_chunks; ++sc) {
+                    const uint32_t sm4 = ld_bf12_u32(sm_ptr, stream_l2_evict);
+                    const uint32_t exp_w = ld_bf12_u32(exp_ptr, stream_l2_evict);
+                    sm_ptr += kBf12ChunkBytes;
+                    exp_ptr += kBf12ChunkBytes;
+                    bf12_gemv_accum_chunk<M_CAP>(
+                        acc, s_x, sm4, (exp_w >> exp_shift) & 0xFFFFu,
+                        lut0, lut1, lut2, lut3, sc * 32 + lane
+                    );
+                }
+            }
+        }
+
+        if (kc_base + kGemvStageChunks < kc_count) {
+            __syncthreads();
+        }
+    }
+
+    if (!row_valid) return;
+
+    // 3. Exact CSR BF16 outlier accumulation over the sliced & RMSNorm-scaled activation column:
+    if (nnz > 0) {
+        const int s_ptr = max(0, min(csr_row_ptr[row], nnz));
+        const int e_ptr = max(s_ptr, min(csr_row_ptr[row + 1], nnz));
+        for (int idx = s_ptr + lane; idx < e_ptr; idx += 32) {
+            const uint32_t entry = ld_bf12_u32(csr_col_val + idx, stream_l2_evict);
+            const int col = static_cast<int>(entry & 0xFFFFu);
+            if (col < K) {
+                const float val = u32_to_f32(entry & 0xFFFF0000u);
+                const size_t full_col = static_cast<size_t>(slice_col_offset + col);
+                const float wf = (rms_weight_bf16 != nullptr)
+                    ? bf16_to_f32(rms_weight_bf16[full_col])
+                    : 1.0f;
+                #pragma unroll
+                for (int m = 0; m < M_CAP; ++m) {
+                    if (m < M) {
+                        uint16_t x_u16 = x_full_bf16[
+                            static_cast<size_t>(m) * static_cast<size_t>(full_k) + full_col
+                        ];
+                        if (rms_weight_bf16 != nullptr) {
+                            x_u16 = f32_to_bf16_rn(
+                                fmul_rn_f32(fmul_rn_f32(bf16_to_f32(x_u16), s_inv_rms[m]), wf)
+                            );
+                        }
+                        acc[m] = fma_rn_f32(val, bf16_to_f32(x_u16), acc[m]);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Deterministic 5-step warp butterfly + optional bias + optional `0-ULP` BF16 `residual_add`:
+    const float bias_f = (bias_bf16 != nullptr) ? bf16_to_f32(bias_bf16[row]) : 0.0f;
+    #pragma unroll
+    for (int m = 0; m < M_CAP; ++m) {
+        float sum_m = acc[m];
+        sum_m = fadd_rn_f32(sum_m, __shfl_down_sync(~0u, sum_m, 16));
+        sum_m = fadd_rn_f32(sum_m, __shfl_down_sync(~0u, sum_m, 8));
+        sum_m = fadd_rn_f32(sum_m, __shfl_down_sync(~0u, sum_m, 4));
+        sum_m = fadd_rn_f32(sum_m, __shfl_down_sync(~0u, sum_m, 2));
+        sum_m = fadd_rn_f32(sum_m, __shfl_down_sync(~0u, sum_m, 1));
+        if (lane == 0 && m < M) {
+            const size_t out_idx = static_cast<size_t>(m) * static_cast<size_t>(N) + row;
+            uint16_t y = f32_to_bf16_rn(sum_m);
+            float f_out = sum_m;
+            if (bias_bf16 != nullptr) {
+                f_out = fadd_rn_f32(sum_m, bias_f);
+                y = f32_to_bf16_rn(fadd_rn_f32(bf16_to_f32(y), bias_f));
+            }
+            if (residual_add_bf16 != nullptr) {
+                const float res_f = bf16_to_f32(residual_add_bf16[out_idx]);
+                f_out = fadd_rn_f32(res_f, bf16_to_f32(y));
+                y = f32_to_bf16_rn(f_out);
+            }
+            if (out_f32_opt != nullptr) {
+                out_f32_opt[out_idx] = f_out;
+            }
+            if (out_bf16 != nullptr) {
                 out_bf16[out_idx] = y;
             }
         }
@@ -1996,12 +2301,17 @@ static void host_tc_gemm_m17_128(
 }
 
 template <int M_CAP>
-static void host_gemv_m1_16_impl(
-    const uint16_t* x_bf16,
+static void host_gemv_m1_16_v4_impl(
+    const uint16_t* x_full_bf16,
+    int full_k,
+    int slice_col_offset,
+    const uint16_t* rms_weight_bf16,
+    float rms_eps,
     const uint8_t* packed_dense,
     const int32_t* csr_row_ptr,
     const uint32_t* csr_col_val,
     const uint16_t* bias_bf16,
+    const uint16_t* residual_add_bf16,
     uint16_t* out_bf16,
     float* out_f32_opt,
     int M,
@@ -2012,30 +2322,66 @@ static void host_gemv_m1_16_impl(
     uint32_t lut1,
     uint32_t lut2,
     uint32_t lut3,
-    int stream_l2_evict
+    int l2_prefetched_bytes
 ) {
     const int grid_x = (N + kGemvRowsPerCta - 1) / kGemvRowsPerCta;
     const int kc_count = K / kBf12ChunkK;
 
+    float s_inv_rms[M_CAP]{};
+    if (rms_weight_bf16 != nullptr) {
+        for (int m = 0; m < M_CAP; ++m) {
+            if (m < M) {
+                const uint16_t* row_src =
+                    x_full_bf16 + static_cast<size_t>(m) * static_cast<size_t>(full_k);
+                float lane_sq[32]{};
+                for (int c_base = 0; c_base < full_k; c_base += kBf12ChunkK) {
+                    for (int lane = 0; lane < 32; ++lane) {
+                        const int c0 = c_base + lane * 4;
+                        for (int d = 0; d < 4 && (c0 + d) < full_k; ++d) {
+                            const float xf = bf16_to_f32(row_src[c0 + d]);
+                            lane_sq[lane] = fadd_rn_f32(lane_sq[lane], fmul_rn_f32(xf, xf));
+                        }
+                    }
+                }
+                for (int off = 16; off >= 1; off >>= 1) {
+                    for (int lane = 0; lane < off; ++lane) {
+                        lane_sq[lane] = fadd_rn_f32(lane_sq[lane], lane_sq[lane + off]);
+                    }
+                }
+                const float var = fdiv_rn_f32(lane_sq[0], static_cast<float>(full_k));
+                s_inv_rms[m] = fdiv_rn_f32(1.0f, fsqrt_rn_f32(fadd_rn_f32(var, rms_eps)));
+            }
+        }
+    }
+
     for (int half_tile = 0; half_tile < grid_x; ++half_tile) {
         const int nt_idx = half_tile >> 1;
         const int half = half_tile & 1;
+        const int stream_l2_evict = resolve_cta_l2_evict(nt_idx, kc_count, l2_prefetched_bytes);
         alignas(16) uint2 s_x[M_CAP][kGemvStageChunks * 32]{};
         float acc[kGemvRowsPerCta][32][M_CAP]{};
 
         for (int kc_base = 0; kc_base < kc_count; kc_base += kGemvStageChunks) {
             const int stage_chunks = std::min(kGemvStageChunks, kc_count - kc_base);
+            const int elems_valid = stage_chunks * kBf12ChunkK;
             const int u2_valid = stage_chunks * 32;
 
             for (int m = 0; m < M_CAP; ++m) {
+                uint16_t* sx_row = reinterpret_cast<uint16_t*>(&s_x[m][0]);
                 if (m < M) {
-                    std::memcpy(
-                        &s_x[m][0],
-                        x_bf16 +
-                            static_cast<size_t>(m) * static_cast<size_t>(K) +
-                            static_cast<size_t>(kc_base * kBf12ChunkK),
-                        static_cast<size_t>(u2_valid) * sizeof(uint2)
-                    );
+                    const size_t base_col = static_cast<size_t>(slice_col_offset + kc_base * kBf12ChunkK);
+                    const uint16_t* row_src =
+                        x_full_bf16 + static_cast<size_t>(m) * static_cast<size_t>(full_k) + base_col;
+                    if (rms_weight_bf16 != nullptr) {
+                        const float inv_m = s_inv_rms[m];
+                        for (int c = 0; c < elems_valid; ++c) {
+                            const float xf = bf16_to_f32(row_src[c]);
+                            const float wf = bf16_to_f32(rms_weight_bf16[base_col + static_cast<size_t>(c)]);
+                            sx_row[c] = f32_to_bf16_rn(fmul_rn_f32(fmul_rn_f32(xf, inv_m), wf));
+                        }
+                    } else {
+                        std::memcpy(sx_row, row_src, static_cast<size_t>(elems_valid) * sizeof(uint16_t));
+                    }
                 } else {
                     std::memset(&s_x[m][0], 0, static_cast<size_t>(u2_valid) * sizeof(uint2));
                 }
@@ -2106,12 +2452,21 @@ static void host_gemv_m1_16_impl(
                         const int col = static_cast<int>(entry & 0xFFFFu);
                         if (col < K) {
                             const float val = u32_to_f32(entry & 0xFFFF0000u);
+                            const size_t full_col = static_cast<size_t>(slice_col_offset + col);
+                            const float wf = (rms_weight_bf16 != nullptr)
+                                ? bf16_to_f32(rms_weight_bf16[full_col])
+                                : 1.0f;
                             for (int m = 0; m < M_CAP; ++m) {
                                 if (m < M) {
-                                    const float xm = bf16_to_f32(
-                                        x_bf16[static_cast<size_t>(m) * static_cast<size_t>(K) + col]
-                                    );
-                                    acc[r8][lane][m] = fma_rn_f32(val, xm, acc[r8][lane][m]);
+                                    uint16_t x_u16 = x_full_bf16[
+                                        static_cast<size_t>(m) * static_cast<size_t>(full_k) + full_col
+                                    ];
+                                    if (rms_weight_bf16 != nullptr) {
+                                        x_u16 = f32_to_bf16_rn(
+                                            fmul_rn_f32(fmul_rn_f32(bf16_to_f32(x_u16), s_inv_rms[m]), wf)
+                                        );
+                                    }
+                                    acc[r8][lane][m] = fma_rn_f32(val, bf16_to_f32(x_u16), acc[r8][lane][m]);
                                 }
                             }
                         }
@@ -2133,16 +2488,21 @@ static void host_gemv_m1_16_impl(
                 if (m < M) {
                     const float sum_m = lanes[0];
                     const size_t out_idx = static_cast<size_t>(m) * static_cast<size_t>(N) + row;
+                    uint16_t y = f32_to_bf16_rn(sum_m);
+                    float f_out = sum_m;
+                    if (bias_bf16 != nullptr) {
+                        f_out = fadd_rn_f32(sum_m, bias_f);
+                        y = f32_to_bf16_rn(fadd_rn_f32(bf16_to_f32(y), bias_f));
+                    }
+                    if (residual_add_bf16 != nullptr) {
+                        const float res_f = bf16_to_f32(residual_add_bf16[out_idx]);
+                        f_out = fadd_rn_f32(res_f, bf16_to_f32(y));
+                        y = f32_to_bf16_rn(f_out);
+                    }
                     if (out_f32_opt != nullptr) {
-                        out_f32_opt[out_idx] = (bias_bf16 != nullptr)
-                            ? fadd_rn_f32(sum_m, bias_f)
-                            : sum_m;
+                        out_f32_opt[out_idx] = f_out;
                     }
                     if (out_bf16 != nullptr) {
-                        uint16_t y = f32_to_bf16_rn(sum_m);
-                        if (bias_bf16 != nullptr) {
-                            y = f32_to_bf16_rn(fadd_rn_f32(bf16_to_f32(y), bias_f));
-                        }
                         out_bf16[out_idx] = y;
                     }
                 }
@@ -2151,12 +2511,17 @@ static void host_gemv_m1_16_impl(
     }
 }
 
-static void host_gemv_m1_16(
-    const uint16_t* x_bf16,
+static void host_gemv_m1_16_v4(
+    const uint16_t* x_full_bf16,
+    int full_k,
+    int slice_col_offset,
+    const uint16_t* rms_weight_bf16,
+    float rms_eps,
     const uint8_t* packed_dense,
     const int32_t* csr_row_ptr,
     const uint32_t* csr_col_val,
     const uint16_t* bias_bf16,
+    const uint16_t* residual_add_bf16,
     uint16_t* out_bf16,
     float* out_f32_opt,
     int M,
@@ -2167,37 +2532,43 @@ static void host_gemv_m1_16(
     uint32_t lut1,
     uint32_t lut2,
     uint32_t lut3,
-    int stream_l2_evict
+    int l2_prefetched_bytes
 ) {
     if (M == 1) {
-        host_gemv_m1_16_impl<1>(
-            x_bf16, packed_dense, csr_row_ptr, csr_col_val, bias_bf16,
-            out_bf16, out_f32_opt, M, N, K, nnz, lut0, lut1, lut2, lut3, stream_l2_evict
+        host_gemv_m1_16_v4_impl<1>(
+            x_full_bf16, full_k, slice_col_offset, rms_weight_bf16, rms_eps,
+            packed_dense, csr_row_ptr, csr_col_val, bias_bf16, residual_add_bf16,
+            out_bf16, out_f32_opt, M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
         );
     } else if (M == 2) {
-        host_gemv_m1_16_impl<2>(
-            x_bf16, packed_dense, csr_row_ptr, csr_col_val, bias_bf16,
-            out_bf16, out_f32_opt, M, N, K, nnz, lut0, lut1, lut2, lut3, stream_l2_evict
+        host_gemv_m1_16_v4_impl<2>(
+            x_full_bf16, full_k, slice_col_offset, rms_weight_bf16, rms_eps,
+            packed_dense, csr_row_ptr, csr_col_val, bias_bf16, residual_add_bf16,
+            out_bf16, out_f32_opt, M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
         );
     } else if (M == 3) {
-        host_gemv_m1_16_impl<3>(
-            x_bf16, packed_dense, csr_row_ptr, csr_col_val, bias_bf16,
-            out_bf16, out_f32_opt, M, N, K, nnz, lut0, lut1, lut2, lut3, stream_l2_evict
+        host_gemv_m1_16_v4_impl<3>(
+            x_full_bf16, full_k, slice_col_offset, rms_weight_bf16, rms_eps,
+            packed_dense, csr_row_ptr, csr_col_val, bias_bf16, residual_add_bf16,
+            out_bf16, out_f32_opt, M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
         );
     } else if (M == 4) {
-        host_gemv_m1_16_impl<4>(
-            x_bf16, packed_dense, csr_row_ptr, csr_col_val, bias_bf16,
-            out_bf16, out_f32_opt, M, N, K, nnz, lut0, lut1, lut2, lut3, stream_l2_evict
+        host_gemv_m1_16_v4_impl<4>(
+            x_full_bf16, full_k, slice_col_offset, rms_weight_bf16, rms_eps,
+            packed_dense, csr_row_ptr, csr_col_val, bias_bf16, residual_add_bf16,
+            out_bf16, out_f32_opt, M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
         );
     } else if (M <= 8) {
-        host_gemv_m1_16_impl<8>(
-            x_bf16, packed_dense, csr_row_ptr, csr_col_val, bias_bf16,
-            out_bf16, out_f32_opt, M, N, K, nnz, lut0, lut1, lut2, lut3, stream_l2_evict
+        host_gemv_m1_16_v4_impl<8>(
+            x_full_bf16, full_k, slice_col_offset, rms_weight_bf16, rms_eps,
+            packed_dense, csr_row_ptr, csr_col_val, bias_bf16, residual_add_bf16,
+            out_bf16, out_f32_opt, M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
         );
     } else {
-        host_gemv_m1_16_impl<16>(
-            x_bf16, packed_dense, csr_row_ptr, csr_col_val, bias_bf16,
-            out_bf16, out_f32_opt, M, N, K, nnz, lut0, lut1, lut2, lut3, stream_l2_evict
+        host_gemv_m1_16_v4_impl<16>(
+            x_full_bf16, full_k, slice_col_offset, rms_weight_bf16, rms_eps,
+            packed_dense, csr_row_ptr, csr_col_val, bias_bf16, residual_add_bf16,
+            out_bf16, out_f32_opt, M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
         );
     }
 }
@@ -2207,7 +2578,7 @@ static void host_gemv_m1_16(
 }  // namespace
 
 extern "C" int bf12ug_abi_version() {
-    return 3;
+    return 4;
 }
 
 extern "C" size_t bf12ug_workspace_bytes(int max_m, int max_k) {
@@ -2592,12 +2963,17 @@ extern "C" int bf12ug_tc_gemm_m17_128(
 #endif
 }
 
-extern "C" int bf12ug_gemv_m1_16(
-    const void* x_bf16,
+extern "C" int bf12ug_gemv_m1_16_v4(
+    const void* x_full_bf16,
+    int full_k,
+    int slice_col_offset,
+    const void* rms_weight_bf16,
+    float rms_eps,
     const void* packed_dense,
     const void* csr_row_ptr,
     const void* csr_col_val,
     const void* bias_bf16,
+    const void* residual_add_bf16,
     void* out_bf16,
     void* out_f32_optional,
     int M,
@@ -2608,11 +2984,11 @@ extern "C" int bf12ug_gemv_m1_16(
     uint32_t lut1,
     uint32_t lut2,
     uint32_t lut3,
-    int stream_l2_evict,
+    int l2_prefetched_bytes,
     void* stream
 ) {
     if (M == 0) return 0;
-    if (x_bf16 == nullptr || packed_dense == nullptr ||
+    if (x_full_bf16 == nullptr || packed_dense == nullptr ||
         (out_bf16 == nullptr && out_f32_optional == nullptr)) {
         return -1;
     }
@@ -2622,6 +2998,12 @@ extern "C" int bf12ug_gemv_m1_16(
     }
     if (nnz < 0 || (nnz > 0 && (csr_row_ptr == nullptr || csr_col_val == nullptr))) {
         return -3;
+    }
+    if (full_k < K || slice_col_offset < 0 || slice_col_offset + K > full_k) {
+        return -4;
+    }
+    if (rms_weight_bf16 != nullptr && (!std::isfinite(rms_eps) || rms_eps < 0.0f)) {
+        return -5;
     }
 
 #ifdef __CUDACC__
@@ -2663,68 +3045,158 @@ extern "C" int bf12ug_gemv_m1_16(
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
+        (void)cudaFuncSetAttribute(
+            bf12_gemv_m1_16_fused_kernel<1>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            bf12_gemv_m1_16_fused_kernel<2>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            bf12_gemv_m1_16_fused_kernel<3>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            bf12_gemv_m1_16_fused_kernel<4>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            bf12_gemv_m1_16_fused_kernel<8>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            bf12_gemv_m1_16_fused_kernel<16>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
         (void)cudaGetLastError();
         s_bf12_gemv_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
     }
 #endif
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const unsigned grid_x = static_cast<unsigned>((N + kGemvRowsPerCta - 1) / kGemvRowsPerCta);
-    const uint16_t* x_p = static_cast<const uint16_t*>(x_bf16);
+    const uint16_t* x_p = static_cast<const uint16_t*>(x_full_bf16);
+    const uint16_t* rw_p = static_cast<const uint16_t*>(rms_weight_bf16);
     const uint8_t* pd_p = static_cast<const uint8_t*>(packed_dense);
     const int32_t* rp_p = static_cast<const int32_t*>(csr_row_ptr);
     const uint32_t* cv_p = static_cast<const uint32_t*>(csr_col_val);
     const uint16_t* b_p = static_cast<const uint16_t*>(bias_bf16);
+    const uint16_t* res_p = static_cast<const uint16_t*>(residual_add_bf16);
     uint16_t* out_p = static_cast<uint16_t*>(out_bf16);
     float* out_f_p = static_cast<float*>(out_f32_optional);
 
+    const bool use_fused = (
+        rw_p != nullptr ||
+        res_p != nullptr ||
+        full_k != K ||
+        slice_col_offset != 0
+    );
     const int m_cap = (M <= 4) ? M : ((M <= 8) ? 8 : 16);
-    switch (m_cap) {
-        case 1:
-            bf12_gemv_m1_16_kernel<1><<<grid_x, kGemvThreads, 0, st>>>(
-                x_p, pd_p, rp_p, cv_p, b_p, out_p, out_f_p,
-                M, N, K, nnz, lut0, lut1, lut2, lut3, stream_l2_evict
-            );
-            break;
-        case 2:
-            bf12_gemv_m1_16_kernel<2><<<grid_x, kGemvThreads, 0, st>>>(
-                x_p, pd_p, rp_p, cv_p, b_p, out_p, out_f_p,
-                M, N, K, nnz, lut0, lut1, lut2, lut3, stream_l2_evict
-            );
-            break;
-        case 3:
-            bf12_gemv_m1_16_kernel<3><<<grid_x, kGemvThreads, 0, st>>>(
-                x_p, pd_p, rp_p, cv_p, b_p, out_p, out_f_p,
-                M, N, K, nnz, lut0, lut1, lut2, lut3, stream_l2_evict
-            );
-            break;
-        case 4:
-            bf12_gemv_m1_16_kernel<4><<<grid_x, kGemvThreads, 0, st>>>(
-                x_p, pd_p, rp_p, cv_p, b_p, out_p, out_f_p,
-                M, N, K, nnz, lut0, lut1, lut2, lut3, stream_l2_evict
-            );
-            break;
-        case 8:
-            bf12_gemv_m1_16_kernel<8><<<grid_x, kGemvThreads, 0, st>>>(
-                x_p, pd_p, rp_p, cv_p, b_p, out_p, out_f_p,
-                M, N, K, nnz, lut0, lut1, lut2, lut3, stream_l2_evict
-            );
-            break;
-        default:
-            bf12_gemv_m1_16_kernel<16><<<grid_x, kGemvThreads, 0, st>>>(
-                x_p, pd_p, rp_p, cv_p, b_p, out_p, out_f_p,
-                M, N, K, nnz, lut0, lut1, lut2, lut3, stream_l2_evict
-            );
-            break;
+    if (!use_fused) {
+        switch (m_cap) {
+            case 1:
+                bf12_gemv_m1_16_kernel<1><<<grid_x, kGemvThreads, 0, st>>>(
+                    x_p, pd_p, rp_p, cv_p, b_p, out_p, out_f_p,
+                    M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
+                );
+                break;
+            case 2:
+                bf12_gemv_m1_16_kernel<2><<<grid_x, kGemvThreads, 0, st>>>(
+                    x_p, pd_p, rp_p, cv_p, b_p, out_p, out_f_p,
+                    M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
+                );
+                break;
+            case 3:
+                bf12_gemv_m1_16_kernel<3><<<grid_x, kGemvThreads, 0, st>>>(
+                    x_p, pd_p, rp_p, cv_p, b_p, out_p, out_f_p,
+                    M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
+                );
+                break;
+            case 4:
+                bf12_gemv_m1_16_kernel<4><<<grid_x, kGemvThreads, 0, st>>>(
+                    x_p, pd_p, rp_p, cv_p, b_p, out_p, out_f_p,
+                    M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
+                );
+                break;
+            case 8:
+                bf12_gemv_m1_16_kernel<8><<<grid_x, kGemvThreads, 0, st>>>(
+                    x_p, pd_p, rp_p, cv_p, b_p, out_p, out_f_p,
+                    M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
+                );
+                break;
+            default:
+                bf12_gemv_m1_16_kernel<16><<<grid_x, kGemvThreads, 0, st>>>(
+                    x_p, pd_p, rp_p, cv_p, b_p, out_p, out_f_p,
+                    M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
+                );
+                break;
+        }
+    } else {
+        switch (m_cap) {
+            case 1:
+                bf12_gemv_m1_16_fused_kernel<1><<<grid_x, kGemvThreads, 0, st>>>(
+                    x_p, full_k, slice_col_offset, rw_p, rms_eps,
+                    pd_p, rp_p, cv_p, b_p, res_p, out_p, out_f_p,
+                    M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
+                );
+                break;
+            case 2:
+                bf12_gemv_m1_16_fused_kernel<2><<<grid_x, kGemvThreads, 0, st>>>(
+                    x_p, full_k, slice_col_offset, rw_p, rms_eps,
+                    pd_p, rp_p, cv_p, b_p, res_p, out_p, out_f_p,
+                    M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
+                );
+                break;
+            case 3:
+                bf12_gemv_m1_16_fused_kernel<3><<<grid_x, kGemvThreads, 0, st>>>(
+                    x_p, full_k, slice_col_offset, rw_p, rms_eps,
+                    pd_p, rp_p, cv_p, b_p, res_p, out_p, out_f_p,
+                    M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
+                );
+                break;
+            case 4:
+                bf12_gemv_m1_16_fused_kernel<4><<<grid_x, kGemvThreads, 0, st>>>(
+                    x_p, full_k, slice_col_offset, rw_p, rms_eps,
+                    pd_p, rp_p, cv_p, b_p, res_p, out_p, out_f_p,
+                    M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
+                );
+                break;
+            case 8:
+                bf12_gemv_m1_16_fused_kernel<8><<<grid_x, kGemvThreads, 0, st>>>(
+                    x_p, full_k, slice_col_offset, rw_p, rms_eps,
+                    pd_p, rp_p, cv_p, b_p, res_p, out_p, out_f_p,
+                    M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
+                );
+                break;
+            default:
+                bf12_gemv_m1_16_fused_kernel<16><<<grid_x, kGemvThreads, 0, st>>>(
+                    x_p, full_k, slice_col_offset, rw_p, rms_eps,
+                    pd_p, rp_p, cv_p, b_p, res_p, out_p, out_f_p,
+                    M, N, K, nnz, lut0, lut1, lut2, lut3, l2_prefetched_bytes
+                );
+                break;
+        }
     }
     return static_cast<int>(cudaGetLastError());
 #else
     (void)stream;
-    host_gemv_m1_16(
-        static_cast<const uint16_t*>(x_bf16),
+    host_gemv_m1_16_v4(
+        static_cast<const uint16_t*>(x_full_bf16),
+        full_k,
+        slice_col_offset,
+        static_cast<const uint16_t*>(rms_weight_bf16),
+        rms_eps,
         static_cast<const uint8_t*>(packed_dense),
         static_cast<const int32_t*>(csr_row_ptr),
         static_cast<const uint32_t*>(csr_col_val),
         static_cast<const uint16_t*>(bias_bf16),
+        static_cast<const uint16_t*>(residual_add_bf16),
         static_cast<uint16_t*>(out_bf16),
         static_cast<float*>(out_f32_optional),
         M,
@@ -2735,8 +3207,54 @@ extern "C" int bf12ug_gemv_m1_16(
         lut1,
         lut2,
         lut3,
-        stream_l2_evict
+        l2_prefetched_bytes
     );
     return 0;
 #endif
+}
+
+extern "C" int bf12ug_gemv_m1_16(
+    const void* x_bf16,
+    const void* packed_dense,
+    const void* csr_row_ptr,
+    const void* csr_col_val,
+    const void* bias_bf16,
+    void* out_bf16,
+    void* out_f32_optional,
+    int M,
+    int N,
+    int K,
+    int nnz,
+    uint32_t lut0,
+    uint32_t lut1,
+    uint32_t lut2,
+    uint32_t lut3,
+    int stream_l2_evict,
+    void* stream
+) {
+    const int l2_prefetched_bytes = (stream_l2_evict != 0) ? 0 : -1;
+    return bf12ug_gemv_m1_16_v4(
+        x_bf16,
+        K,
+        0,
+        nullptr,
+        1e-5f,
+        packed_dense,
+        csr_row_ptr,
+        csr_col_val,
+        bias_bf16,
+        nullptr,
+        out_bf16,
+        out_f32_optional,
+        M,
+        N,
+        K,
+        nnz,
+        lut0,
+        lut1,
+        lut2,
+        lut3,
+        l2_prefetched_bytes,
+        stream
+    );
 }

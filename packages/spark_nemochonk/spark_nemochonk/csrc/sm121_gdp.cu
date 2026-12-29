@@ -243,7 +243,7 @@ SGDP_HD void unpack_bf16x8_f32(const uint32_t w[4], float out_f[8]) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 SGDP_DEV float4 ld_stream_state_f4(const float* ptr) {
     float4 v;
-    asm("ld.global.nc.L1::no_allocate.L2::evict_first.v4.f32 {%0, %1, %2, %3}, [%4];"
+    asm("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
         : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
         : "l"(ptr));
     return v;
@@ -251,7 +251,7 @@ SGDP_DEV float4 ld_stream_state_f4(const float* ptr) {
 
 SGDP_DEV float ld_stream_state_f1(const float* ptr) {
     float v;
-    asm("ld.global.nc.L1::no_allocate.L2::evict_first.f32 %0, [%1];"
+    asm("ld.global.cs.f32 %0, [%1];"
         : "=f"(v)
         : "l"(ptr));
     return v;

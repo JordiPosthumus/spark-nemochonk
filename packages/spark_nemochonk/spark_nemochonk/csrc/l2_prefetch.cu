@@ -14,6 +14,7 @@
 //   nvcc -O3 -arch=sm_121 -std=c++17 -shared -Xcompiler -fPIC -cudart shared \
 //     l2_prefetch.cu -o /opt/spark-nemochonk/libl2_prefetch.so
 
+#include <atomic>
 #include <cstdint>
 #include <cuda_runtime.h>
 
@@ -127,6 +128,24 @@ extern "C" int l2pf_launch(
     if (segs == nullptr || nseg <= 0 || (chunk_bytes & ~15) < 16) {
         return 0;
     }
+#ifdef CUDART_VERSION
+    {
+        static std::atomic<uint64_t> s_l2pf_carveout_mask{0ULL};
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+            const uint64_t dev_bit = 1ULL << static_cast<unsigned>(dev);
+            if ((s_l2pf_carveout_mask.load(std::memory_order_relaxed) & dev_bit) == 0ULL) {
+                (void)cudaFuncSetAttribute(
+                    l2_prefetch_paced_kernel,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    100
+                );
+                (void)cudaGetLastError();
+                s_l2pf_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
+            }
+        }
+    }
+#endif
     int grid_ctas = (num_ctas > 0) ? num_ctas : 4;
     if (grid_ctas > 48) {
         grid_ctas = 48;

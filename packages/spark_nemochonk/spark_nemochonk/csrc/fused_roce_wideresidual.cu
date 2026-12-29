@@ -33,6 +33,7 @@
 //   nvcc -O3 -arch=sm_121 -std=c++17 -shared -Xcompiler -fPIC -cudart shared \
 //     fused_roce_wideresidual.cu -o /opt/spark-nemochonk/libfused_roce_wideresidual.so
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1200,6 +1201,51 @@ extern "C" int fused_roce_wideresidual_launch(
     if (M <= 0 || H <= 0 || (H & 7) != 0 || H > 8192 || world <= 1 || world > 8) {
         return -2;
     }
+#ifdef CUDART_VERSION
+    {
+        // Pin SMEM carveout = 100 across producer & consumer kernels so SM121 never
+        // drains SMs to reconfigure L1/SMEM partitions across 92 PDL transitions/token.
+        static std::atomic<uint64_t> s_roce_carveout_mask{0ULL};
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+            const uint64_t dev_bit = 1ULL << static_cast<unsigned>(dev);
+            if ((s_roce_carveout_mask.load(std::memory_order_relaxed) & dev_bit) == 0ULL) {
+                (void)cudaFuncSetAttribute(
+                    roce_stage_doorbell_producer_kernel,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    100
+                );
+                (void)cudaFuncSetAttribute(
+                    fused_roce_wideresidual_h5632_consumer_kernel<false, false>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    100
+                );
+                (void)cudaFuncSetAttribute(
+                    fused_roce_wideresidual_h5632_consumer_kernel<true, false>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    100
+                );
+                (void)cudaFuncSetAttribute(
+                    fused_roce_wideresidual_h5632_consumer_kernel<false, true>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    100
+                );
+                (void)cudaFuncSetAttribute(
+                    fused_roce_wideresidual_h5632_consumer_kernel<true, true>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    100
+                );
+                (void)cudaFuncSetAttribute(
+                    fused_roce_wideresidual_general_consumer_kernel,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    100
+                );
+                (void)cudaGetLastError();
+                s_roce_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
+            }
+        }
+    }
+#endif
     const int size_packs = (M * H) >> 3;
     const uint32_t nbytes = static_cast<uint32_t>(size_packs) * 16u;
     const int stage_threads = 256;
