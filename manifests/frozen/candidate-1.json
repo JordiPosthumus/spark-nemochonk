@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "candidate": 1,
+  "tag": "candidate-1",
+  "version": "0.1.2",
+  "frozen_at": "2026-12-29",
+  "verified_at_commit": {
+    "build": "b48939a7f1d9e7dfe051dee64d3749053e9860d8",
+    "runs": [
+      "b48939a7f1d9e7dfe051dee64d3749053e9860d8"
+    ],
+    "note": "OCI image spark-nemochonk:0.1.2 built on gx10-7000 from detached commit b48939a7f1d9e7dfe051dee64d3749053e9860d8 and verified across two cold boots (0.1.2-boot1, 0.1.2-boot2) interleaved with 0.1.0 reference commit e9c2502df340aaa0648e73ed19ff50a81c215715, followed by a 60-minute contention-free agentic text+vision qualification run."
+  },
+  "folder": "experiments/2026-12-29-012-sm121-kernels-l2-prefetch-aba",
+  "purpose": "First frozen lossless TP=3 candidate on tp3-triangle: sparknet v0.9.4+ (patches 0001..0005 + RoceBusyLeaseController), multi-threaded O_DIRECT zero-page-cache safetensors loader (5.54x faster 71.88 s warm-NVMe cold load), TP=3 30-layer Pixtral ViT weight-sharding (16->18 heads) + duplicate BF16 lm_head reclamation (+2.0..2.9 GiB/rank MemAvailable), 128-bit int4 (4x __dp4a) 0-ULP outward-rounded CERT=2 vocabulary screening for M<=4 with b12x Tensor-Core bf12_csr_gemv handoff for M>4, zero_skip.cu v2 with dynamic n_valid=2048 pad skipping on rotated light shards + TR_PAIR=512 uint2 loads, AoT SM121 cp.async.bulk.prefetch.L2 (L2::evict_last) paced trunk weight prefetcher during RoCE all_reduce windows, early main-stream RoCE doorbell before 160-CTA shared_experts, 3-bit MTP draft head (65.7..66.1% draft acceptance), and GB10 EC RTC clock-latch guards (STA_UNSYNC=1, >=1400 MHz).",
+  "base": {
+    "release": "spark-nemochonk-0.1.0",
+    "commit": "e9c2502df340aaa0648e73ed19ff50a81c215715",
+    "benchmark_reference": "manifests/benchmarks/2026-12-29-0.1.0-tp3-triangle.json",
+    "previous_frozen": null
+  },
+  "lock": {
+    "upstreams_config": "upstreams.lock.json",
+    "vllm_base_image": {
+      "tag": "cu135-nightly-5443de9e975463966b139b7d0432f074b3f0cfc2",
+      "recorded_base_digest": "sha256:1e677792c92d1d34b53a2c26da904c039db035924cb5e36e41a158128c0f2c46",
+      "patch_series": "patches/vllm/series",
+      "patch_count": 20
+    },
+    "sparknet": {
+      "revision": "6838c9b796f3ad38044fdf71eb7baf6b8021b04f",
+      "version": "0.9.4",
+      "patch_series": "patches/sparknet/series",
+      "patch_count": 5,
+      "expected_tree": "252987a9963576dc3f83dd6deb49fadb2b75361b"
+    },
+    "nccl": {
+      "revision": "12df1a11afad322be5a204a2db890161cbf8131d",
+      "patch_series": "patches/nccl/series",
+      "patch_count": 4,
+      "expected_tree": "bae6b6ad4d6c885814fc36115821dbd5232c4217"
+    },
+    "tilelang": {
+      "revision": "640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1",
+      "version": "0.1.16"
+    },
+    "b12x": {
+      "revision": "84fa0d61"
+    },
+    "model": {
+      "repository": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+      "revision": "5941d164b2d55751022d52304750b9878eafac29"
+    }
+  },
+  "image": {
+    "tag": "spark-nemochonk:0.1.2",
+    "built_on": "gx10-7000",
+    "rank_image_ids": {
+      "gx10-4417": "sha256:877bee454aa277b718b7a64621cb2e71cbea4156cb3c5d28cd057b09a599aad0",
+      "gx10-7000": "sha256:877bee454aa277b718b7a64621cb2e71cbea4156cb3c5d28cd057b09a599aad0",
+      "gx10-6a4e": "sha256:5985dc7c0759315f189581e22bd82f4f13713b575bee224070112030ddeeb261"
+    }
+  },
+  "verified_shapes": {
+    "tp3-triangle": {
+      "suite": "config/suites/tp3-triangle.json",
+      "suite_sha256": "f383b92ecc56e9d3115a58d1342e07f60d6cd7984c0e25c23e6cab1cac66028a",
+      "boots": [
+        "experiments/2026-12-29-012-sm121-kernels-l2-prefetch-aba/receipts/0.1.2-boot1-manifest.json",
+        "experiments/2026-12-29-012-sm121-kernels-l2-prefetch-aba/receipts/0.1.2-boot2-manifest.json"
+      ],
+      "interleaved_reference": "experiments/2026-12-29-012-sm121-kernels-l2-prefetch-aba/receipts/0.1.0-ref-aba012-manifest.json",
+      "gates": {
+        "toolcalls_boot1": "128/130 pass (98.5%, 0 malformed)",
+        "toolcalls_boot2": "128/130 pass (98.5%, 0 malformed)",
+        "needle_32k_boot1": "5/5 found (0 missed, 50.8 decode tok/s)",
+        "needle_32k_boot2": "5/5 found (0 missed, 52.0 decode tok/s)"
+      },
+      "startup_and_memory": {
+        "weight_load_seconds_boot1_boot2": [
+          82.57,
+          71.88
+        ],
+        "reference_010_weight_load_seconds": 398.01,
+        "mem_available_gib_rank0_boot1_boot2": [
+          6.02,
+          6.24
+        ],
+        "reference_010_mem_available_gib_rank0": 4.22
+      },
+      "over_under_vs_010_pct": {
+        "sampled_c1_agg_tps": 11.51,
+        "sampled_c1_stream_decode_tps": 11.93,
+        "sampled_c1_ttft_ms": -5.13,
+        "decode_short_agg_tps": 8.61,
+        "decode_short_stream_decode_tps": 9.25,
+        "prefill_8k_agg_tps": 6.66,
+        "ctx_32k_agg_tps": 2.61,
+        "ctx_128k_agg_tps": 3.03,
+        "ctx_128k_stream_decode_tps": 14.35,
+        "ctx_128k_ttft_ms": -1.84,
+        "sampled_c4_agg_tps": 3.57,
+        "sampled_c8_agg_tps": 0.0,
+        "sampled_c16_agg_tps": -1.95,
+        "sampled_c16_ttft_ms": -2.63
+      },
+      "agentic_60min_qualification": {
+        "window_seconds": 3600,
+        "scoring_policy": "net-hour-v3",
+        "net_score": 103.638887,
+        "gross_points": 105.638887,
+        "penalty_points": 2,
+        "completed_questions": 68,
+        "raw_correct": 66,
+        "timeouts": 0,
+        "errors": 0,
+        "text_weighted_points": 78.75,
+        "text_correct_of_completed": "49/50",
+        "vision_weighted_points": 24.888887,
+        "vision_correct_of_completed": "17/18"
+      }
+    }
+  },
+  "known_issues": [
+    "At c=16 (M=48 verify rows), sampled_c16 aggregate output tok/s measured 148.49 mean (149.30 boot1 / 147.68 boot2) vs 151.44 on the same-session 0.1.0 boot (-1.95%, though matching the earlier 0.1.0 reference boot's 149.23 and improving c=16 TTFT by -2.63%). Root cause: l2_prefetch currently runs across all batch sizes M, adding 30 MB/layer of background bulk L2 traffic when M=48 Tensor-Core GEMMs already saturate DRAM. Gating VLLM_NEMOCHONK_L2_PREFETCH_MAX_M=16 plus SparknetDirectHandle fused [M, 5632] all_reduce + WideResidual + RMSNorm is targeted for candidate-2.",
+    "Shapes other than tp3-triangle (tp3-switched, tp4-ring, tp4..8-switched) are offline-validated via bin/spark doctor and unit geometry tests; live hardware qualification is recorded on tp3-triangle."
+  ]
+}

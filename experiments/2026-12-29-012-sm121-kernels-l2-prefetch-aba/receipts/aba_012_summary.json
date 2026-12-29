@@ -1,0 +1,466 @@
+{
+  "completed_at_utc": "2026-12-29T12:48:16Z",
+  "candidate_012_rev": "b48939a7f1d9e7dfe051dee64d3749053e9860d8",
+  "reference_010_rev": "e9c2502",
+  "vs_010": {
+    "suite": "config/suites/tp3-triangle.json",
+    "suite_sha256": "f383b92ecc56e9d3115a58d1342e07f60d6cd7984c0e25c23e6cab1cac66028a",
+    "suite_sha256_all_equal": true,
+    "cases": [
+      {
+        "case_id": "decode_short",
+        "concurrency": 1,
+        "ref_agg_tps": 30.55,
+        "cand_boot1_agg_tps": 33.29,
+        "cand_boot2_agg_tps": 33.07,
+        "cand_mean_agg_tps": 33.18,
+        "agg_delta_pct": 8.61,
+        "agg_boot_spread_pct": 0.66,
+        "ref_stream_decode_tps": 31.9,
+        "cand_mean_stream_decode_tps": 34.85,
+        "stream_decode_delta_pct": 9.25,
+        "stream_decode_spread_pct": 0.63,
+        "ref_ttft_ms": 740.63,
+        "cand_mean_ttft_ms": 767.7,
+        "ttft_delta_pct": 3.65,
+        "verdict": "better"
+      },
+      {
+        "case_id": "prefill_8k",
+        "concurrency": 1,
+        "ref_agg_tps": 19.97,
+        "cand_boot1_agg_tps": 22.17,
+        "cand_boot2_agg_tps": 20.43,
+        "cand_mean_agg_tps": 21.3,
+        "agg_delta_pct": 6.66,
+        "agg_boot_spread_pct": 8.17,
+        "ref_stream_decode_tps": 31.65,
+        "cand_mean_stream_decode_tps": 34.81,
+        "stream_decode_delta_pct": 9.97,
+        "stream_decode_spread_pct": 12.73,
+        "ref_ttft_ms": 4763.91,
+        "cand_mean_ttft_ms": 4681.9,
+        "ttft_delta_pct": -1.72,
+        "verdict": "no-proven-change"
+      },
+      {
+        "case_id": "ctx_32k",
+        "concurrency": 1,
+        "ref_agg_tps": 9.96,
+        "cand_boot1_agg_tps": 10.07,
+        "cand_boot2_agg_tps": 10.37,
+        "cand_mean_agg_tps": 10.22,
+        "agg_delta_pct": 2.61,
+        "agg_boot_spread_pct": 2.94,
+        "ref_stream_decode_tps": 31.98,
+        "cand_mean_stream_decode_tps": 33.89,
+        "stream_decode_delta_pct": 5.99,
+        "stream_decode_spread_pct": 8.47,
+        "ref_ttft_ms": 17718.14,
+        "cand_mean_ttft_ms": 17514.2,
+        "ttft_delta_pct": -1.15,
+        "verdict": "no-proven-change"
+      },
+      {
+        "case_id": "ctx_128k",
+        "concurrency": 1,
+        "ref_agg_tps": 3.14,
+        "cand_boot1_agg_tps": 3.24,
+        "cand_boot2_agg_tps": 3.23,
+        "cand_mean_agg_tps": 3.24,
+        "agg_delta_pct": 3.03,
+        "agg_boot_spread_pct": 0.31,
+        "ref_stream_decode_tps": 29.76,
+        "cand_mean_stream_decode_tps": 34.03,
+        "stream_decode_delta_pct": 14.35,
+        "stream_decode_spread_pct": 0.82,
+        "ref_ttft_ms": 73000.37,
+        "cand_mean_ttft_ms": 71653.8,
+        "ttft_delta_pct": -1.84,
+        "verdict": "better"
+      },
+      {
+        "case_id": "sampled_c1",
+        "concurrency": 1,
+        "ref_agg_tps": 30.01,
+        "cand_boot1_agg_tps": 34.18,
+        "cand_boot2_agg_tps": 32.75,
+        "cand_mean_agg_tps": 33.47,
+        "agg_delta_pct": 11.51,
+        "agg_boot_spread_pct": 4.27,
+        "ref_stream_decode_tps": 31.65,
+        "cand_mean_stream_decode_tps": 35.42,
+        "stream_decode_delta_pct": 11.93,
+        "stream_decode_spread_pct": 4.94,
+        "ref_ttft_ms": 917.6,
+        "cand_mean_ttft_ms": 870.5,
+        "ttft_delta_pct": -5.13,
+        "verdict": "better"
+      },
+      {
+        "case_id": "sampled_c4",
+        "concurrency": 4,
+        "ref_agg_tps": 77.98,
+        "cand_boot1_agg_tps": 81.55,
+        "cand_boot2_agg_tps": 79.97,
+        "cand_mean_agg_tps": 80.76,
+        "agg_delta_pct": 3.57,
+        "agg_boot_spread_pct": 1.96,
+        "ref_stream_decode_tps": 22.76,
+        "cand_mean_stream_decode_tps": 23.7,
+        "stream_decode_delta_pct": 4.15,
+        "stream_decode_spread_pct": 1.65,
+        "ref_ttft_ms": 3547.47,
+        "cand_mean_ttft_ms": 3433.1,
+        "ttft_delta_pct": -3.22,
+        "verdict": "better"
+      },
+      {
+        "case_id": "sampled_c8",
+        "concurrency": 8,
+        "ref_agg_tps": 111.77,
+        "cand_boot1_agg_tps": 111.52,
+        "cand_boot2_agg_tps": 112.02,
+        "cand_mean_agg_tps": 111.77,
+        "agg_delta_pct": 0.0,
+        "agg_boot_spread_pct": 0.45,
+        "ref_stream_decode_tps": 16.94,
+        "cand_mean_stream_decode_tps": 16.94,
+        "stream_decode_delta_pct": -0.0,
+        "stream_decode_spread_pct": 0.35,
+        "ref_ttft_ms": 5503.07,
+        "cand_mean_ttft_ms": 5441.4,
+        "ttft_delta_pct": -1.12,
+        "verdict": "no-proven-change"
+      },
+      {
+        "case_id": "sampled_c16",
+        "concurrency": 16,
+        "ref_agg_tps": 151.44,
+        "cand_boot1_agg_tps": 149.3,
+        "cand_boot2_agg_tps": 147.68,
+        "cand_mean_agg_tps": 148.49,
+        "agg_delta_pct": -1.95,
+        "agg_boot_spread_pct": 1.09,
+        "ref_stream_decode_tps": 11.69,
+        "cand_mean_stream_decode_tps": 11.12,
+        "stream_decode_delta_pct": -4.88,
+        "stream_decode_spread_pct": 1.26,
+        "ref_ttft_ms": 8607.44,
+        "cand_mean_ttft_ms": 8381.0,
+        "ttft_delta_pct": -2.63,
+        "verdict": "worse"
+      }
+    ]
+  },
+  "vs_011": {
+    "suite": "config/suites/tp3-triangle.json",
+    "suite_sha256": "f383b92ecc56e9d3115a58d1342e07f60d6cd7984c0e25c23e6cab1cac66028a",
+    "suite_sha256_all_equal": true,
+    "cases": [
+      {
+        "case_id": "decode_short",
+        "concurrency": 1,
+        "ref_agg_tps": 30.24,
+        "cand_boot1_agg_tps": 33.29,
+        "cand_boot2_agg_tps": 33.07,
+        "cand_mean_agg_tps": 33.18,
+        "agg_delta_pct": 9.72,
+        "agg_boot_spread_pct": 0.66,
+        "ref_stream_decode_tps": 31.61,
+        "cand_mean_stream_decode_tps": 34.85,
+        "stream_decode_delta_pct": 10.25,
+        "stream_decode_spread_pct": 0.63,
+        "ref_ttft_ms": 768.38,
+        "cand_mean_ttft_ms": 767.7,
+        "ttft_delta_pct": -0.09,
+        "verdict": "better"
+      },
+      {
+        "case_id": "prefill_8k",
+        "concurrency": 1,
+        "ref_agg_tps": 19.45,
+        "cand_boot1_agg_tps": 22.17,
+        "cand_boot2_agg_tps": 20.43,
+        "cand_mean_agg_tps": 21.3,
+        "agg_delta_pct": 9.51,
+        "agg_boot_spread_pct": 8.17,
+        "ref_stream_decode_tps": 30.29,
+        "cand_mean_stream_decode_tps": 34.81,
+        "stream_decode_delta_pct": 14.91,
+        "stream_decode_spread_pct": 12.73,
+        "ref_ttft_ms": 4741.82,
+        "cand_mean_ttft_ms": 4681.9,
+        "ttft_delta_pct": -1.26,
+        "verdict": "better"
+      },
+      {
+        "case_id": "ctx_32k",
+        "concurrency": 1,
+        "ref_agg_tps": 10.05,
+        "cand_boot1_agg_tps": 10.07,
+        "cand_boot2_agg_tps": 10.37,
+        "cand_mean_agg_tps": 10.22,
+        "agg_delta_pct": 1.69,
+        "agg_boot_spread_pct": 2.94,
+        "ref_stream_decode_tps": 31.93,
+        "cand_mean_stream_decode_tps": 33.89,
+        "stream_decode_delta_pct": 6.15,
+        "stream_decode_spread_pct": 8.47,
+        "ref_ttft_ms": 17484.46,
+        "cand_mean_ttft_ms": 17514.2,
+        "ttft_delta_pct": 0.17,
+        "verdict": "no-proven-change"
+      },
+      {
+        "case_id": "ctx_128k",
+        "concurrency": 1,
+        "ref_agg_tps": 3.21,
+        "cand_boot1_agg_tps": 3.24,
+        "cand_boot2_agg_tps": 3.23,
+        "cand_mean_agg_tps": 3.24,
+        "agg_delta_pct": 0.78,
+        "agg_boot_spread_pct": 0.31,
+        "ref_stream_decode_tps": 30.29,
+        "cand_mean_stream_decode_tps": 34.03,
+        "stream_decode_delta_pct": 12.35,
+        "stream_decode_spread_pct": 0.82,
+        "ref_ttft_ms": 71427.94,
+        "cand_mean_ttft_ms": 71653.8,
+        "ttft_delta_pct": 0.32,
+        "verdict": "no-proven-change"
+      },
+      {
+        "case_id": "sampled_c1",
+        "concurrency": 1,
+        "ref_agg_tps": 32.09,
+        "cand_boot1_agg_tps": 34.18,
+        "cand_boot2_agg_tps": 32.75,
+        "cand_mean_agg_tps": 33.47,
+        "agg_delta_pct": 4.28,
+        "agg_boot_spread_pct": 4.27,
+        "ref_stream_decode_tps": 33.81,
+        "cand_mean_stream_decode_tps": 35.42,
+        "stream_decode_delta_pct": 4.78,
+        "stream_decode_spread_pct": 4.94,
+        "ref_ttft_ms": 842.96,
+        "cand_mean_ttft_ms": 870.5,
+        "ttft_delta_pct": 3.27,
+        "verdict": "better"
+      },
+      {
+        "case_id": "sampled_c4",
+        "concurrency": 4,
+        "ref_agg_tps": 65.42,
+        "cand_boot1_agg_tps": 81.55,
+        "cand_boot2_agg_tps": 79.97,
+        "cand_mean_agg_tps": 80.76,
+        "agg_delta_pct": 23.45,
+        "agg_boot_spread_pct": 1.96,
+        "ref_stream_decode_tps": 18.82,
+        "cand_mean_stream_decode_tps": 23.7,
+        "stream_decode_delta_pct": 25.96,
+        "stream_decode_spread_pct": 1.65,
+        "ref_ttft_ms": 3488.43,
+        "cand_mean_ttft_ms": 3433.1,
+        "ttft_delta_pct": -1.59,
+        "verdict": "better"
+      },
+      {
+        "case_id": "sampled_c8",
+        "concurrency": 8,
+        "ref_agg_tps": 92.71,
+        "cand_boot1_agg_tps": 111.52,
+        "cand_boot2_agg_tps": 112.02,
+        "cand_mean_agg_tps": 111.77,
+        "agg_delta_pct": 20.56,
+        "agg_boot_spread_pct": 0.45,
+        "ref_stream_decode_tps": 13.65,
+        "cand_mean_stream_decode_tps": 16.94,
+        "stream_decode_delta_pct": 24.1,
+        "stream_decode_spread_pct": 0.35,
+        "ref_ttft_ms": 5509.98,
+        "cand_mean_ttft_ms": 5441.4,
+        "ttft_delta_pct": -1.24,
+        "verdict": "better"
+      },
+      {
+        "case_id": "sampled_c16",
+        "concurrency": 16,
+        "ref_agg_tps": 119.56,
+        "cand_boot1_agg_tps": 149.3,
+        "cand_boot2_agg_tps": 147.68,
+        "cand_mean_agg_tps": 148.49,
+        "agg_delta_pct": 24.2,
+        "agg_boot_spread_pct": 1.09,
+        "ref_stream_decode_tps": 8.96,
+        "cand_mean_stream_decode_tps": 11.12,
+        "stream_decode_delta_pct": 24.11,
+        "stream_decode_spread_pct": 1.26,
+        "ref_ttft_ms": 8556.1,
+        "cand_mean_ttft_ms": 8381.0,
+        "ttft_delta_pct": -2.05,
+        "verdict": "better"
+      }
+    ]
+  },
+  "arm_012_boot1_meta": {
+    "label": "0.1.2-boot1",
+    "rev": "b48939a",
+    "image": "spark-nemochonk:0.1.2",
+    "boot_wall_seconds": 153.65,
+    "pre_boot_temps_c": {
+      "gx10-4417": 37.7,
+      "gx10-7000": 38.2,
+      "gx10-6a4e": 38.8
+    },
+    "active_decode_clocks": {
+      "gx10-4417": {
+        "clock_mhz": 2171.0,
+        "power_w": 22.48,
+        "temp_c": 43.0,
+        "pstate": "P0",
+        "util_pct": 95.0
+      },
+      "gx10-7000": {
+        "clock_mhz": 2177.0,
+        "power_w": 23.99,
+        "temp_c": 43.0,
+        "pstate": "P0",
+        "util_pct": 96.0
+      },
+      "gx10-6a4e": {
+        "clock_mhz": 2190.0,
+        "power_w": 21.3,
+        "temp_c": 42.0,
+        "pstate": "P0",
+        "util_pct": 96.0
+      }
+    },
+    "startup_log_highlights": [
+      "(Worker_TP0 pid=136) INFO 12-29 12:15:42 [model_runner.py:481] Model loading took 88.8 GiB memory and 82.573645 seconds",
+      "(Worker_TP0 pid=136) INFO 12-29 12:15:50 [logits_processor.py:220] Packed lm_head (87424 x 5632) to bit-exact BF12+CSR (outliers=101242, cert2=True, freed_bf16=True).",
+      "(Worker_TP0 pid=136) INFO 12-29 12:15:51 [gpu_worker.py:804] Initial free memory 113.05 GiB, reserved 8.62 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and skipped memory profiling. This does not respect the gpu_memory_utilization config. Only use kv_cache_memory_bytes config when you want manual control of KV cache memory size. If OOM'ed, check the difference of initial free memory between the current run and the previous run where kv_cache_memory_bytes is suggested and update it correspondingly.",
+      "(Worker_TP0 pid=136) INFO 12-29 12:16:07 [model_runner.py:1317] Graph capturing finished in 6 secs, took 0.39 GiB"
+    ],
+    "spec_decode_summary": {
+      "num_drafts": 12339.0,
+      "num_draft_tokens": 25471.0,
+      "num_accepted_tokens": 16829.0,
+      "mean_tokens_per_verify_step": 2.3639,
+      "overall_draft_token_acceptance": 0.6607,
+      "per_position_acceptance": {
+        "pos_0": 0.7741,
+        "pos_1": 0.5654,
+        "pos_2": 0.0244
+      }
+    },
+    "manifest_path": "/Users/jordiposthumus/.gemini/antigravity/brain/cc8da9d3-4633-4595-b6cf-8a86816520ff/scratch/aba_012_results/0.1.2-boot1-manifest.json"
+  },
+  "arm_010_ref_meta": {
+    "label": "0.1.0-ref-aba012",
+    "rev": "e9c2502",
+    "image": "spark-nemochonk:0.1.0",
+    "boot_wall_seconds": 465.66,
+    "pre_boot_temps_c": {
+      "gx10-4417": 52.8,
+      "gx10-7000": 48.8,
+      "gx10-6a4e": 48.8
+    },
+    "active_decode_clocks": {
+      "gx10-4417": {
+        "clock_mhz": 2171.0,
+        "power_w": 21.69,
+        "temp_c": 43.0,
+        "pstate": "P0",
+        "util_pct": 96.0
+      },
+      "gx10-7000": {
+        "clock_mhz": 2177.0,
+        "power_w": 23.08,
+        "temp_c": 42.0,
+        "pstate": "P0",
+        "util_pct": 96.0
+      },
+      "gx10-6a4e": {
+        "clock_mhz": 2190.0,
+        "power_w": 20.48,
+        "temp_c": 42.0,
+        "pstate": "P0",
+        "util_pct": 96.0
+      }
+    },
+    "startup_log_highlights": [
+      "(Worker_TP0 pid=136) INFO 12-29 12:31:45 [model_runner.py:481] Model loading took 90.73 GiB memory and 398.014044 seconds",
+      "(Worker_TP0 pid=136) INFO 12-29 12:31:54 [logits_processor.py:180] Packed lm_head (87424 x 5632) to bit-exact BF12+CSR (outliers=101242).",
+      "(Worker_TP0 pid=136) INFO 12-29 12:31:54 [gpu_worker.py:804] Initial free memory 112.75 GiB, reserved 8.62 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and skipped memory profiling. This does not respect the gpu_memory_utilization config. Only use kv_cache_memory_bytes config when you want manual control of KV cache memory size. If OOM'ed, check the difference of initial free memory between the current run and the previous run where kv_cache_memory_bytes is suggested and update it correspondingly.",
+      "(Worker_TP0 pid=136) INFO 12-29 12:32:07 [model_runner.py:1317] Graph capturing finished in 4 secs, took 0.41 GiB"
+    ],
+    "spec_decode_summary": {
+      "num_drafts": 7367.0,
+      "num_draft_tokens": 14734.0,
+      "num_accepted_tokens": 8750.0,
+      "mean_tokens_per_verify_step": 2.1877,
+      "overall_draft_token_acceptance": 0.5939,
+      "per_position_acceptance": {
+        "pos_0": 0.7117,
+        "pos_1": 0.476,
+        "pos_2": 0.0
+      }
+    },
+    "manifest_path": "/Users/jordiposthumus/.gemini/antigravity/brain/cc8da9d3-4633-4595-b6cf-8a86816520ff/scratch/aba_012_results/0.1.0-ref-aba012-manifest.json"
+  },
+  "arm_012_boot2_meta": {
+    "label": "0.1.2-boot2",
+    "rev": "b48939a",
+    "image": "spark-nemochonk:0.1.2",
+    "boot_wall_seconds": 143.43,
+    "pre_boot_temps_c": {
+      "gx10-4417": 51.8,
+      "gx10-7000": 47.0,
+      "gx10-6a4e": 47.8
+    },
+    "active_decode_clocks": {
+      "gx10-4417": {
+        "clock_mhz": 2184.0,
+        "power_w": 23.02,
+        "temp_c": 47.0,
+        "pstate": "P0",
+        "util_pct": 95.0
+      },
+      "gx10-7000": {
+        "clock_mhz": 2171.0,
+        "power_w": 24.21,
+        "temp_c": 46.0,
+        "pstate": "P0",
+        "util_pct": 96.0
+      },
+      "gx10-6a4e": {
+        "clock_mhz": 2190.0,
+        "power_w": 21.65,
+        "temp_c": 45.0,
+        "pstate": "P0",
+        "util_pct": 96.0
+      }
+    },
+    "startup_log_highlights": [
+      "(Worker_TP0 pid=136) INFO 12-29 12:39:26 [model_runner.py:481] Model loading took 88.8 GiB memory and 71.876880 seconds",
+      "(Worker_TP0 pid=136) INFO 12-29 12:39:35 [logits_processor.py:220] Packed lm_head (87424 x 5632) to bit-exact BF12+CSR (outliers=101242, cert2=True, freed_bf16=True).",
+      "(Worker_TP0 pid=136) INFO 12-29 12:39:35 [gpu_worker.py:804] Initial free memory 113.04 GiB, reserved 8.62 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and skipped memory profiling. This does not respect the gpu_memory_utilization config. Only use kv_cache_memory_bytes config when you want manual control of KV cache memory size. If OOM'ed, check the difference of initial free memory between the current run and the previous run where kv_cache_memory_bytes is suggested and update it correspondingly.",
+      "(Worker_TP0 pid=136) INFO 12-29 12:39:51 [model_runner.py:1317] Graph capturing finished in 6 secs, took 1.02 GiB"
+    ],
+    "spec_decode_summary": {
+      "num_drafts": 12682.0,
+      "num_draft_tokens": 26425.0,
+      "num_accepted_tokens": 17347.0,
+      "mean_tokens_per_verify_step": 2.3678,
+      "overall_draft_token_acceptance": 0.6565,
+      "per_position_acceptance": {
+        "pos_0": 0.7706,
+        "pos_1": 0.5651,
+        "pos_2": 0.0322
+      }
+    },
+    "manifest_path": "/Users/jordiposthumus/.gemini/antigravity/brain/cc8da9d3-4633-4595-b6cf-8a86816520ff/scratch/aba_012_results/0.1.2-boot2-manifest.json"
+  }
+}
