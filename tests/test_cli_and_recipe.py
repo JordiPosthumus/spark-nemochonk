@@ -53,13 +53,13 @@ def test_all_recipe_shapes_resolve_with_zero_offline_problems() -> None:
         idx = args.index("--limit-mm-per-prompt")
         assert args[idx + 1] == "{}"
 
-        # Enforce spark_nemochonk 0.2.4 Wave-5 image, plugin activation & lossless env invariants.
-        assert cluster["container"]["image"] == "spark-nemochonk:0.2.4"
+        # Enforce spark_nemochonk 0.2.5 Wave-6 image, plugin activation & lossless env invariants.
+        assert cluster["container"]["image"] == "spark-nemochonk:0.2.5"
         assert (
             cluster["container"]["expected_labels"][
                 "local.spark-nemochonk.spark_nemochonk.version"
             ]
-            == "0.2.4"
+            == "0.2.5"
         )
         assert (
             cluster["container"]["expected_labels"][
@@ -84,6 +84,8 @@ def test_all_recipe_shapes_resolve_with_zero_offline_problems() -> None:
         assert env0["VLLM_NEMOCHONK_L2_PREFETCH_WO_MB"] == "0"
         assert env0["VLLM_NEMOCHONK_FUSED_LATENT_MOE_UP"] == "1"
         assert env0["VLLM_NEMOCHONK_SM121_INDEXER_PROLOGUE"] == "1"
+        assert env0["VLLM_NEMOCHONK_SM121_INDEXER_TP_SHARD"] == "1"
+        assert env0["VLLM_NEMOCHONK_ZERO_SKIP_ACTIVE_TILE_MAX_ROWS"] == "256"
         assert env0["VLLM_NEMOCHONK_MTP_SHARED_CERT2"] == "1"
         assert env0["VLLM_NEMOCHONK_DEEP_PROMPT_PACING"] == "1"
         assert env0["VLLM_NEMOCHONK_TRIM_PADDED_MOE"] == "1"

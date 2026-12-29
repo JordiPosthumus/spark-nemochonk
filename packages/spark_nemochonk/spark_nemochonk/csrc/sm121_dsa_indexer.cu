@@ -442,23 +442,21 @@ __global__ __launch_bounds__(kIndexerScoreThreads, 3) void sm121_indexer_score_k
                 const int h0 = warp * 2;
                 const int h1 = warp * 2 + 1;
 
-                // Decode each 16-byte (`uint4`) FP8 key chunk ONCE in registers (`cvt.rn.f16x2.e4m3x2`) and reuse across all `R` rows:
+                // Decode each 16-byte (`uint4`) FP8 key chunk ONCE in registers via SWAR-NaN-safe
+                // hardware `cvt.rn.f16x2.e4m3x2` (`dsa_fp8x4_e4m3fn_to_f32x4`, upgrading
+                // `dsa_fp8x2_e4m3fn_to_f32x2`) and reuse across all `R` rows:
                 #pragma unroll
                 for (int c8 = 0; c8 < 8; ++c8) {
                     const Pack16 kp = k_smem[cur][lane][c8 ^ (lane & 7)];
                     float kf[16];
                     #pragma unroll
-                    for (int w_idx = 0; w_idx < 4; ++w_idx) {
-                        const uint32_t w32 = kp.w[w_idx];
-                        dsa_fp8x2_e4m3fn_to_f32x2(
-                            static_cast<uint16_t>(w32 & 0xFFFFu),
-                            kf[w_idx * 4 + 0],
-                            kf[w_idx * 4 + 1]
-                        );
-                        dsa_fp8x2_e4m3fn_to_f32x2(
-                            static_cast<uint16_t>(w32 >> 16),
-                            kf[w_idx * 4 + 2],
-                            kf[w_idx * 4 + 3]
+                    for (int q4 = 0; q4 < 4; ++q4) {
+                        dsa_fp8x4_e4m3fn_to_f32x4(
+                            kp.w[q4],
+                            kf[q4 * 4 + 0],
+                            kf[q4 * 4 + 1],
+                            kf[q4 * 4 + 2],
+                            kf[q4 * 4 + 3]
                         );
                     }
                     const int d0 = c8 * 16;
@@ -566,26 +564,20 @@ __global__ __launch_bounds__(kIndexerScoreThreads, 3) void sm121_indexer_score_k
                             #pragma unroll
                             for (int c8 = 0; c8 < 8; ++c8) {
                                 const Pack16 kp = k_smem[cur][lane][c8 ^ (lane & 7)];
-                                float kf[16];
-                                #pragma unroll
-                                for (int w_idx = 0; w_idx < 4; ++w_idx) {
-                                    const uint32_t w32 = kp.w[w_idx];
-                                    dsa_fp8x2_e4m3fn_to_f32x2(
-                                        static_cast<uint16_t>(w32 & 0xFFFFu),
-                                        kf[w_idx * 4 + 0],
-                                        kf[w_idx * 4 + 1]
-                                    );
-                                    dsa_fp8x2_e4m3fn_to_f32x2(
-                                        static_cast<uint16_t>(w32 >> 16),
-                                        kf[w_idx * 4 + 2],
-                                        kf[w_idx * 4 + 3]
-                                    );
-                                }
                                 const int d0 = c8 * 16;
                                 #pragma unroll
-                                for (int u = 0; u < 16; ++u) {
-                                    dot0 = dsa_fmaf_rn(q_smem[r][h0][d0 + u], kf[u], dot0);
-                                    dot1 = dsa_fmaf_rn(q_smem[r][h1][d0 + u], kf[u], dot1);
+                                for (int q4 = 0; q4 < 4; ++q4) {
+                                    float kf0, kf1, kf2, kf3;
+                                    dsa_fp8x4_e4m3fn_to_f32x4(kp.w[q4], kf0, kf1, kf2, kf3);
+                                    const int du = d0 + q4 * 4;
+                                    dot0 = dsa_fmaf_rn(q_smem[r][h0][du + 0], kf0, dot0);
+                                    dot1 = dsa_fmaf_rn(q_smem[r][h1][du + 0], kf0, dot1);
+                                    dot0 = dsa_fmaf_rn(q_smem[r][h0][du + 1], kf1, dot0);
+                                    dot1 = dsa_fmaf_rn(q_smem[r][h1][du + 1], kf1, dot1);
+                                    dot0 = dsa_fmaf_rn(q_smem[r][h0][du + 2], kf2, dot0);
+                                    dot1 = dsa_fmaf_rn(q_smem[r][h1][du + 2], kf2, dot1);
+                                    dot0 = dsa_fmaf_rn(q_smem[r][h0][du + 3], kf3, dot0);
+                                    dot1 = dsa_fmaf_rn(q_smem[r][h1][du + 3], kf3, dot1);
                                 }
                             }
                         }
@@ -1174,40 +1166,20 @@ __device__ __forceinline__ void mqa_chunk_qk_softmax(
             for (int c16 = 0; c16 < 8; ++c16) {
                 const Pack16 pk0 = *reinterpret_cast<const Pack16*>(row_ptr + c16 * 16);
                 const Pack16 pk1 = *reinterpret_cast<const Pack16*>(row_ptr + 128 + c16 * 16);
-                float kf0[16];
-                float kf1[16];
-                #pragma unroll
-                for (int w_idx = 0; w_idx < 4; ++w_idx) {
-                    const uint32_t w0 = pk0.w[w_idx];
-                    const uint32_t w1 = pk1.w[w_idx];
-                    dsa_fp8x2_e4m3fn_to_f32x2(
-                        static_cast<uint16_t>(w0 & 0xFFFFu),
-                        kf0[w_idx * 4 + 0],
-                        kf0[w_idx * 4 + 1]
-                    );
-                    dsa_fp8x2_e4m3fn_to_f32x2(
-                        static_cast<uint16_t>(w0 >> 16),
-                        kf0[w_idx * 4 + 2],
-                        kf0[w_idx * 4 + 3]
-                    );
-                    dsa_fp8x2_e4m3fn_to_f32x2(
-                        static_cast<uint16_t>(w1 & 0xFFFFu),
-                        kf1[w_idx * 4 + 0],
-                        kf1[w_idx * 4 + 1]
-                    );
-                    dsa_fp8x2_e4m3fn_to_f32x2(
-                        static_cast<uint16_t>(w1 >> 16),
-                        kf1[w_idx * 4 + 2],
-                        kf1[w_idx * 4 + 3]
-                    );
-                }
                 const int d0 = c16 * 16;
                 #pragma unroll
-                for (int u = 0; u < 16; ++u) {
-                    dot0[0] = dsa_fmaf_rn(sm->q[warp * 2 + 0][d0 + u], kf0[u], dot0[0]);
-                    dot0[1] = dsa_fmaf_rn(sm->q[warp * 2 + 1][d0 + u], kf0[u], dot0[1]);
-                    dot1[0] = dsa_fmaf_rn(sm->q[warp * 2 + 0][128 + d0 + u], kf1[u], dot1[0]);
-                    dot1[1] = dsa_fmaf_rn(sm->q[warp * 2 + 1][128 + d0 + u], kf1[u], dot1[1]);
+                for (int q4 = 0; q4 < 4; ++q4) {
+                    float kf0[4], kf1[4];
+                    dsa_fp8x4_e4m3fn_to_f32x4(pk0.w[q4], kf0[0], kf0[1], kf0[2], kf0[3]);
+                    dsa_fp8x4_e4m3fn_to_f32x4(pk1.w[q4], kf1[0], kf1[1], kf1[2], kf1[3]);
+                    const int du = d0 + q4 * 4;
+                    #pragma unroll
+                    for (int b4 = 0; b4 < 4; ++b4) {
+                        dot0[0] = dsa_fmaf_rn(sm->q[warp * 2 + 0][du + b4], kf0[b4], dot0[0]);
+                        dot0[1] = dsa_fmaf_rn(sm->q[warp * 2 + 1][du + b4], kf0[b4], dot0[1]);
+                        dot1[0] = dsa_fmaf_rn(sm->q[warp * 2 + 0][128 + du + b4], kf1[b4], dot1[0]);
+                        dot1[1] = dsa_fmaf_rn(sm->q[warp * 2 + 1][128 + du + b4], kf1[b4], dot1[1]);
+                    }
                 }
             }
             #pragma unroll
@@ -1323,10 +1295,8 @@ __device__ __forceinline__ void mqa_chunk_pv_accum(
         if constexpr (IS_FP8) {
             const uint8_t* row_v = v_base + i * kMqaFp8SmemStride + 256 + d0;
             const uint2 raw2 = *reinterpret_cast<const uint2*>(row_v);
-            dsa_fp8x2_e4m3fn_to_f32x2(static_cast<uint16_t>(raw2.x & 0xFFFFu), vf[0], vf[1]);
-            dsa_fp8x2_e4m3fn_to_f32x2(static_cast<uint16_t>(raw2.x >> 16),     vf[2], vf[3]);
-            dsa_fp8x2_e4m3fn_to_f32x2(static_cast<uint16_t>(raw2.y & 0xFFFFu), vf[4], vf[5]);
-            dsa_fp8x2_e4m3fn_to_f32x2(static_cast<uint16_t>(raw2.y >> 16),     vf[6], vf[7]);
+            dsa_fp8x4_e4m3fn_to_f32x4(raw2.x, vf[0], vf[1], vf[2], vf[3]);
+            dsa_fp8x4_e4m3fn_to_f32x4(raw2.y, vf[4], vf[5], vf[6], vf[7]);
         } else {
             const uint8_t* row_v = v_base + i * kMqaBf16SmemStride + d0 * 2;
             const Pack16 pv16 = *reinterpret_cast<const Pack16*>(row_v);

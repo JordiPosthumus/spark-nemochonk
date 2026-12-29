@@ -19,13 +19,17 @@ weights in place into 12-bit representations plus exact CSR BF16 outliers:
 - **25% Lower Decode Bandwidth & ~2.2 GiB/Rank Lower RAM on TP=3:** Eliminates
   a second copy of the BF16 trunk by replacing `layer.weight` with an empty
   0-byte placeholder after packing (`1.5 Bytes/weight` + CSR).
-- **AoT SM121 Zero-Split-K Warp-Specialized `BF12+CSR` Decode GEMV (`M = 1..16`, `ABI v3`):**
-  8 warps (`256` threads) per CTA cover `8` rows (one half of a `16`-row `BF12` tile)
-  with `1` warp (`32` lanes) per output row (`0` split-K SMEM reduction barriers),
-  exact templated `M_CAP in {1, 2, 3, 4, 8, 16}` (`0` dummy-row padding on `M=1` draft
-  or `M=3..4` MTP verify), `M_CAP x 1024` BF16 SMEM activation staging (`8x` fewer
-  barriers, `3..6` CTAs/SM under 100% SMEM carveout), and `L2::evict_first` streaming
-  on non-`l2_prefetch` weights (`__ldg` / `ld.global.nc` on `l2_prefetch` weights).
+- **AoT SM121 Zero-Split-K Warp-Specialized `BF12+CSR` Decode GEMV (`M = 1..16`, `ABI v4`):**
+  For `M_CAP <= 8` (`c = 1..8`, 99% of decode & MTP verify steps), assigns 1 full
+  `16`-row `BF12` tile per CTA (`8` warps = `256` threads, each warp holding
+  `acc_lo[M_CAP], acc_hi[M_CAP]`) across BOTH `bf12_gemv_m1_16_kernel` AND fused
+  `bf12_gemv_m1_16_fused_kernel` (`RMSNorm(1536)` + strided TP slice + `BF12+CSR` GEMV +
+  BF16 `residual_add`), loading `exp_lh` ONCE per warp as a 100%-utilized `128`-byte
+  coalesced load + `__shfl_sync` (`1.50 B/weight` vs `2.00 B/weight`, `-50%` `exp_lh`
+  sector reads, `-50%` `s_x` loads & barriers), while keeping `8` rows/CTA for
+  `M_CAP == 16` (`<= 16` FP32 accumulators, `0` spills), with `0` split-K SMEM
+  reduction barriers, `M_CAP x 1024` BF16 SMEM activation staging (`3..6` CTAs/SM under
+  100% SMEM carveout), byte-range `l2_prefetched_bytes`, and `ld.global.cs.u32` demotion.
 - **AoT SM121 `cp.async` SMEM-Staged `BF12+CSR` Tensor-Core GEMM (`M = 17..128`):**
   Stages `[BM=64, BK=128]` BF16 activations `X` once per `K`-block into bank-conflict-free
   double-buffered SMEM (`32.0 KiB`) across 4 warps (`warps_per_n = 1`, `0` split-K

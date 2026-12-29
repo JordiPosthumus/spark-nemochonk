@@ -88,7 +88,7 @@ constexpr int TR_PAIR = 512;
 constexpr int NT_PAIRS = K / TR_PAIR; // 3 (used by both sparse_w2 and fc2_shared v3)
 constexpr int KT1 = K / 128;          // 12
 constexpr int MR = 4;
-constexpr int MAX_SLOTS = 512;
+constexpr int MAX_SLOTS = 2048;
 constexpr size_t COLB = K / 2;        // 768
 
 struct Slot {
@@ -259,7 +259,7 @@ ZS_HD float relu2(float x, float s, float is) {
 template <class ID>
 __global__ void group_slots(const ID* ids, Slot* slots, int rt, int E) {
     __shared__ int cnt[512], base[512], sum[33];
-    __shared__ short rank[512];
+    __shared__ short rank[MAX_SLOTS];
     const int t = threadIdx.x;
     for (int i = t; i < 512; i += 256) cnt[i] = 0;
     __syncthreads();
@@ -370,6 +370,66 @@ __global__ void tile_cols(const uint8_t* src, uint32_t* dst) {
     __shared__ __align__(16) uint32_t sm[4096];
     const int b = blockIdx.x, kt = b % KT, nt = (b / KT) % NT, t = threadIdx.x, l = t & 31, w = t >> 5;
     const size_t e = b / (KT * NT);
+    const uint8_t* S = src + e * WB + nt * 128 + l * 4;
+    uint32_t* D = dst + (e * NT * KT + nt * KT + kt) * 4096;
+    for (int g = w; g < 16; g += 8) {
+        uint32_t v[8];
+        #pragma unroll
+        for (int c = 0; c < 8; c++) v[c] = ld_stream_u32(S + size_t(kt * 128 + g * 8 + c) * COLB);
+        #pragma unroll
+        for (int i = 0; i < 4; i++) swp(v[i], v[i + 4], 16, 0xFFFFu);
+        #pragma unroll
+        for (int i = 0; i < 8; i += 4) {
+            swp(v[i], v[i + 2], 8, 0xFF00FFu);
+            swp(v[i + 1], v[i + 3], 8, 0xFF00FFu);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; i += 2) swp(v[i], v[i + 1], 4, 0x0F0F0F0Fu);
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            sm[(g >> 2) << 10 | (l >> 2) << 7 | r << 4 | (g & 3) << 2 | (l & 3)] = v[r];
+        }
+    }
+    __syncthreads();
+    for (int i = t; i < 1024; i += 256) ((uint4*)D)[i] = ((uint4*)sm)[i];
+}
+
+template <class ID>
+__global__ __launch_bounds__(256, 2) void mark_active_experts(
+    const ID* __restrict__ ids,
+    uint8_t* __restrict__ active_mask,
+    int rt,
+    int E
+) {
+    const int t = static_cast<int>(threadIdx.x);
+    for (int e = t; e < E; e += 256) {
+        active_mask[e] = 0u;
+    }
+    __syncthreads();
+    for (int i = t; i < rt; i += 256) {
+        const long long v = static_cast<long long>(ids[i]);
+        if (v >= 0 && v < E) {
+            active_mask[v] = 1u;
+        }
+    }
+}
+
+// Active-expert-only `tile_cols` for `M = (rows + 1)..256`: static grid `E * NT * KT`
+// (`100%` CUDAGraph capture & replay safe, `0` D2H/H2D syncs) where inactive experts
+// exit in 1 cached byte check before issuing any global weight loads or scratch writes.
+template <int N>
+__global__ __launch_bounds__(256, 2) void tile_cols_masked(
+    const uint8_t* __restrict__ src,
+    const uint8_t* __restrict__ active_mask,
+    uint32_t* __restrict__ dst
+) {
+    constexpr int KT = N / 128;
+    constexpr size_t WB = size_t(N) * COLB;
+    const int b = blockIdx.x;
+    const size_t e = static_cast<size_t>(b / (KT * NT));
+    if (active_mask[e] == 0u) return;
+    __shared__ __align__(16) uint32_t sm[4096];
+    const int kt = b % KT, nt = (b / KT) % NT, t = threadIdx.x, l = t & 31, w = t >> 5;
     const uint8_t* S = src + e * WB + nt * 128 + l * 4;
     uint32_t* D = dst + (e * NT * KT + nt * KT + kt) * 4096;
     for (int g = w; g < 16; g += 8) {
@@ -848,6 +908,28 @@ struct Ops {
         return int(cudaGetLastError());
     }
 
+    static int tile_active(
+        const void* W, void* w2, const void* ids, int id64, int rt,
+        void* mask_scratch, int E, cudaStream_t st
+    ) {
+        if (E <= 0 || E > 512 || rt < 0 || mask_scratch == nullptr) return -1;
+        if (rt == 0) return 0;
+        uint8_t* active_mask = static_cast<uint8_t*>(mask_scratch);
+        if (id64) {
+            mark_active_experts<int64_t><<<1, 256, 0, st>>>(
+                static_cast<const int64_t*>(ids), active_mask, rt, E
+            );
+        } else {
+            mark_active_experts<int32_t><<<1, 256, 0, st>>>(
+                static_cast<const int32_t*>(ids), active_mask, rt, E
+            );
+        }
+        tile_cols_masked<N><<<E * NT * KT, 256, 0, st>>>(
+            static_cast<const uint8_t*>(W), active_mask, static_cast<uint32_t*>(w2)
+        );
+        return int(cudaGetLastError());
+    }
+
     template <bool PREACT>
     static int launch_run(
         const void* inter, const void* W, const void* S, const void* ids, int id64,
@@ -945,7 +1027,7 @@ struct Ops {
         const void* ids, int id64, void* slots, const void* a, const void* w1,
         const void* sf, void* inter, int rt, int topk, int E, int n_valid, float s, cudaStream_t st
     ) {
-        if (rt > 512 || E > 512) return -1;
+        if (rt > MAX_SLOTS || E > 512) return -1;
         ensure_shared_smem_carveout();
         if (id64) group_slots<int64_t><<<1, 256, 0, st>>>((const int64_t*)ids, (Slot*)slots, rt, E);
         else group_slots<int32_t><<<1, 256, 0, st>>>((const int32_t*)ids, (Slot*)slots, rt, E);
@@ -1013,6 +1095,7 @@ struct Ops {
 static float* g_host_f32_tap = nullptr;
 static int g_host_kernel_launches = 0;
 static int g_host_relu2_evals = 0;
+static int g_host_tiled_experts = 0;
 
 static long long host_read_id(const void* ids, int id64, int idx) {
     if (id64) return static_cast<long long>(static_cast<const int64_t*>(ids)[idx]);
@@ -1023,7 +1106,7 @@ static void host_group_slots(const void* ids, int id64, Slot* slots, int rt, int
     ++g_host_kernel_launches;
     int cnt[512]{};
     int base[512]{};
-    int rank[512]{};
+    int rank[MAX_SLOTS]{};
     for (int i = 0; i < rt; ++i) {
         const long long v = host_read_id(ids, id64, i);
         if (v >= 0 && v < E) {
@@ -1143,11 +1226,70 @@ struct HostOps {
         const uint8_t* src = static_cast<const uint8_t*>(W);
         uint32_t* dst = static_cast<uint32_t*>(w2);
         const int total_b = E * NT * KT;
+        g_host_tiled_experts = E;
 
         for (int b = 0; b < total_b; ++b) {
             const int kt = b % KT;
             const int nt = (b / KT) % NT;
             const size_t e = static_cast<size_t>(b / (KT * NT));
+            uint32_t sm[4096]{};
+
+            for (int t = 0; t < 256; ++t) {
+                const int l = t & 31;
+                const int w = t >> 5;
+                const uint8_t* S_tile = src + e * WB + nt * 128 + l * 4;
+                for (int g = w; g < 16; g += 8) {
+                    uint32_t v[8];
+                    for (int c = 0; c < 8; ++c) {
+                        v[c] = ld_stream_u32(S_tile + size_t(kt * 128 + g * 8 + c) * COLB);
+                    }
+                    for (int i = 0; i < 4; ++i) swp(v[i], v[i + 4], 16, 0xFFFFu);
+                    for (int i = 0; i < 8; i += 4) {
+                        swp(v[i], v[i + 2], 8, 0xFF00FFu);
+                        swp(v[i + 1], v[i + 3], 8, 0xFF00FFu);
+                    }
+                    for (int i = 0; i < 8; i += 2) swp(v[i], v[i + 1], 4, 0x0F0F0F0Fu);
+                    for (int r = 0; r < 8; ++r) {
+                        sm[(g >> 2) << 10 | (l >> 2) << 7 | r << 4 | (g & 3) << 2 | (l & 3)] = v[r];
+                    }
+                }
+            }
+            std::memcpy(dst + (e * NT * KT + nt * KT + kt) * 4096, sm, sizeof(sm));
+        }
+        return 0;
+    }
+
+    static int tile_active(
+        const void* W, void* w2, const void* ids, int id64, int rt,
+        void* mask_scratch, int E
+    ) {
+        if (E <= 0 || E > 512 || rt < 0 || mask_scratch == nullptr) return -1;
+        g_host_tiled_experts = 0;
+        if (rt == 0) return 0;
+
+        uint8_t* active_mask = static_cast<uint8_t*>(mask_scratch);
+        std::memset(active_mask, 0, static_cast<size_t>(E));
+        for (int i = 0; i < rt; ++i) {
+            const long long v = host_read_id(ids, id64, i);
+            if (v >= 0 && v < E) {
+                active_mask[v] = 1u;
+            }
+        }
+        int active_cnt = 0;
+        for (int e = 0; e < E; ++e) {
+            if (active_mask[e] != 0u) ++active_cnt;
+        }
+        g_host_tiled_experts = active_cnt;
+
+        const uint8_t* src = static_cast<const uint8_t*>(W);
+        uint32_t* dst = static_cast<uint32_t*>(w2);
+        const int total_b = E * NT * KT;
+
+        for (int b = 0; b < total_b; ++b) {
+            const size_t e = static_cast<size_t>(b / (KT * NT));
+            if (active_mask[e] == 0u) continue;
+            const int kt = b % KT;
+            const int nt = (b / KT) % NT;
             uint32_t sm[4096]{};
 
             for (int t = 0; t < 256; ++t) {
@@ -1368,7 +1510,7 @@ struct HostOps {
         const void* sf, void* inter, int rt, int topk, int E, int n_valid,
         bool fuse_relu2, float s
     ) {
-        if (rt > 512 || E > 512) return -1;
+        if (rt > MAX_SLOTS || E > 512) return -1;
         g_host_kernel_launches = 0;
         g_host_relu2_evals = 0;
         Slot* slot_arr = static_cast<Slot*>(slots);
@@ -1585,6 +1727,7 @@ struct HostOps {
 extern "C" void zs_host_set_f32_tap(float* tap) { g_host_f32_tap = tap; }
 extern "C" int zs_host_last_kernel_launches() { return g_host_kernel_launches; }
 extern "C" int zs_host_last_relu2_evals() { return g_host_relu2_evals; }
+extern "C" int zs_host_last_tiled_experts() { return g_host_tiled_experts; }
 #endif
 
 extern "C" int zs_abi_version() {
@@ -1662,6 +1805,18 @@ extern "C" int zs_tile(const void* W, void* w2, int E, int n, void* st) {
 #else
     (void)st;
     DISPATCH_N(n, tile(W, w2, E));
+#endif
+}
+
+extern "C" int zs_tile_active(
+    const void* W, void* w2, const void* ids, int id64, int rt,
+    void* mask_scratch, int E, int n, void* st
+) {
+#ifdef __CUDACC__
+    DISPATCH_N(n, tile_active(W, w2, ids, id64, rt, mask_scratch, E, (cudaStream_t)st));
+#else
+    (void)st;
+    DISPATCH_N(n, tile_active(W, w2, ids, id64, rt, mask_scratch, E));
 #endif
 }
 

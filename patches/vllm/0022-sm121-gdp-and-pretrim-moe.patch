@@ -5,7 +5,7 @@ diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp.py b/vllm/models/mist
 index 4706329..0f601b9 100644
 --- a/vllm/models/mistral/mistral_large5/nvidia/gdp.py
 +++ b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
-@@ -1816,3 +1816,14 @@ def _ll_bf16_linear(
+@@ -1857,3 +1857,14 @@ def _ll_bf16_linear(
  
          return ll_bf16_gemm(x.contiguous(), weight, torch.bfloat16)
      return torch.mm(x, weight.T)

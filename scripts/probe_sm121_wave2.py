@@ -1409,7 +1409,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.2.4",
+        "version": "0.2.5",
         "ok": True,
         "cuda_so_expected": list(CUDA_SO_NAMES_WAVE2),
         "cuobjdump_parser_7libs": True,
@@ -1484,7 +1484,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave2] offline 0.2.4 self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave2] offline 0.2.5 self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(7 CUDA libs parser, C++17 host ABIs, direct_pread={report['direct_pread']['io_backend']})"
         )
         return 0
@@ -1539,7 +1539,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "mode": "sm121_silicon_probe_wave2",
-        "version": "0.2.4",
+        "version": "0.2.5",
         "ok": True,
         "device_name": dev_name,
         "compute_capability": list(cap),

@@ -37,9 +37,20 @@
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
+#if defined(__has_include)
+#if __has_include(<cuda_fp8.h>) && __has_include(<cuda_fp16.h>)
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#define DSA_HAS_CUDA_FP8_HEADER 1
+#endif
+#endif
+#ifndef DSA_HAS_CUDA_FP8_HEADER
+#define DSA_HAS_CUDA_FP8_HEADER 0
+#endif
 #define DSA_HD __host__ __device__ __forceinline__
 #define DSA_UNROLL _Pragma("unroll")
 #else
+#define DSA_HAS_CUDA_FP8_HEADER 0
 #define DSA_HD static inline
 #define DSA_UNROLL
 #endif
@@ -260,7 +271,7 @@ DSA_HD uint8_t dsa_f32_to_fp8_e4m3fn_rn_sat(float val) {
 
 // Exact IEEE-754 round-to-nearest-even binary32 -> bfloat16 matching SM121 `cvt.rn.bf16.f32`.
 DSA_HD uint16_t dsa_f32_to_bf16_rn(float f) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (defined(__NVCC__) || defined(__CUDA__))
     uint16_t out;
     asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(out) : "f"(f));
     return out;
@@ -283,8 +294,11 @@ DSA_HD float dsa_round_bf16_f32(float f) {
     return dsa_bf16_to_f32(dsa_f32_to_bf16_rn(f));
 }
 
-// Exact OCP `float8_e4m3fn` -> IEEE-754 `float32` (0-ULP across all 256 byte values).
-DSA_HD float dsa_fp8_e4m3fn_to_f32(uint8_t b) {
+// Exact OCP `float8_e4m3fn` -> IEEE-754 `float32` (0-ULP across all 256 byte values,
+// including `0x7F -> 0x7FC00000u` and `0xFF -> 0xFFC00000u` signed quiet NaNs).
+// On SM89+ / SM121 (`__CUDA_ARCH__ >= 890`), lowers finite E4M3FN bytes directly to
+// hardware `cvt.rn.f16x2.e4m3x2` + `cvt.f32.f16` via `<cuda_fp8.h>`.
+DSA_HD float dsa_fp8_e4m3fn_to_f32_sw(uint8_t b) {
     const uint32_t sign = (static_cast<uint32_t>(b) & 0x80u) << 24;
     const uint32_t exp  = (static_cast<uint32_t>(b) >> 3) & 0x0Fu;
     const uint32_t mant = static_cast<uint32_t>(b) & 0x07u;
@@ -301,26 +315,82 @@ DSA_HD float dsa_fp8_e4m3fn_to_f32(uint8_t b) {
     return dsa_u32_to_f32(sign | ((exp + 120u) << 23) | (mant << 20));
 }
 
-// Hardware SM89+/SM121 paired `float8_e4m3fn x 2 -> float16x2 -> float32 x 2` (`0-ULP` exact
-// across all 254 finite `e4m3fn` byte values since min subnormal `2^-9` is normal in IEEE-754 FP16).
-DSA_HD void dsa_fp8x2_e4m3fn_to_f32x2(uint16_t pair_u16, float& f0, float& f1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    asm(
-        "{\n\t"
-        ".reg .b32 h2;\n\t"
-        ".reg .b16 lo, hi;\n\t"
-        "cvt.rn.f16x2.e4m3x2 h2, %2;\n\t"
-        "mov.b32 {lo, hi}, h2;\n\t"
-        "cvt.f32.f16 %0, lo;\n\t"
-        "cvt.f32.f16 %1, hi;\n\t"
-        "}"
-        : "=f"(f0), "=f"(f1)
-        : "h"(pair_u16)
+DSA_HD float dsa_fp8_e4m3fn_to_f32(uint8_t b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890) && DSA_HAS_CUDA_FP8_HEADER
+    if ((b & 0x7Fu) == 0x7Fu) {
+        return dsa_u32_to_f32(((static_cast<uint32_t>(b) & 0x80u) << 24) | 0x7FC00000u);
+    }
+    const __half_raw hr = __nv_cvt_fp8_to_halfraw(
+        static_cast<__nv_fp8_storage_t>(b),
+        __NV_E4M3
     );
+    __half h;
+    std::memcpy(&h, &hr, sizeof(h));
+    return __half2float(h);
 #else
-    f0 = dsa_fp8_e4m3fn_to_f32(static_cast<uint8_t>(pair_u16 & 0xFFu));
-    f1 = dsa_fp8_e4m3fn_to_f32(static_cast<uint8_t>((pair_u16 >> 8) & 0xFFu));
+    return dsa_fp8_e4m3fn_to_f32_sw(b);
 #endif
+}
+
+// Hardware SM89+/SM121 paired `float8_e4m3fn x 2 -> float16x2 -> float32 x 2` (`0-ULP` across all
+// 256^2 pairs, with carry-free SWAR NaN guard preserving signed `0x7F`/`0xFF` quiet NaNs).
+DSA_HD void dsa_fp8x2_e4m3fn_to_f32x2(uint16_t pair_u16, float& f0, float& f1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890) && DSA_HAS_CUDA_FP8_HEADER
+    if ((((static_cast<uint32_t>(pair_u16) & 0x7F7Fu) + 0x0101u) & 0x8080u) == 0u) {
+        const __half2_raw h01_raw = __nv_cvt_fp8x2_to_halfraw2(
+            static_cast<__nv_fp8x2_storage_t>(pair_u16),
+            __NV_E4M3
+        );
+        __half2 h01;
+        std::memcpy(&h01, &h01_raw, sizeof(h01));
+        const float2 f01 = __half22float2(h01);
+        f0 = f01.x;
+        f1 = f01.y;
+        return;
+    }
+#endif
+    f0 = dsa_fp8_e4m3fn_to_f32_sw(static_cast<uint8_t>(pair_u16 & 0xFFu));
+    f1 = dsa_fp8_e4m3fn_to_f32_sw(static_cast<uint8_t>((pair_u16 >> 8) & 0xFFu));
+}
+
+// Vectorized 4-byte OCP `float8_e4m3fn` -> 4x IEEE-754 `float32` (`0-ULP` across all 256^4 words):
+// On SM89+ / SM121 (`__CUDA_ARCH__ >= 890`), decodes 4 bytes in `6` hardware instructions
+// (`2x cvt.rn.f16x2.e4m3x2` + `4x cvt.f32.f16` vs `56` branchy integer ops = `9x` reduction),
+// with a 2-instruction carry-free SWAR NaN check `((packed4 & 0x7F7F7F7Fu) + 0x01010101u) & 0x80808080u`
+// preserving exact `0x7F`/`0xFF` NaN sign & payload bits.
+DSA_HD void dsa_fp8x4_e4m3fn_to_f32x4(
+    uint32_t packed4,
+    float& out0,
+    float& out1,
+    float& out2,
+    float& out3
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890) && DSA_HAS_CUDA_FP8_HEADER
+    if ((((packed4 & 0x7F7F7F7Fu) + 0x01010101u) & 0x80808080u) == 0u) {
+        const __half2_raw h01_raw = __nv_cvt_fp8x2_to_halfraw2(
+            static_cast<__nv_fp8x2_storage_t>(packed4 & 0xFFFFu),
+            __NV_E4M3
+        );
+        const __half2_raw h23_raw = __nv_cvt_fp8x2_to_halfraw2(
+            static_cast<__nv_fp8x2_storage_t>(packed4 >> 16),
+            __NV_E4M3
+        );
+        __half2 h01, h23;
+        std::memcpy(&h01, &h01_raw, sizeof(h01));
+        std::memcpy(&h23, &h23_raw, sizeof(h23));
+        const float2 f01 = __half22float2(h01);
+        const float2 f23 = __half22float2(h23);
+        out0 = f01.x;
+        out1 = f01.y;
+        out2 = f23.x;
+        out3 = f23.y;
+        return;
+    }
+#endif
+    out0 = dsa_fp8_e4m3fn_to_f32_sw(static_cast<uint8_t>(packed4 & 0xFFu));
+    out1 = dsa_fp8_e4m3fn_to_f32_sw(static_cast<uint8_t>((packed4 >> 8) & 0xFFu));
+    out2 = dsa_fp8_e4m3fn_to_f32_sw(static_cast<uint8_t>((packed4 >> 16) & 0xFFu));
+    out3 = dsa_fp8_e4m3fn_to_f32_sw(static_cast<uint8_t>((packed4 >> 24) & 0xFFu));
 }
 
 // Order-preserving bijection over IEEE-754 float32 scores (`-0.0f` and `+0.0f` canonicalized

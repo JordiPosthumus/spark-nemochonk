@@ -42,7 +42,7 @@ index 6fc8019..46e4f97 100644
      op = _get_or_create_workspace(hidden_size, num_streams)
      if op is None:
          return False
-@@ -284,9 +306,40 @@ def _fused_allreduce_wide_write_read_rms_norm(
+@@ -284,9 +306,41 @@ def _fused_allreduce_wide_write_read_rms_norm(
              quantize2,
          )
  

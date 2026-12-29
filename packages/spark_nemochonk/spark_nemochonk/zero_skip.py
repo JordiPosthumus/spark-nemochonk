@@ -47,6 +47,11 @@ def zero_skip_max_rows() -> int:
     return int(raw)
 
 
+def zero_skip_active_tile_max_rows() -> int:
+    raw = os.environ.get("VLLM_NEMOCHONK_ZERO_SKIP_ACTIVE_TILE_MAX_ROWS", "256")
+    return max(0, int(raw))
+
+
 def zero_skip_lib_path() -> str:
     return os.environ.get(
         "VLLM_NEMOCHONK_ZERO_SKIP_LIB",
@@ -88,6 +93,12 @@ def maybe_install_multi_tp_zero_skip() -> bool:
     lib.zs_slot_bytes.restype, lib.zs_slot_bytes.argtypes = ctypes.c_size_t, [num]
     lib.zs_build.restype, lib.zs_build.argtypes = num, [ptr, ptr, ptr, ptr, num, num, ptr]
     lib.zs_tile.restype, lib.zs_tile.argtypes = num, [ptr, ptr, num, num, ptr]
+    has_tile_active = hasattr(lib, "zs_tile_active")
+    if has_tile_active:
+        lib.zs_tile_active.restype, lib.zs_tile_active.argtypes = num, [
+            ptr, ptr, ptr, num, num, ptr, num, num, ptr,
+        ]
+    max_slots = min(2048, max(512, rows * 16))
     lib.zs_fc1.restype, lib.zs_fc1.argtypes = num, [ptr, num, ptr, ptr, ptr, ptr, ptr, num, num, num, num, num, ptr]
     lib.zs_fc2.restype, lib.zs_fc2.argtypes = num, [ptr, ptr, ptr, ptr, ptr, ptr, ptr, num, num, num, num, ctypes.c_float, ptr]
     lib.zs_run.restype, lib.zs_run.argtypes = num, [ptr, ptr, ptr, ptr, num, ptr, ptr, ptr, num, num, num, num, num, ctypes.c_float, ptr]
@@ -180,9 +191,9 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                 "UE8M0 scale is 0 or 255 (padded scales must use 0x7F unit scale)",
             )
             if not sums:
-                sum_elems = int(lib.zs_sum_floats(512)) if has_v3_fastpath else (rows * k)
+                sum_elems = int(lib.zs_sum_floats(max_slots)) if has_v3_fastpath else (rows * k)
                 sums.append(torch.zeros(sum_elems, dtype=torch.float32, device=w2.device))
-                slots.append(torch.empty(lib.zs_slot_bytes(512), dtype=torch.uint8, device=w2.device))
+                slots.append(torch.empty(lib.zs_slot_bytes(max_slots), dtype=torch.uint8, device=w2.device))
             if not tile_arena or int(tile_arena[0].numel()) < size:
                 new_arena = torch.empty(size, dtype=torch.uint8, device=w2.device)
                 tile_arena[:] = [new_arena]
@@ -233,14 +244,46 @@ def maybe_install_multi_tp_zero_skip() -> bool:
 
     def run_plan(*, hidden_states: torch.Tensor, prepared: Any, **kw: Any) -> Any:
         key = convert(prepared)
-        small = int(hidden_states.shape[0]) <= rows
+        m_rows = int(hidden_states.shape[0])
+        small = m_rows <= rows
         if twins[key] is not None and not small:
             _, n_inter, _ = scales[key]
             scratch_tile = tiles_by_n[n_inter]
-            err = lib.zs_tile(
-                key, scratch_tile.data_ptr(), int(prepared.num_experts), n_inter, stream()
-            )
-            need(err == 0, f"zs_tile failed: {err}")
+            num_e = int(prepared.num_experts)
+            topk_ids = kw.get("topk_ids")
+            active_cap = zero_skip_active_tile_max_rows()
+            if (
+                has_tile_active
+                and 0 < m_rows <= active_cap
+                and num_e <= 512
+                and slots
+                and isinstance(topk_ids, torch.Tensor)
+                and topk_ids.is_contiguous()
+                and topk_ids.dtype in (torch.int32, torch.int64)
+                and topk_ids.device == hidden_states.device
+            ):
+                live_ids = (
+                    topk_ids[:m_rows]
+                    if (topk_ids.ndim == 2 and int(topk_ids.shape[0]) > m_rows)
+                    else topk_ids
+                )
+                err = lib.zs_tile_active(
+                    key,
+                    scratch_tile.data_ptr(),
+                    live_ids.data_ptr(),
+                    int(live_ids.dtype != torch.int32),
+                    int(live_ids.numel()),
+                    slots[0].data_ptr(),
+                    num_e,
+                    n_inter,
+                    stream(),
+                )
+                need(err == 0, f"zs_tile_active failed: {err}")
+            else:
+                err = lib.zs_tile(
+                    key, scratch_tile.data_ptr(), num_e, n_inter, stream()
+                )
+                need(err == 0, f"zs_tile failed: {err}")
             prepared = twins[key]
         before = calls[0]
         res = orig_run_plan(hidden_states=hidden_states, prepared=prepared, **kw)
@@ -301,8 +344,8 @@ def maybe_install_multi_tp_zero_skip() -> bool:
             need(ids.dtype in (torch.int32, torch.int64), "unexpected expert id dtype")
             wide = int(ids.dtype != torch.int32)
             need(
-                ids.is_contiguous() and weights.is_contiguous() and m * topk <= 512,
-                "expert ids non-contiguous or m * topk > 512",
+                ids.is_contiguous() and weights.is_contiguous() and m * topk <= max_slots,
+                f"expert ids non-contiguous or m * topk > {max_slots}",
             )
             clamp_s = float(kw["relu2_clamp_scale"])
             shared_w2_min_m = int(
@@ -468,6 +511,7 @@ def maybe_install_multi_tp_zero_skip() -> bool:
 __all__ = [
     "SUPPORTED_INTERMEDIATE_SHARDS",
     "maybe_install_multi_tp_zero_skip",
+    "zero_skip_active_tile_max_rows",
     "zero_skip_lib_path",
     "zero_skip_max_rows",
 ]
