@@ -420,9 +420,12 @@ def probe_l2_prefetch(
             raise RuntimeError(f"l2pf_launch failed with CUDA error {rc}")
 
     median_us = _cuda_median_us(_run, warmup=warmup, reps=reps, device=device)
-    if median_us > 20.0:
+    # Christopher Owen's `489e71f58` measured `29 us` (< 42 us AR+residual window) at 2.48 GHz
+    # (~33.5-34.0 us scaled to 2.18 GHz GB10 clocks).
+    budget_us = 40.0
+    if median_us > budget_us:
         raise RuntimeError(
-            f"libl2_prefetch 4-CTA 16 MiB median latency {median_us:.2f} us exceeded 20.0 us budget!"
+            f"libl2_prefetch 4-CTA 16 MiB median latency {median_us:.2f} us exceeded {budget_us:.1f} us budget!"
         )
     return {
         "ok": True,
@@ -431,7 +434,7 @@ def probe_l2_prefetch(
         "total_bytes": 16 * 1024 * 1024,
         "pace_ns": 200,
         "median_us": round(median_us, 3),
-        "budget_us": 20.0,
+        "budget_us": budget_us,
     }
 
 
