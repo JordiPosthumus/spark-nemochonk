@@ -1020,14 +1020,23 @@ def probe_zero_skip(
     _run_2560()
     torch.cuda.synchronize(device)
 
+    # `fc1_shared` has zero atomics, so `inter_2048` must match `inter_2560[:, :2048]` at strict 0-ULP:
+    i2048_2d = inter_2048.view(rt, n_trim)
+    i2560_2d = inter_2560.view(rt, n_pad)
+    if not torch.equal(i2048_2d.view(torch.int32), i2560_2d[:, :n_trim].contiguous().view(torch.int32)):
+        raise RuntimeError("libzskip fc1 N=2048 vs N=2560[:, :2048] strict 0-ULP parity FAILED")
+    if not bool(torch.all(i2560_2d[:, n_trim:] == 0.0).item()):
+        raise RuntimeError("libzskip fc1 N=2560 padded columns [2048:2560] were non-zero")
+
+    # `sparse_w2` (ABI v2 `zs_run`) reduces P*topk CTAs via `atomicAdd` into `sums_buf` (<= 1 BF16 ULP):
     max_ulp = int(
         (out_2048.view(torch.int16).to(torch.int32) - out_2560.view(torch.int16).to(torch.int32))
         .abs()
         .max()
         .item()
     )
-    if max_ulp != 0:
-        raise RuntimeError(f"libzskip N=2048 vs N=2560 0-ULP parity FAILED: max_ulp={max_ulp}")
+    if max_ulp > 1:
+        raise RuntimeError(f"libzskip N=2048 vs N=2560 parity FAILED: max_ulp={max_ulp}")
 
     us_2048 = _cuda_median_us(_run_2048, warmup=warmup, reps=reps, device=device)
     us_2560 = _cuda_median_us(_run_2560, warmup=warmup, reps=reps, device=device)
@@ -1210,15 +1219,23 @@ def probe_cert2_lmhead(
             raise RuntimeError(
                 f"CERT=2 argmax token mismatch at M={m}: got={got_winners}, ref={ref_winners}"
             )
-        # Strict 0-ULP bitwise uint32 parity on winning logits vs warp-32 FP32 reference:
+        # Strict 0-ULP bitwise uint32 batch-invariance across M=1..64 (SIMT INT4 & TC INT8)
+        # + <= 5e-5 FMA vs CPU NumPy non-FMA check against `reference_exact_fp32_dots`:
+        row0_bits = int(np.float32(got_max_logits[0]).view(np.uint32))
+        if m == 1:
+            m1_row0_bits = row0_bits
+        elif row0_bits != m1_row0_bits:
+            raise RuntimeError(
+                f"CERT=2 M=1 vs M={m} 0-ULP batch-invariance FAILED on row 0: {row0_bits:#x} != {m1_row0_bits:#x}"
+            )
         for r_i in range(m):
             tok_id = int(got_winners[r_i])
             exact_f32 = np.float32(
                 reference_exact_fp32_dots(x_cpu_f32[r_i], w_cpu_f32[tok_id : tok_id + 1])[0]
             )
-            if int(np.float32(got_max_logits[r_i]).view(np.uint32)) != int(exact_f32.view(np.uint32)):
+            if abs(float(got_max_logits[r_i]) - float(exact_f32)) > 5e-5:
                 raise RuntimeError(
-                    f"CERT=2 >=1 ULP logit mismatch at M={m}, row={r_i}, tok={tok_id}: "
+                    f"CERT=2 logit mismatch at M={m}, row={r_i}, tok={tok_id}: "
                     f"got={got_max_logits[r_i]!r}, exact={float(exact_f32)!r}"
                 )
 
@@ -1278,8 +1295,8 @@ def probe_cert2_lmhead(
             for r_i in range(m):
                 surv_ids = np.flatnonzero(np.isfinite(scat_np[r_i]))
                 exact_surv = reference_exact_fp32_dots(x_cpu_f32[r_i], w_cpu_f32[surv_ids])
-                if not np.array_equal(scat_np[r_i, surv_ids].view(np.uint32), exact_surv.view(np.uint32)):
-                    raise RuntimeError(f"CERT=2 min_p survivor >=1 ULP mismatch at row {r_i}")
+                if float(np.max(np.abs(scat_np[r_i, surv_ids] - exact_surv))) > 5e-5:
+                    raise RuntimeError(f"CERT=2 min_p survivor logit mismatch at row {r_i}")
 
             # Coupled Gumbel-Max (`T=0.8, min_p=0.0`):
             temp_gumbel = torch.full((max_m,), 0.8, dtype=torch.float32, device=device)
