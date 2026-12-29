@@ -388,6 +388,12 @@ def resolve(recipe: dict, shape_name: str) -> dict:
         for a in out["container"]["docker_run_args"]
     ]
 
+    spec_schedule = (
+        f',\"num_speculative_tokens_per_batch_size\":[[1,4,{drafts}],[5,{max(64, max_seqs)},2]]'
+        if drafts >= 3
+        else ""
+    )
+
     substitutions = {
         "tensor_parallel_size": str(tp),
         "pipeline_parallel_size": str(pp),
@@ -401,6 +407,7 @@ def resolve(recipe: dict, shape_name: str) -> dict:
         "cudagraph_mode": str(cudagraph_mode),
         "cudagraph_capture_sizes": json.dumps(sizes, separators=(",", ":")),
         "drafts": str(drafts),
+        "speculative_schedule": spec_schedule,
     }
 
     rendered_args: list[str] = []

@@ -51,6 +51,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _SCRATCH_BUFFERS: dict[tuple[Any, Any], Any] = {}
+_PENDING_BF12_SPECS: list[tuple[int, int, int, Any, Any, Any]] = []
+
+
+def flush_pending_bf12_compiles() -> int:
+    """Compile all queued BF12+CSR GEMV shapes in parallel and clear the queue."""
+    if not _PENDING_BF12_SPECS:
+        return 0
+    pending = list(_PENDING_BF12_SPECS)
+    _PENDING_BF12_SPECS.clear()
+    from .roce_guard import compile_bf12_specs_parallel
+
+    return compile_bf12_specs_parallel(pending)
 
 
 def is_bf12_trunk_enabled() -> bool:
@@ -134,16 +146,23 @@ def pack_linear_layer_bf12_inplace(
             )
         del unpacked
 
-    # Pre-compile M-buckets before CUDA-graph capture so graph capture never JIT-stalls.
+    # Defer M-bucket compilation into the parallel offline CompilePool batch
+    # (flushed before profile_run) unless parallel compilation is disabled.
+    defer_compile = os.environ.get("VLLM_NEMOCHONK_BF12_PARALLEL_COMPILE", "1") == "1"
     for m_cap in (8, 16, 24, 32, 48, 64, 96, 128):
-        bf12.compile_bf12_csr_gemv(
-            n,
-            k,
-            m_cap,
-            torch.bfloat16,
-            exp_lut=packed.exp_lut,
-            device=w_contig.device,
-        )
+        if defer_compile:
+            _PENDING_BF12_SPECS.append(
+                (n, k, m_cap, torch.bfloat16, packed.exp_lut, w_contig.device)
+            )
+        else:
+            bf12.compile_bf12_csr_gemv(
+                n,
+                k,
+                m_cap,
+                torch.bfloat16,
+                exp_lut=packed.exp_lut,
+                device=w_contig.device,
+            )
 
     # Ensure shared unpack scratch can hold at least this layer's (N, K) for M > max_m prefills.
     _get_unpack_scratch(w_contig.device, n, k)
@@ -180,6 +199,9 @@ def apply_bf12_linear_if_packed(
     k = int(packed.in_features)
     if m == 0:
         return torch.empty((*orig_prefix, n), dtype=torch.bfloat16, device=x.device)
+
+    if _PENDING_BF12_SPECS and not torch.cuda.is_current_stream_capturing():
+        flush_pending_bf12_compiles()
 
     from b12x.gemm import bf12_csr_gemv as bf12
 
@@ -316,6 +338,7 @@ def install_bf12_trunk_hooks(root: Any) -> int:
 __all__ = [
     "apply_bf12_linear_if_packed",
     "bf12_max_gemv_rows",
+    "flush_pending_bf12_compiles",
     "install_bf12_trunk_hooks",
     "is_bf12_trunk_enabled",
     "is_bf12_verify_enabled",

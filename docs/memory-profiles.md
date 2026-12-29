@@ -9,14 +9,14 @@ Every DGX Spark provides `128 GB` (`119.2 GiB`) of unified LPDDR5x memory shared
 | 36x Routed MoE (`512` experts) | MXFP4 + UE8M0 | `195.4 GiB` | Sharded (`7168 -> 7680`, `2560`/rank) | `~69.8 GiB` | `~69.8 GiB` |
 | 1x MTP Routed MoE (`512` experts) | MXFP4 + UE8M0 | `5.4 GiB` | Sharded (`7168 -> 7680`, `2560`/rank) | `~1.9 GiB` | `~1.9 GiB` |
 | 40x GDP + 12x DSA + 4x MLP + 36x Shared/Latent Trunk | BF16 | `25.7 GiB` | Sharded (padded to `128`-aligned) | `~8.8 GiB` | `~6.7 GiB` (`-24%` lossless) |
-| Token Embeddings + Target `lm_head` (`262272 x 5632` padded) | BF16 (+ `BF12+CSR` decode table) | `5.5 GiB` | Vocab/Column Sharded (`87424`/rank, `TP=3`) | `~1.83 GiB` | `~2.52 GiB` (`+0.69 GiB` `0013` decode table) |
+| Token Embeddings + Target `lm_head` (`262272 x 5632` padded) | BF16 Embeddings + `BF12+CSR` & `CERT=2` INT8 Screen (`lm_head` BF16 freed) | `5.5 GiB` | Vocab/Column Sharded (`87424`/rank, `TP=3`) | `~1.83 GiB` | `~2.10 GiB` (`0.92 GiB` embed + `0.69 GiB` `BF12+CSR` + `0.50 GiB` `CERT=2`, `-0.42 GiB` vs `0.1.0`) |
 | MTP Dense Layers + Quantized Draft `lm_head` | BF16 + NVFP4/2b | `0.7 GiB` | Sharded (`TP=3`) | `~0.4 GiB` | `~0.3 GiB` |
-| 30-Layer Pixtral Vision Encoder (`16` heads) | BF16 | `3.2 GiB` | Replicated (`mm_encoder_tp_mode="data"`) | `~3.2 GiB` | `~3.2 GiB` |
-| **Total Resident Weights** | **100% Target Lossless** | **`240.52 GiB`** | | **`~85.9 GiB`** | **`~84.4 GiB`** |
+| 30-Layer Pixtral Vision Encoder (`16 -> 18` padded heads) | BF16 | `3.2 GiB` | Weight-Sharded (`--mm-encoder-tp-mode weights`, `TP=3`) | `~1.2 GiB` | `~1.2 GiB` (`-2.0 GiB` vs `0.1.0` `"data"`) |
+| **Total Resident Weights (`0.1.1`)** | **100% Target Lossless** | **`240.52 GiB`** | | **`~83.9 GiB`** | **`~82.0 GiB`** |
 
 ## Per-Shape Unified Memory Budget
 
-On live `tp3-triangle` GB10 hardware (`gdm3` masked, `112.76 GiB` head / `113.4–113.8 GiB` worker `Initial free memory`), vLLM reports `Model loading took 90.84 GiB` (including `b12x` repacked MXFP4 + blockscale buffers across all 37 MoE blocks and `228` in-place `BF12+CSR` trunk projections), plus `~0.69 GiB` for the `87,424 x 5,632` `BF12+CSR` target `lm_head` decode table and `~3.1 GiB` for `zero_skip.cu` column-scale + prompt-tile buffers (`~94.6 GiB` total model + kernel structures).
+On baseline `0.1.0` live `tp3-triangle` GB10 hardware (`gdm3` masked, `112.76 GiB` head / `113.4–113.8 GiB` worker `Initial free memory`), vLLM reported `Model loading took 90.73–90.84 GiB` with `mm_encoder_tp_mode="data"` and the untied BF16 `lm_head.weight` retained (`~94.6 GiB` total model + `BF12+CSR` + `zero_skip.cu` structures). In `0.1.1`, weight-sharding the 30-layer Pixtral ViT (`-2.0 GiB/rank`) and freeing the duplicate untied BF16 `lm_head.weight` (`-0.92 GiB/rank`, partially offset by `+0.50 GiB/rank` for the `0-ULP` `CERT=2` screening table = `-0.42 GiB/rank` net) analytically reclaims **`~2.4 GiB/rank`** (`~92.2 GiB/rank` projected total model + kernel structures, pending live `0.1.1` drained boot verification), allowing `memguard_warn_gib` to step up from `2 GiB` to **`3 GiB`** while preserving the full `8.625 GiB` (`>1.01x` 1M-token) hybrid KV pool.
 
 | Shape | Nodes | Kernel Page Size | Measured Model + Kernel Structures / Rank | Hybrid KV + GDP State Pool | Runtime + CUDA Graphs + Free Headroom | Native FP8 Token Capacity (vLLM V1) |
 |---|---:|---|---:|---:|---:|---:|

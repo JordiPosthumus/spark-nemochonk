@@ -49,15 +49,17 @@ RUN set -eux; \
         /workspace/tilelang; \
     ls /opt/tilelang/tilelang-*.whl
 
-# Stage 3: Build sparknet (christopherowen/dgx-spark-networking v0.6.0) wheel.
+# Stage 3: Build sparknet (christopherowen/dgx-spark-networking v0.9.4+ patched) wheel.
 FROM base AS sparknet-builder
 USER root
 COPY --from=sparknet-source . /workspace/sparknet/
 RUN python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/sparknet /workspace/sparknet && \
     ls /opt/sparknet/dgx_spark_networking-*.whl
 
-# Stage 4: Build standalone `spark_nemochonk` runtime wheel + multi-TP SM121
-# clamped-ReLU2 zero-skipping shared library (`libzskip.so`).
+# Stage 4: Build standalone `spark_nemochonk` runtime wheel + SM121 native libraries:
+# - `libzskip.so` (multi-TP clamped-ReLU2 zero-skipping MoE)
+# - `libcert2_lmhead.so` (0-ULP IEEE-754 outward-rounded 128-col INT8 CERT=2 lm_head screen)
+# - `libdirect_pread.so` (multi-threaded zero-page-cache O_DIRECT / pread safetensors loader)
 FROM base AS spark-nemochonk-builder
 USER root
 COPY packages/spark_nemochonk /workspace/spark_nemochonk/
@@ -69,7 +71,14 @@ RUN set -eux; \
     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121 -std=c++17 -shared \
       -Xcompiler -fPIC -cudart shared \
       /workspace/spark_nemochonk/spark_nemochonk/csrc/zero_skip.cu \
-      -o /opt/spark-nemochonk/libzskip.so
+      -o /opt/spark-nemochonk/libzskip.so; \
+    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121 -std=c++17 -shared \
+      -Xcompiler -fPIC -cudart shared \
+      /workspace/spark_nemochonk/spark_nemochonk/csrc/cert2_lmhead.cu \
+      -o /opt/spark-nemochonk/libcert2_lmhead.so; \
+    cc -O3 -std=c11 -Wall -Wextra -shared -fPIC -pthread -D_GNU_SOURCE \
+      /workspace/spark_nemochonk/spark_nemochonk/csrc/direct_pread.c \
+      -ldl -o /opt/spark-nemochonk/libdirect_pread.so
 
 # Stage 5: Final lossless runtime image.
 FROM base AS runtime
@@ -87,9 +96,10 @@ ARG NCCL_REVISION=12df1a11afad322be5a204a2db890161cbf8131d
 ARG NCCL_TREE=bae6b6ad4d6c885814fc36115821dbd5232c4217
 ARG NCCL_VERSION_CODE=23203
 ARG TILELANG_REVISION=640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1
-ARG SPARKNET_REVISION=b01f350d061a6434c2186df73fa568ab4a9e4aa0
+ARG SPARKNET_REVISION=6838c9b796f3ad38044fdf71eb7baf6b8021b04f
+ARG SPARKNET_TREE=252987a9963576dc3f83dd6deb49fadb2b75361b
 ARG B12X_REVISION=84fa0d61
-ARG SPARK_NEMOCHONK_VERSION=0.1.0
+ARG SPARK_NEMOCHONK_VERSION=0.1.1
 
 LABEL org.opencontainers.image.source="https://github.com/JordiPosthumus/spark-nemochonk" \
       org.opencontainers.image.revision="${DEPLOYMENT_COMMIT}" \
@@ -99,6 +109,7 @@ LABEL org.opencontainers.image.source="https://github.com/JordiPosthumus/spark-n
       local.spark-nemochonk.nccl.tree="${NCCL_TREE}" \
       local.spark-nemochonk.tilelang.revision="${TILELANG_REVISION}" \
       local.spark-nemochonk.sparknet.revision="${SPARKNET_REVISION}" \
+      local.spark-nemochonk.sparknet.tree="${SPARKNET_TREE}" \
       local.spark-nemochonk.b12x.revision="${B12X_REVISION}" \
       local.spark-nemochonk.spark_nemochonk.version="${SPARK_NEMOCHONK_VERSION}"
 
@@ -126,7 +137,7 @@ RUN set -eux; \
     python3 -m compileall -q "$S/b12x" "$S/flashinfer/experimental/b12x" >/dev/null; \
     rm -rf /tmp/b12x-vendor
 
-# 3. Apply the ordered 19-patch lossless vLLM patch series (`patches/vllm/series`).
+# 3. Apply the ordered 20-patch lossless vLLM patch series (`patches/vllm/series`).
 COPY patches/vllm /tmp/vllm-patches
 RUN set -eux; \
     S=$(python3 -c 'from pathlib import Path; import vllm; print(Path(vllm.__file__).parent.parent)'); \
@@ -140,13 +151,16 @@ RUN set -eux; \
     rm -rf /tmp/vllm-patches; \
     python3 -m compileall -q \
       "$S/vllm/models/mistral" \
+      "$S/vllm/model_executor/models" \
       "$S/vllm/model_executor/layers" \
       "$S/vllm/model_executor/kernels" \
-      "$S/vllm/v1/worker/gpu/spec_decode" \
+      "$S/vllm/v1/worker/gpu" \
       "$S/vllm/distributed"
 
-# 4. Install TileLang v0.1.16, sparknet v0.6.0, spark_nemochonk wheel, and libzskip.so.
+# 4. Install TileLang v0.1.16, sparknet v0.9.4+, spark_nemochonk wheel, and native .so libraries.
 COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libzskip.so /opt/spark-nemochonk/libzskip.so
+COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libcert2_lmhead.so /opt/spark-nemochonk/libcert2_lmhead.so
+COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libdirect_pread.so /opt/spark-nemochonk/libdirect_pread.so
 RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/tilelang-wheels \
     --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/sparknet-wheels \
     --mount=type=bind,from=spark-nemochonk-builder,source=/opt/spark-nemochonk-wheels,target=/tmp/nemochonk-wheels \
@@ -182,14 +196,23 @@ assert hashlib.sha256(Path(nccl).read_bytes()).hexdigest() == built_sha, "NCCL d
 
 assert metadata.version("spark-nemochonk-runtime") == os.environ["SPARK_NEMOCHONK_VERSION"]
 import spark_nemochonk
-from spark_nemochonk.tp_padding import compute_tp_geometry
+from spark_nemochonk import cert2_lmhead, direct_io, roce_guard
+from spark_nemochonk.tp_padding import compute_tp_geometry, compute_vit_tp_geometry
 from spark_nemochonk.bf12_lossless import is_eligible_bf12_shape
 
 zskip = ctypes.CDLL("/opt/spark-nemochonk/libzskip.so")
 for shard_n in (7168, 3584, 2560, 1792, 1536, 1280, 1024):
     assert zskip.zs_supported_n(shard_n) == 1, f"libzskip missing shard N={shard_n}"
 
+cert2 = ctypes.CDLL("/opt/spark-nemochonk/libcert2_lmhead.so")
+assert cert2.cert2_abi_version() == 1, "libcert2_lmhead ABI mismatch"
+
+dpread = ctypes.CDLL("/opt/spark-nemochonk/libdirect_pread.so")
+assert dpread.dp_abi_version() == 1, "libdirect_pread ABI mismatch"
+
 from sparknet.oneshot._proxy import load as load_sparknet_proxy
-print("sparknet RoCE proxy ABI:", load_sparknet_proxy().roce_abi_version())
-print("spark-nemochonk runtime image verification passed")
+abi = load_sparknet_proxy().roce_abi_version()
+assert abi >= 10, f"expected sparknet v0.9.4+ proxy ABI >= 10, got {abi}"
+print("sparknet RoCE proxy ABI:", abi)
+print("spark-nemochonk 0.1.1 runtime image verification passed")
 PY

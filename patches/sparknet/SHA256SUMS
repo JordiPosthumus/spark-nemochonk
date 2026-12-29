@@ -1,0 +1,5 @@
+48ded0b51ee006e30886c6314034f811dcfbd52c6b39b9d2e422d89621ca1a88  0001-switched-oneshot-inline-828-cyclic-mesh-tp8.patch
+9c599dfc414a9f974cf90d7f77fc4adcce142daf2703308abccb56f2274db231  0002-direct-rdma-staging-anygrid.patch
+63e5c683558848e2d53dc12f7a4c5f89383f2d27447763d8dd6508b29eddc3b5  0003-ring4-inline-cutthrough-and-poll-opt.patch
+cec11f4583fd20ef5671d42731d02597045156c935ccaf6f355b27ea780d5e9a  0004-lockless-cx7-thread-domain.patch
+6086b9a2b7cff6db1c2525c1a9d963fb251d9546c54b3ac05094c87e8c41add8  0005-direct-rdma-single-sys-fence-and-poll-backoff.patch

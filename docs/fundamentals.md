@@ -31,7 +31,7 @@ NemoChonk's head counts, vocab padding, and FFN widths were authored for power-o
 | Dense MLP `w1`/`w2` | `22,528` | `22,656` | `7,552` cols | `7552 = 59 * 128` (`BF12+CSR` eligible) |
 | MTP `eagle_linear` input | `11,264` | `11,520` | `3,840` cols | `3840 = 30 * 128`; `shard_padded_eagle_inputs` zero-pads trailing columns |
 | Latent MoE bottleneck | `1,536` | `1,536` (exact!) | `512` cols | `1536 / 3 = 512 = 4 * 128` natively without padding |
-| Pixtral 30L ViT (`16` heads) | `16` | `16` (unpadded) | `16` heads (`data`) | Auto-switches `mm_encoder_tp_mode = "data"` (zero ViT collectives) |
+| Pixtral 30L ViT (`16` heads) | `16` | `18` | `6` heads (`weights`) | `6 * 128 = 768`/rank (`intermediate_size = 6144 -> 2048`/rank exact; `VLLM_NEMOCHONK_VIT_TP_WEIGHTS=0` falls back to `"data"`) |
 
 MXFP4 `UE8M0` block scales for padded expert rows/columns are filled with `0x7F` (`127` = $2^{127-127} = 1.0$), never `0` or `255`, preserving `0 < scale < 255` invariants while paired zero FP4 nibbles evaluate to exact `0.0`.
 
@@ -39,22 +39,23 @@ MXFP4 `UE8M0` block scales for padded expert rows/columns are filled with `0x7F`
 
 Adapted from Christopher Owen's `spark-ds41f` uneven-TP water-filling design: because every padded sublayer reduces across TP via summation (`all_reduce`), rotating which physical rank holds the lighter padded shard (`12` real GDP heads, `10` real DSA Q heads, `2,048` real MoE columns, `7,424` real MLP columns) across the 92 sublayers + MTP drafter is mathematically identical to monotonic sharding, adds **zero extra collectives**, offsets Rank 0's `APIServer`/`EngineCore` CPU & memory overhead, and equalizes memory bandwidth across all three Sparks.
 
-### 3. Bit-Exact Lossless `BF12+CSR` Trunk & Target `lm_head` (`spark_nemochonk.bf12_lossless` + `0013`)
+### 3. Bit-Exact Lossless `BF12+CSR` Trunk & `0-ULP` `CERT=2` Screened `lm_head` (`bf12_lossless`, `cert2_lmhead`, `0013`)
 
-While routed experts are 4-bit MXFP4 (`83%` of disk), the BF16 dense trunk and `262,272 x 5,632` (`87,424 x 5,632`/rank on `TP=3`) `lm_head` account for **~79% of single-stream decode memory bandwidth**. Instead of lossy MXFP8 trunk quantization or 6-bit integer shadow copies:
+While routed experts are 4-bit MXFP4 (`83%` of disk), the BF16 dense trunk and `262,272 x 5,632` (`87,424 x 5,632`/rank on `TP=3`) `lm_head` account for **~79% of single-stream decode memory bandwidth** — and in `0.1.0`, every decode step also all-gathered `[M, 87424]` of 32-bit `float32` logits (`4.20–50.36 MiB`, overflowing SparkNet's `4 MiB` one-shot RDMA cap above `M = 4`). Instead of lossy MXFP8 trunk quantization or 6-bit integer shadow copies:
 
 - All `228` eligible BF16 trunk projections (`N >= 256`, `K >= 512`, `N % 16 == 0`, `K % 128 == 0`) are packed **in place** into 12-bit dense tiles (`1` sign+mantissa byte + `4`-bit exponent LUT) plus an exact CSR outlier list, then verified **bitwise** (`torch.equal` on `int16` bit patterns) at load time (`VLLM_NEMOCHONK_BF12_VERIFY=1`) before freeing the 16-bit tensor (`~2.1 GiB/rank` reclaimed).
-- Decode steps (`M <= 128`) run `bf12_csr_gemv` across both the trunk and a lazily constructed `BF12+CSR` companion table on target `lm_head` (`0013-bf12-lm-head.patch`, saving ~25–27% LPDDR5x traffic).
-- Large prefill chunks (`M > 128`) unpack one trunk projection at a time into a single shared GPU scratch buffer and execute cuBLAS Tensor-Core `F.linear` (while `lm_head` uses its resident BF16 weight), preserving full BF16 prefill throughput.
+- Target `lm_head` packs into `BF12+CSR` (`bf12_csr_gemv` tiles across all `M >= 1` natively) and frees the duplicate `0.92 GiB/rank` untied BF16 `lm_head.weight` once `MistralLarge5MTP` finishes initializing.
+- Under standard `min_p > 0` or greedy (`temperature == 0`) decoding without logits processors/logprobs, `csrc/cert2_lmhead.cu` runs an **outward-rounded 128-col group INT8 `CERT=2` screen** (16-bit-mantissa `trunc16_ru` scales + IEEE-754 `__fmul_ru`/`__fadd_ru` + Higham $\gamma_K$ slack), evaluates exact FP32 `BF12+CSR` dot products *only* on mathematically certified surviving vocabulary rows (`<1%` of `262,144` under NemoChonk's native `min_p = 0.005`), and gathers a compact `<256 KiB` survivor packet over SparkNet one-shot RoCE (`0-ULP` bit-identical post-`min_p` distribution; automatic dense `BF12+CSR` fallback whenever `min_p == 0`, logprobs, penalties, or structured grammars are active).
+- Large prefill chunks (`M > 128`) unpack one trunk projection at a time into a single shared GPU scratch buffer and execute cuBLAS Tensor-Core `F.linear`, preserving full BF16 prefill throughput.
 
 ### 4. Multi-TP Exact Clamped-`relu2` Zero-Skipping (`zero_skip.cu`)
 
 NemoChonk's routed experts use non-gated clamped squared ReLU ($\operatorname{clamp}(\max(x, 0), 7.0)^2$), producing **~77% exact zeros** on real columns — and **100% exact zeros** on the 512 uneven-TP padded columns on `TP=3`. Our `csrc/zero_skip.cu` generalizes `zero_skip` across `N ∈ {7168, 3584, 2560, 1792, 1536, 1280, 1024}` (with static-shared-memory-safe `K` splits on `SM121` and exact BF16 `bf2(c*c, 0.f)` rounding), overrides `b12x`'s `_sm121_clamped_relu2_default_config` wide-shard (`N >= 2048`) cutover so `micro` dispatch stays active up to `48` rows (`16 seqs * (1 + 2 drafts)`, plus `m = 0` empty-step handling), shares `w1` reads across tokens/drafts that hit the same expert, and skips zero-activated `w2` columns completely.
 
-### 5. `sparknet` One-Shot Switchless RoCE Collectives (`0018`)
+### 5. `sparknet v0.9.4+` One-Shot Switchless RoCE Collectives & Adaptive `MTP-3`/`MTP-2` (`0018`, `0020`, `roce_guard`)
 
-NemoChonk executes ~96 small all-reduces per forward pass (`5,632` BF16 elements = `11 KiB`, or `1,536` BF16 elements = `3 KiB` after `0011` latent-up sharding). Christopher Owen's `sparknet` (`dgx-spark-networking` `v0.6.0`) `oneshot-direct` RDMA transport executes these directly across the two dual-port ConnectX-7 peer links on `tp3-triangle` inside captured CUDA graphs.
+NemoChonk executes ~96 small collectives per forward pass (`5,632` BF16 elements = `11 KiB`, or `1,536` BF16 elements = `3 KiB` after `0011` latent-up sharding, plus `<256 KiB` `CERT=2` `lm_head` survivor `all_gather`). Christopher Owen's `sparknet` (`dgx-spark-networking` `v0.9.4+` + `patches/sparknet/0001..0005`) `oneshot-direct` RDMA transport executes `all_reduce`, `all_gather`, and `reduce_scatter` directly across the two dual-port ConnectX-7 peer links on `tp3-triangle` inside captured CUDA graphs, coordinated by `RoceBusyLeaseController` + `freeze_kernel_resolution` and shared PyNCCL fallback communicators (`VLLM_SHARE_PYNCCL_COMMS=1`). On top of that, `0020` enables adaptive speculative drafting: **`3` MTP tokens (`query_len = 4`) for `1..4` active streams** and **`2` MTP tokens (`query_len = 3`) for `5+` streams**.
 
-### 6. Streaming Page-Cache Eviction (`spark_nemochonk.direct_io`)
+### 6. Parallel `O_DIRECT` Safetensors Loader & Host Heap Trimming (`csrc/direct_pread.c`, `direct_io`)
 
-On GB10's unified memory, buffered reads of `240.52 GiB` of `.safetensors` files can pin tens of GiB in the Linux page cache during weight loading and starve CUDA allocations. `spark_nemochonk.direct_io` issues `os.posix_fadvise(..., POSIX_FADV_DONTNEED)` immediately after each tensor load, keeping page-cache growth near zero without requiring `CAP_SYS_ADMIN` or `/proc/sys/vm/drop_caches`.
+On GB10's unified memory, buffered reads of `240.52 GiB` of `.safetensors` files pin tens of GiB in the Linux page cache — and stock vLLM's two-pass target + MTP loader previously scanned all `240.52 GiB` twice (`481 GiB` total). `csrc/direct_pread.c` + `spark_nemochonk.direct_io` read coalesced `4 MiB`-aligned windows via multi-threaded double-buffered `O_DIRECT` (`pread` + `POSIX_FADV_DONTNEED` fallback on tmpfs/unaligned files), pre-filter `.safetensors` JSON headers before I/O so `MistralLarge5MTP` skips `234.7 GiB` of target-only shards entirely, and invoke `libc10` `mi_collect(true)` + `glibc` `malloc_trim(0)` across both `Worker` and `APIServer` processes to prevent host arena creep during long multimodal sessions.

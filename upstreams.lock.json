@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "captured_at": "2026-12-28",
-  "generated_from_baseline": "spark-nemochonk-0.1.0",
+  "generated_from_baseline": "spark-nemochonk-0.1.1",
   "architecture_lineage": {
     "recipe_design": "https://github.com/christopherowen/spark-ds41f",
     "recipe_release_base": "spark-ds41f-1214",
@@ -19,8 +19,8 @@
     "spark_nemochonk": {
       "kind": "local",
       "path": "packages/spark_nemochonk",
-      "version": "0.1.0",
-      "role": "standalone Spark NemoChonk runtime wheel: uneven-TP (TP=3..8) head/MoE/MLP/MTP/ViT padding, deterministic water-filling shard placement, bit-exact lossless BF12+CSR trunk & lm_head packing with 1-layer scratch cuBLAS prefill, multi-TP templated clamped-ReLU2 zero-skipping & shared-row w1 CUDA kernel, and POSIX_FADV_DONTNEED page-cache-safe loader"
+      "version": "0.1.1",
+      "role": "standalone Spark NemoChonk runtime wheel: uneven-TP (TP=3..8) head/MoE/MLP/MTP/ViT weight-sharding, deterministic water-filling shard placement, bit-exact lossless BF12+CSR trunk & CERT=2 outward-rounded screened lm_head, multi-TP templated clamped-ReLU2 zero-skipping CUDA kernel, RoCE proxy busy-lease & parallel CompilePool warmup, and parallel O_DIRECT/pread zero-page-cache loader"
     },
     "nccl": {
       "kind": "git",
@@ -36,11 +36,14 @@
     "sparknet": {
       "kind": "git",
       "upstream": "https://github.com/christopherowen/dgx-spark-networking.git",
-      "tracking_ref": "refs/tags/v0.6.0",
-      "revision": "b01f350d061a6434c2186df73fa568ab4a9e4aa0",
-      "revision_url": "https://github.com/christopherowen/dgx-spark-networking/commit/b01f350d061a6434c2186df73fa568ab4a9e4aa0",
-      "version": "0.6.0",
-      "role": "Christopher Owen's switchless RoCE one-shot RDMA collectives (oneshot-direct for tp3-triangle, oneshot-ring4 for tp4-ring, oneshot-switched), topology validator, and event-driven C proxy"
+      "tracking_ref": "refs/heads/main",
+      "revision": "6838c9b796f3ad38044fdf71eb7baf6b8021b04f",
+      "revision_url": "https://github.com/christopherowen/dgx-spark-networking/commit/6838c9b796f3ad38044fdf71eb7baf6b8021b04f",
+      "version": "0.9.4",
+      "patch_series": "patches/sparknet/series",
+      "patch_count": 5,
+      "expected_tree": "252987a9963576dc3f83dd6deb49fadb2b75361b",
+      "role": "Christopher Owen's switchless RoCE one-shot RDMA collectives v0.9.4 + 5 promoted CX7/GB10 patches (L2-cached UMA slab, lockless CX7 Thread Domains + 956B CQ_EX inline, single-CTA doorbell fence, oneshot-direct / oneshot-ring4 / oneshot-switched, sliced all-gather, and isolated DirectMesh/proxy CPU affinity)"
     },
     "tilelang": {
       "kind": "git",

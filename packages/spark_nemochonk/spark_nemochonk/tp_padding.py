@@ -35,10 +35,12 @@ triangle (`TP=3`) — this module:
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 import inspect
 import logging
 import math
+import os
 import re
 from typing import Any
 
@@ -60,6 +62,69 @@ UE8M0_UNIT_SCALE = 127
 
 _LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
 _EXPERT_RE = re.compile(r"^mlp\.experts\.\d+\.(w1|w2)\.(weight|weight_scale)$")
+_VIT_LAYER_RE = re.compile(
+    r"^(?:vision_encoder|vision_tower)\.transformer\.layers\.(\d+)\.(attention|feed_forward)\.(\w+)\.weight$"
+)
+
+
+def is_vit_tp_weights_enabled() -> bool:
+    return os.environ.get("VLLM_NEMOCHONK_VIT_TP_WEIGHTS", "1") == "1"
+
+
+def compute_vit_tp_geometry(vision_cfg: Any, tp_size: int) -> tuple[int, int, int, int, int, int]:
+    """Return `(orig_heads, padded_heads, head_dim, orig_inter, padded_inter, num_layers)`."""
+    hidden_size = int(getattr(vision_cfg, "hidden_size", 2048) or 2048)
+    orig_heads = int(
+        getattr(
+            vision_cfg,
+            "original_num_attention_heads",
+            getattr(vision_cfg, "num_attention_heads", 16),
+        )
+        or 16
+    )
+    head_dim = int(
+        getattr(vision_cfg, "original_head_dim", None)
+        or getattr(vision_cfg, "head_dim", None)
+        or (hidden_size // orig_heads)
+    )
+    orig_inter = int(
+        getattr(
+            vision_cfg,
+            "original_intermediate_size",
+            getattr(vision_cfg, "intermediate_size", 6144),
+        )
+        or 6144
+    )
+    num_layers = int(getattr(vision_cfg, "num_hidden_layers", 30) or 30)
+    if tp_size <= 1:
+        return (orig_heads, orig_heads, head_dim, orig_inter, orig_inter, num_layers)
+    heads_per_tile = max(1, 64 // math.gcd(head_dim, 64))
+    padded_heads = (
+        orig_heads
+        if orig_heads % tp_size == 0
+        else round_up(orig_heads, tp_size * heads_per_tile)
+    )
+    padded_inter = (
+        orig_inter
+        if (orig_inter % tp_size == 0 and (orig_inter // tp_size) % 128 == 0)
+        else round_up(orig_inter, tp_size * 128)
+    )
+    return (orig_heads, padded_heads, head_dim, orig_inter, padded_inter, num_layers)
+
+
+def apply_tp_padding_to_vision_config(vision_cfg: Any, tp_size: int) -> bool:
+    """Mutate `vision_cfg` in place for lossless uneven-TP ViT weight-sharding."""
+    if vision_cfg is None or tp_size <= 1:
+        return False
+    orig_h, pad_h, h_dim, orig_i, pad_i, _ = compute_vit_tp_geometry(vision_cfg, tp_size)
+    vision_cfg.nemochonk_tp_size = tp_size
+    vision_cfg.original_num_attention_heads = orig_h
+    vision_cfg.original_head_dim = h_dim
+    vision_cfg.original_intermediate_size = orig_i
+    vision_cfg.head_dim = h_dim
+    vision_cfg.num_attention_heads = pad_h
+    vision_cfg.intermediate_size = pad_i
+    return (pad_h != orig_h) or (pad_i != orig_i)
 
 
 @dataclass(frozen=True)
@@ -284,18 +349,35 @@ def apply_tp_padding_to_model_config(
     vision_cfg = getattr(hf_cfg, "vision_config", None) if hf_cfg is not None else None
     mm_cfg = getattr(model_config, "multimodal_config", None)
     if vision_cfg is not None and mm_cfg is not None:
-        vit_heads = int(getattr(vision_cfg, "num_attention_heads", 16) or 16)
-        if (
-            vit_heads % tp_size != 0
-            and getattr(mm_cfg, "mm_encoder_tp_mode", "weights") == "weights"
-        ):
-            mm_cfg.mm_encoder_tp_mode = "data"
-            logger.info(
-                "Spark NemoChonk TP%d: switched Pixtral ViT (%d heads) to "
-                "mm_encoder_tp_mode='data' (zero ViT collectives, native heads).",
-                tp_size,
-                vit_heads,
-            )
+        tp_mode = getattr(mm_cfg, "mm_encoder_tp_mode", "weights")
+        if tp_mode == "weights" and is_vit_tp_weights_enabled():
+            if apply_tp_padding_to_vision_config(vision_cfg, tp_size):
+                orig_h, pad_h, h_dim, orig_i, pad_i, _ = compute_vit_tp_geometry(
+                    vision_cfg, tp_size
+                )
+                logger.info(
+                    "Spark NemoChonk TP%d: lossless Pixtral ViT weight-sharding active "
+                    "(mm_encoder_tp_mode='weights', heads %d->%d [%d/rank, head_dim=%d], "
+                    "MLP %d->%d [%d/rank], saving ~2.0 GiB/rank).",
+                    tp_size,
+                    orig_h,
+                    pad_h,
+                    pad_h // tp_size,
+                    h_dim,
+                    orig_i,
+                    pad_i,
+                    pad_i // tp_size,
+                )
+        else:
+            vit_heads = int(getattr(vision_cfg, "num_attention_heads", 16) or 16)
+            if vit_heads % tp_size != 0 and tp_mode == "weights":
+                mm_cfg.mm_encoder_tp_mode = "data"
+                logger.info(
+                    "Spark NemoChonk TP%d: switched Pixtral ViT (%d heads) to "
+                    "mm_encoder_tp_mode='data' (VLLM_NEMOCHONK_VIT_TP_WEIGHTS=0).",
+                    tp_size,
+                    vit_heads,
+                )
     return geom
 
 
@@ -778,15 +860,137 @@ def shard_padded_eagle_inputs(
     return np.concatenate(parts, axis=-1)
 
 
+def pad_and_permute_nemochonk_vision_weight(
+    name: str,
+    tensor: Any,
+    vision_config: Any,
+    tp_size: int | None = None,
+    *,
+    balanced: bool | None = None,
+    hybrid_layer_pattern: str = "",
+) -> Any:
+    """Pad & water-fill permute a Pixtral 30-layer ViT tensor for uneven TP weight-sharding."""
+    if vision_config is None:
+        return tensor
+    resolved_tp = int(
+        tp_size
+        if tp_size is not None
+        else (getattr(vision_config, "nemochonk_tp_size", 1) or 1)
+    )
+    if resolved_tp <= 1:
+        return tensor
+
+    orig_h, pad_h, h_dim, orig_i, pad_i, n_layers = compute_vit_tp_geometry(
+        vision_config, resolved_tp
+    )
+    if pad_h == orig_h and pad_i == orig_i:
+        return tensor
+
+    m = _VIT_LAYER_RE.match(name)
+    if m is None:
+        return tensor
+    layer_idx = int(m.group(1))
+    block_kind = m.group(2)
+    proj_name = m.group(3)
+
+    use_balance = (
+        is_balanced_placement_enabled() if balanced is None else bool(balanced)
+    )
+    plan = (
+        compute_nemochonk_shard_plan(
+            resolved_tp,
+            hybrid_layer_pattern,
+            orig_vit_heads=orig_h,
+            padded_vit_heads=pad_h,
+            orig_vit_inter=orig_i,
+            padded_vit_inter=pad_i,
+            num_vit_layers=max(n_layers, layer_idx + 1),
+        )
+        if use_balance
+        else None
+    )
+
+    if block_kind == "attention" and pad_h != orig_h:
+        perm = plan["vit_attn"].get(layer_idx) if plan is not None else None
+        if proj_name in ("wq", "wk", "wv", "q_proj", "k_proj", "v_proj"):
+            return _pad_and_permute_dim(
+                tensor,
+                dim=0,
+                orig_size=orig_h * h_dim,
+                padded_size=pad_h * h_dim,
+                tp_size=resolved_tp,
+                perm=perm,
+            )
+        if proj_name in ("wo", "o_proj"):
+            return _pad_and_permute_dim(
+                tensor,
+                dim=1,
+                orig_size=orig_h * h_dim,
+                padded_size=pad_h * h_dim,
+                tp_size=resolved_tp,
+                perm=perm,
+            )
+        return tensor
+
+    if block_kind == "feed_forward" and pad_i != orig_i:
+        perm = plan["vit_mlp"].get(layer_idx) if plan is not None else None
+        if proj_name in ("w1", "w3", "gate_proj", "up_proj"):
+            return _pad_and_permute_dim(
+                tensor,
+                dim=0,
+                orig_size=orig_i,
+                padded_size=pad_i,
+                tp_size=resolved_tp,
+                perm=perm,
+            )
+        if proj_name in ("w2", "down_proj"):
+            return _pad_and_permute_dim(
+                tensor,
+                dim=1,
+                orig_size=orig_i,
+                padded_size=pad_i,
+                tp_size=resolved_tp,
+                perm=perm,
+            )
+    return tensor
+
+
+def pad_and_permute_nemochonk_vision_weights(
+    weights: Iterable[tuple[str, Any]],
+    vision_config: Any,
+    tp_size: int | None = None,
+    *,
+    balanced: bool | None = None,
+    hybrid_layer_pattern: str = "",
+) -> Iterator[tuple[str, Any]]:
+    """Streaming generator applying lossless uneven-TP padding across Pixtral ViT weights."""
+    for name, tensor in weights:
+        if vision_config is not None and name.startswith(("vision_encoder.", "vision_tower.")):
+            tensor = pad_and_permute_nemochonk_vision_weight(
+                name,
+                tensor,
+                vision_config,
+                tp_size=tp_size,
+                balanced=balanced,
+                hybrid_layer_pattern=hybrid_layer_pattern,
+            )
+        yield name, tensor
+
+
 __all__ = [
     "NemoChonkTPGeometry",
     "UE8M0_UNIT_SCALE",
     "apply_tp_padding_to_model_config",
     "apply_tp_padding_to_text_config",
+    "apply_tp_padding_to_vision_config",
     "apply_tp_padding_to_vllm_config",
     "compute_tp_geometry",
+    "compute_vit_tp_geometry",
     "install_tp_padding_model_config_hook",
     "install_vocab_parallel_tp_padding_hook",
+    "is_vit_tp_weights_enabled",
+    "pad_and_permute_nemochonk_vision_weight",
+    "pad_and_permute_nemochonk_vision_weights",
     "pad_and_permute_nemochonk_weight",
     "shard_padded_eagle_inputs",
 ]

@@ -1,89 +1,24 @@
---- a/vllm/distributed/device_communicators/cuda_communicator.py
-+++ b/vllm/distributed/device_communicators/cuda_communicator.py
-@@ -119,6 +119,16 @@
-         self.symm_mem_comm: SymmMemCommunicator | None = None
-         self.fi_ar_comm: FlashInferAllReduce | None = None
-         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
-+        # LAB: see b12x_roce_all_reduce.py. Only the TP group, like the others.
-+        from vllm.distributed.device_communicators import b12x_roce_all_reduce as roce
-+
-+        self.roce_ar_comm: roce.B12xRoceAllReduce | None = None
-+        if (
-+            roce.ENABLED
-+            and self.world_size > 1
-+            and unique_name.split(":")[0] == "tp"
-+        ):
-+            self.roce_ar_comm = roce.B12xRoceAllReduce(self.cpu_group, self.device)
-         self.aiter_ar_comm: AiterCustomAllreduce | None = None
-         self.use_aiter_ag_rs: bool = False
-         self.use_aiter_tp_all_gather: bool = False
-@@ -434,6 +444,9 @@
-             out = qr_comm.quick_all_reduce(input_)
-             assert out is not None
-             return out
-+        roce_ar_comm = self.roce_ar_comm
-+        if roce_ar_comm is not None and roce_ar_comm.should_use(input_):
-+            return roce_ar_comm.all_reduce(input_)
-         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
-         if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
-             return fi_pcie_ipc_ar_comm.all_reduce(input_)
-@@ -909,6 +922,9 @@
-         if self.fi_ar_comm is not None:
-             self.fi_ar_comm.destroy()
-             self.fi_ar_comm = None
-+        if self.roce_ar_comm is not None:
-+            self.roce_ar_comm.destroy()
-+            self.roce_ar_comm = None
-         if self.fi_pcie_ipc_ar_comm is not None:
-             self.fi_pcie_ipc_ar_comm.destroy()
-             self.fi_pcie_ipc_ar_comm = None
---- a/vllm/distributed/parallel_state.py
-+++ b/vllm/distributed/parallel_state.py
-@@ -699,6 +699,7 @@
-         # so we don't abstract it into the base class
-         maybe_ca_context = nullcontext()
-         maybe_fi_pcie_ipc_context: AbstractContextManager[Any] = nullcontext()
-+        maybe_roce_context: Any = nullcontext()
-         maybe_aiter_ar_context = nullcontext()
-         from vllm.distributed.device_communicators.cuda_communicator import (
-             CudaCommunicator,
-@@ -719,6 +720,9 @@
-                 fi_pcie_ipc_ar_comm = self.device_communicator.fi_pcie_ipc_ar_comm
-                 if fi_pcie_ipc_ar_comm is not None:
-                     maybe_fi_pcie_ipc_context = fi_pcie_ipc_ar_comm.capture()
-+                roce_ar_comm = self.device_communicator.roce_ar_comm
-+                if roce_ar_comm is not None:
-+                    maybe_roce_context = roce_ar_comm.capture()
- 
-             # Capture each group's own comm. A global lookup would double-capture
-             aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
-@@ -735,6 +739,7 @@
-             torch.cuda.stream(stream),
-             maybe_ca_context,
-             maybe_fi_pcie_ipc_context,
-+            maybe_roce_context,
-             maybe_aiter_ar_context,
-         ):
-             yield graph_capture_context
 diff --git a/vllm/distributed/device_communicators/b12x_roce_all_reduce.py b/vllm/distributed/device_communicators/b12x_roce_all_reduce.py
 new file mode 100644
-index 0000000..a1c61df
+index 0000000..fcbc5fa
 --- /dev/null
 +++ b/vllm/distributed/device_communicators/b12x_roce_all_reduce.py
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,227 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""Switchless RoCE one-shot TP collectives for DGX Spark (`sparknet` + `b12x` fallback).
++"""Switchless RoCE one-shot TP collectives for DGX Spark (`sparknet` v0.9.4+ + `b12x` fallback).
 +
-+Prefers Christopher Owen's `sparknet` (`dgx-spark-networking`: `oneshot-direct`
++Prefers Christopher Owen's `sparknet` (`dgx-spark-networking` v0.9.4+: `oneshot-direct`
 +on 3-node switchless triangles, `oneshot-ring4` on 4-node switchless rings, and
-+`oneshot-switched`, with event-driven futex proxy parking and 0.0 idle wakeups/s)
-+when `VLLM_ALLREDUCE_SPARKNET_ROCE=1` (default when `SPARKNET_ROCE_*` is set),
++`oneshot-switched`, with CX-7 Thread Domains, 956 B CQ_EX inline completions,
++DirectMesh UMA exchange arenas, and event-driven futex proxy parking) when
++`VLLM_ALLREDUCE_SPARKNET_ROCE=1` (default when `SPARKNET_ROCE_*` is set),
 +falling back cleanly to `b12x.comm.roce` when `VLLM_ALLREDUCE_B12X_ROCE=1`.
 +"""
 +
 +from __future__ import annotations
 +
 +from contextlib import contextmanager
++import inspect
 +import os
 +from typing import Any
 +
@@ -113,9 +48,16 @@ index 0000000..a1c61df
 +
 +
 +class B12xRoceAllReduce:
-+    """Unified one-shot RoCE TP collective wrapper (`sparknet` primary, `b12x` fallback)."""
++    """Unified one-shot RoCE TP collective wrapper (`sparknet` v0.9.4+ primary, `b12x` fallback)."""
 +
-+    def __init__(self, cpu_group: ProcessGroup, device: int | str | torch.device):
++    def __init__(
++        self,
++        cpu_group: ProcessGroup,
++        device: int | str | torch.device | None,
++        *,
++        device_group: ProcessGroup | None = None,
++        nccl_available: bool = True,
++    ):
 +        self._sparknet_comm: Any | None = None
 +        self.runtime: Any | None = None
 +        self.plan: Any | None = None
@@ -123,7 +65,7 @@ index 0000000..a1c61df
 +        same_node = in_the_same_node_as(cpu_group, source_rank=0)
 +        if all(same_node):
 +            return
-+        device_t = torch.device(device)
++        device_t = torch.device(device) if device is not None else torch.device("cuda")
 +
 +        if _SPARKNET_WANTED:
 +            try:
@@ -133,17 +75,19 @@ index 0000000..a1c61df
 +                global_ranks = list(dist.get_process_group_ranks(cpu_group))
 +                comm = SparknetOneShotAllReduce(
 +                    group=cpu_group,
-+                    device_group=cpu_group,
++                    device_group=device_group if device_group is not None else cpu_group,
 +                    device=device_t,
 +                    global_ranks=global_ranks,
-+                    nccl_available=True,
++                    nccl_available=nccl_available,
 +                    in_the_same_node=same_node,
 +                )
 +                if not getattr(comm, "disabled", False):
 +                    self._sparknet_comm = comm
 +                    logger.info(
-+                        "TP all-reduces wired to sparknet one-shot RoCE collectives (ranks=%s).",
++                        "TP collectives wired to sparknet one-shot RoCE (ranks=%s, all_reduce_max=%d B, all_gather_max=%d B).",
 +                        global_ranks,
++                        int(getattr(comm, "all_reduce_max_bytes", 0)),
++                        int(getattr(comm, "all_gather_max_bytes", 0)),
 +                    )
 +                    return
 +            except Exception as exc:  # noqa: BLE001
@@ -214,18 +158,59 @@ index 0000000..a1c61df
 +                self._sparknet_comm, "all_reduce"
 +            )
 +            out = fn(inp)
-+            assert out is not None
++            if out is None:
++                err = self.failure()
++                raise RuntimeError(
++                    err or "sparknet one-shot all-reduce returned None"
++                )
 +            return out
 +        assert self.runtime is not None
 +        return self.runtime.all_reduce(inp, plan=self.plan)
 +
++    def should_all_gather(self, inp: torch.Tensor, dim: int) -> bool:
++        if self._sparknet_comm is not None:
++            fn = getattr(self._sparknet_comm, "should_all_gather", None)
++            return bool(fn(inp, dim)) if fn is not None else False
++        return False
++
++    def all_gather(self, inp: torch.Tensor, dim: int) -> torch.Tensor:
++        assert self._sparknet_comm is not None
++        return self._sparknet_comm.all_gather(inp, dim)
++
++    def should_reduce_scatter(self, inp: torch.Tensor, dim: int = 0) -> bool:
++        if self._sparknet_comm is not None:
++            fn = getattr(self._sparknet_comm, "should_reduce_scatter", None)
++            return bool(fn(inp, dim)) if fn is not None else False
++        return False
++
++    def reduce_scatter(self, inp: torch.Tensor, dim: int = 0) -> torch.Tensor:
++        assert self._sparknet_comm is not None
++        return self._sparknet_comm.reduce_scatter(inp, dim)
++
++    def check_health(self) -> None:
++        if self._sparknet_comm is not None:
++            fn = getattr(self._sparknet_comm, "check_health", None)
++            if callable(fn):
++                fn()
++
++    def failure(self) -> str | None:
++        if self._sparknet_comm is not None:
++            fn = getattr(self._sparknet_comm, "failure", None)
++            if callable(fn):
++                return fn()
++        return None
++
 +    @contextmanager
-+    def capture(self):
++    def capture(self, stream: torch.cuda.Stream | None = None):
 +        if self._sparknet_comm is not None:
 +            cap = getattr(self._sparknet_comm, "capture", None)
 +            if cap is not None:
-+                with cap():
-+                    yield
++                if "stream" in inspect.signature(cap).parameters:
++                    with cap(stream=stream):
++                        yield
++                else:
++                    with cap():
++                        yield
 +                return
 +            yield
 +            return
@@ -246,3 +231,201 @@ index 0000000..a1c61df
 +        if self.runtime is not None:
 +            self.runtime.close()
 +            self.runtime = None
+diff --git a/vllm/distributed/device_communicators/cuda_communicator.py b/vllm/distributed/device_communicators/cuda_communicator.py
+index 6f898f8..d12a26b 100644
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
++
+ import torch
+ from torch.distributed import ProcessGroup
+ 
+@@ -30,6 +32,49 @@ logger = init_logger(__name__)
+ # non-registered output for ReduceScatter (ncclSymSendRegRecvNonreg).
+ NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
+ 
++# PyNCCL communicators shared by groups over the same ranks and device
++# (VLLM_SHARE_PYNCCL_COMMS=1): key -> [communicator, owners].
++_SHARED_PYNCCL: dict[tuple, list] = {}
++
++
++def _acquire_pynccl(group, device: torch.device | None):
++    """Return (communicator, share_key, created).
++
++    With VLLM_SHARE_PYNCCL_COMMS=1, groups over the same ranks (for example TP,
++    DP/world, and draft/KV groups) reuse one NCCL communicator instead of each
++    allocating ~390 MiB of duplicate channel and IB buffers per rank.
++    """
++    from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
++
++    share_enabled = os.environ.get("VLLM_SHARE_PYNCCL_COMMS", "0") == "1"
++    if not share_enabled or isinstance(group, StatelessProcessGroup):
++        return PyNcclCommunicator(group=group, device=device), None, True
++    import torch.distributed as dist
++
++    key = (tuple(dist.get_process_group_ranks(group)), str(device))
++    entry = _SHARED_PYNCCL.get(key)
++    if entry is not None:
++        entry[1] += 1
++        logger.info("Reusing shared PyNCCL communicator for ranks %s", key[0])
++        return entry[0], key, False
++    comm = PyNcclCommunicator(group=group, device=device)
++    _SHARED_PYNCCL[key] = [comm, 1]
++    return comm, key, True
++
++
++def _release_pynccl(comm, key: tuple | None) -> None:
++    if key is None:
++        comm.destroy()
++        return
++    entry = _SHARED_PYNCCL.get(key)
++    if entry is None or entry[0] is not comm:
++        comm.destroy()
++        return
++    entry[1] -= 1
++    if entry[1] == 0:
++        del _SHARED_PYNCCL[key]
++        comm.destroy()
++
+ 
+ class CudaCommunicator(DeviceCommunicatorBase):
+     def __init__(
+@@ -103,12 +148,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         from vllm.distributed.device_communicators.symm_mem import SymmMemCommunicator
+ 
+         self.pynccl_comm: PyNcclCommunicator | None = None
++        self._pynccl_share_key: tuple | None = None
+         if self.world_size > 1:
+-            self.pynccl_comm = PyNcclCommunicator(
+-                group=self.cpu_group if tcp_store_group is None else tcp_store_group,
+-                device=self.device,
++            group = self.cpu_group if tcp_store_group is None else tcp_store_group
++            self.pynccl_comm, self._pynccl_share_key, created = _acquire_pynccl(
++                group, self.device
+             )
+-            if is_symmetric_memory_enabled():
++            if created and is_symmetric_memory_enabled():
+                 register_nccl_symmetric_ops(self.pynccl_comm)
+ 
+         self.ca_comm: CustomAllreduce | None = None
+@@ -116,6 +162,23 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         self.symm_mem_comm: SymmMemCommunicator | None = None
+         self.fi_ar_comm: FlashInferAllReduce | None = None
+         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
++        # Switchless / switched RoCE one-shot TP collectives (sparknet v0.9.4+ / b12x).
++        from vllm.distributed.device_communicators import b12x_roce_all_reduce as roce
++
++        self.roce_ar_comm: roce.B12xRoceAllReduce | None = None
++        if (
++            roce.ENABLED
++            and self.world_size > 1
++            and unique_name.split(":")[0] == "tp"
++        ):
++            self.roce_ar_comm = roce.B12xRoceAllReduce(
++                self.cpu_group,
++                self.device,
++                device_group=self.device_group,
++                nccl_available=(
++                    self.pynccl_comm is not None and not self.pynccl_comm.disabled
++                ),
++            )
+         self.aiter_ar_comm: AiterCustomAllreduce | None = None
+         self.use_aiter_ag_rs: bool = False
+         self.use_aiter_tp_all_gather: bool = False
+@@ -422,6 +485,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
+             out = qr_comm.quick_all_reduce(input_)
+             assert out is not None
+             return out
++        roce_ar_comm = self.roce_ar_comm
++        if roce_ar_comm is not None and roce_ar_comm.should_use(input_):
++            return roce_ar_comm.all_reduce(input_)
+         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
+         if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
+             return fi_pcie_ipc_ar_comm.all_reduce(input_)
+@@ -500,6 +566,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         # gather-before-GEMM uses dim=0 with tp-aligned (uniform) shards.
+         if dim < 0:
+             dim += input_.dim()
++        roce_ar_comm = self.roce_ar_comm
++        if roce_ar_comm is not None and roce_ar_comm.should_all_gather(input_, dim):
++            return roce_ar_comm.all_gather(input_, dim)
+         if dim == 0 and should_nccl_symm_mem_ag_rs():
+             return self._all_gather_symm_mem(input_.contiguous())
+ 
+@@ -563,13 +632,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
+ 
+     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
+         world_size = self.world_size
++        if dim < 0:
++            # Convert negative dim to positive.
++            dim += input_.dim()
++        roce_ar_comm = self.roce_ar_comm
++        if roce_ar_comm is not None and roce_ar_comm.should_reduce_scatter(input_, dim):
++            return roce_ar_comm.reduce_scatter(input_, dim)
+         pynccl_comm = self.pynccl_comm
+         if pynccl_comm is None or pynccl_comm.disabled:
+             # Fall back when pynccl is unavailable, e.g. an old NCCL version.
+             return super().reduce_scatter(input_, dim)
+-        if dim < 0:
+-            # Convert negative dim to positive.
+-            dim += input_.dim()
+ 
+         # Note: This will produce an incorrect answer if we don't make
+         # the input_tensor contiguous. Possible bug in reduce_scatter_tensor?
+@@ -879,8 +951,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
+ 
+     def destroy(self):
+         if self.pynccl_comm is not None:
+-            self.pynccl_comm.destroy()
++            _release_pynccl(
++                self.pynccl_comm, getattr(self, "_pynccl_share_key", None)
++            )
+             self.pynccl_comm = None
++            self._pynccl_share_key = None
+         if self.ca_comm is not None:
+             self.ca_comm = None
+         if self.aiter_ar_comm is not None:
+@@ -889,6 +964,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         if self.fi_ar_comm is not None:
+             self.fi_ar_comm.destroy()
+             self.fi_ar_comm = None
++        if self.roce_ar_comm is not None:
++            self.roce_ar_comm.destroy()
++            self.roce_ar_comm = None
+         if self.fi_pcie_ipc_ar_comm is not None:
+             self.fi_pcie_ipc_ar_comm.destroy()
+             self.fi_pcie_ipc_ar_comm = None
+diff --git a/vllm/distributed/parallel_state.py b/vllm/distributed/parallel_state.py
+index feed1f5..40d0441 100644
+--- a/vllm/distributed/parallel_state.py
++++ b/vllm/distributed/parallel_state.py
+@@ -705,6 +705,7 @@ class GroupCoordinator:
+         # so we don't abstract it into the base class
+         maybe_ca_context = nullcontext()
+         maybe_fi_pcie_ipc_context: AbstractContextManager[Any] = nullcontext()
++        maybe_roce_context: Any = nullcontext()
+         maybe_aiter_ar_context = nullcontext()
+         from vllm.distributed.device_communicators.cuda_communicator import (
+             CudaCommunicator,
+@@ -725,6 +726,9 @@ class GroupCoordinator:
+                 fi_pcie_ipc_ar_comm = self.device_communicator.fi_pcie_ipc_ar_comm
+                 if fi_pcie_ipc_ar_comm is not None:
+                     maybe_fi_pcie_ipc_context = fi_pcie_ipc_ar_comm.capture()
++                roce_ar_comm = self.device_communicator.roce_ar_comm
++                if roce_ar_comm is not None:
++                    maybe_roce_context = roce_ar_comm.capture(stream=stream)
+ 
+             # Capture each group's own comm. A global lookup would double-capture
+             aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
+@@ -741,6 +745,7 @@ class GroupCoordinator:
+             torch.cuda.stream(stream),
+             maybe_ca_context,
+             maybe_fi_pcie_ipc_context,
++            maybe_roce_context,
+             maybe_aiter_ar_context,
+         ):
+             yield graph_capture_context

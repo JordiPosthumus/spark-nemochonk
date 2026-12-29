@@ -99,6 +99,11 @@ def compute_nemochonk_shard_plan(
     orig_mlp_inter: int = 22528,
     padded_mlp_inter: int = 22656,
     has_mtp: bool = True,
+    orig_vit_heads: int = 16,
+    padded_vit_heads: int | None = None,
+    orig_vit_inter: int = 6144,
+    padded_vit_inter: int | None = None,
+    num_vit_layers: int = 30,
 ) -> dict[str, dict[int, tuple[int, ...]]]:
     """Compute per-block ``phys_to_logical`` permutations across all trunk + MTP blocks.
 
@@ -122,10 +127,24 @@ def compute_nemochonk_shard_plan(
         else:
             raise ValueError(f"Unsupported hybrid_layer_pattern symbol {ch!r}")
 
-    gdp_ext = logical_shard_extents(orig_gdp_heads, padded_gdp_heads, max(1, tp_size))
-    dsa_ext = logical_shard_extents(orig_dsa_heads, padded_dsa_heads, max(1, tp_size))
-    moe_ext = logical_shard_extents(orig_moe_inter, padded_moe_inter, max(1, tp_size))
-    mlp_ext = logical_shard_extents(orig_mlp_inter, padded_mlp_inter, max(1, tp_size))
+    eff_tp = max(1, tp_size)
+    eff_vit_heads = (
+        round_up(orig_vit_heads, eff_tp)
+        if padded_vit_heads is None
+        else max(orig_vit_heads, padded_vit_heads)
+    )
+    eff_vit_inter = (
+        round_up(orig_vit_inter, eff_tp)
+        if padded_vit_inter is None
+        else max(orig_vit_inter, padded_vit_inter)
+    )
+
+    gdp_ext = logical_shard_extents(orig_gdp_heads, padded_gdp_heads, eff_tp)
+    dsa_ext = logical_shard_extents(orig_dsa_heads, padded_dsa_heads, eff_tp)
+    moe_ext = logical_shard_extents(orig_moe_inter, padded_moe_inter, eff_tp)
+    mlp_ext = logical_shard_extents(orig_mlp_inter, padded_mlp_inter, eff_tp)
+    vit_attn_ext = logical_shard_extents(orig_vit_heads, eff_vit_heads, eff_tp)
+    vit_mlp_ext = logical_shard_extents(orig_vit_inter, eff_vit_inter, eff_tp)
 
     # Approximate active decode + weight load in MiB per unit so Rank 0's initial
     # APIServer / EngineCore offset (20 MiB) naturally routes lighter shards to Rank 0.
@@ -134,17 +153,23 @@ def compute_nemochonk_shard_plan(
     dsa_load = [2.0 if r == 0 else 0.0 for r in range(max(1, tp_size))]
     moe_load = [12.0 if r == 0 else 0.0 for r in range(max(1, tp_size))]
     mlp_load = [2.0 if r == 0 else 0.0 for r in range(max(1, tp_size))]
+    vit_attn_load = [2.0 if r == 0 else 0.0 for r in range(max(1, tp_size))]
+    vit_mlp_load = [2.0 if r == 0 else 0.0 for r in range(max(1, tp_size))]
 
     gdp_costs = tuple(h * 8.8 for h in gdp_ext)
     dsa_costs = tuple(h * 5.5 for h in dsa_ext)
     moe_costs = tuple(c * 0.085 for c in moe_ext)
     mlp_costs = tuple(c * 0.021 for c in mlp_ext)
+    vit_attn_costs = tuple(h * 2.0 for h in vit_attn_ext)
+    vit_mlp_costs = tuple(c * 0.012 for c in vit_mlp_ext)
 
     plan: dict[str, dict[int, tuple[int, ...]]] = {
         "gdp": {},
         "dsa": {},
         "moe": {},
         "mlp": {},
+        "vit_attn": {},
+        "vit_mlp": {},
     }
 
     for block_idx, (mixer_ch, ffn_ch) in enumerate(blocks):
@@ -182,6 +207,18 @@ def compute_nemochonk_shard_plan(
         )
         plan["moe"][mtp_idx] = (
             _assign_layer(tp_size, moe_costs, total_load, moe_load)
+            if tp_size > 1
+            else identity
+        )
+
+    for vit_idx in range(max(0, int(num_vit_layers))):
+        plan["vit_attn"][vit_idx] = (
+            _assign_layer(tp_size, vit_attn_costs, total_load, vit_attn_load)
+            if tp_size > 1
+            else identity
+        )
+        plan["vit_mlp"][vit_idx] = (
+            _assign_layer(tp_size, vit_mlp_costs, total_load, vit_mlp_load)
             if tp_size > 1
             else identity
         )

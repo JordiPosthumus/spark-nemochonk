@@ -114,6 +114,7 @@ def command_build_prepare(args: argparse.Namespace) -> int:
     problems = (
         _check_vendor_archives(upstreams)
         + _check_patch_series("patches/nccl/series")
+        + _check_patch_series("patches/sparknet/series")
         + _check_patch_series("patches/vllm/series")
     )
     if problems:
@@ -134,6 +135,7 @@ def command_build_check(args: argparse.Namespace) -> int:
     problems = (
         _check_vendor_archives(upstreams)
         + _check_patch_series("patches/nccl/series")
+        + _check_patch_series("patches/sparknet/series")
         + _check_patch_series("patches/vllm/series")
     )
     if not (ROOT / "docker/Dockerfile").is_file():
@@ -228,6 +230,8 @@ def build_image_command(
         f"TILELANG_REVISION={tilelang['revision']}",
         "--build-arg",
         f"SPARKNET_REVISION={sparknet['revision']}",
+        "--build-arg",
+        f"SPARKNET_TREE={sparknet.get('expected_tree', sparknet['revision'])}",
         "--build-arg",
         f"B12X_REVISION={b12x['revision']}",
         "--build-arg",

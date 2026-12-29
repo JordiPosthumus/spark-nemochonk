@@ -77,12 +77,17 @@ def offline_problems(
     warnings: list[str] = []
 
     errors.extend(_check_patch_series("patches/nccl/series"))
+    errors.extend(_check_patch_series("patches/sparknet/series"))
     errors.extend(_check_patch_series("patches/vllm/series"))
     errors.extend(_check_vendor_archives(upstreams))
     if not (ROOT / "packages/spark_nemochonk/pyproject.toml").is_file():
         errors.append("missing packages/spark_nemochonk/pyproject.toml")
     if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/zero_skip.cu").is_file():
         errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/zero_skip.cu")
+    if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/cert2_lmhead.cu").is_file():
+        errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/cert2_lmhead.cu")
+    if not (ROOT / "packages/spark_nemochonk/spark_nemochonk/csrc/direct_pread.c").is_file():
+        errors.append("missing packages/spark_nemochonk/spark_nemochonk/csrc/direct_pread.c")
     if not (ROOT / "docker/Dockerfile").is_file():
         errors.append("missing docker/Dockerfile")
 

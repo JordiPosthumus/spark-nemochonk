@@ -17,3 +17,4 @@
 0017-sparse-mqa-triton-warmup.patch
 0018-sparknet-and-b12x-oneshot-roce-collectives.patch
 0019-nemochonk-uneven-tp-bf12-trunk-and-fadvise.patch
+0020-adaptive-mtp3-uniform-decode-dispatch.patch

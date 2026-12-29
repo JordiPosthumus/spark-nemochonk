@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Load `sparknet.topology` at the revision pinned in `upstreams.lock.json`.
 
-When `upstreams.lock.json` pins `v0.6.0` (`b01f350d061a6434c2186df73fa568ab4a9e4aa0`),
+When `upstreams.lock.json` pins `v0.9.4+` (`6838c9b796f3ad38044fdf71eb7baf6b8021b04f`),
 loads the vendored stdlib-only `spark_nemochonk_cli._vendor.sparknet_topology` copy
 directly without network access. If a site pins a different `sparknet` revision,
-fetches and caches its `sparknet/topology` subtree under `~/.cache/spark-nemochonk/sparknet/`.
+checks `.build/sources/sparknet` first, else fetches and caches its `sparknet/topology`
+subtree under `~/.cache/spark-nemochonk/sparknet/`.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import sys
 import tempfile
 from types import ModuleType
 
-VENDORED_REVISION = "b01f350d061a6434c2186df73fa568ab4a9e4aa0"
+VENDORED_REVISION = "6838c9b796f3ad38044fdf71eb7baf6b8021b04f"
 CACHE = (
     Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     / "spark-nemochonk"

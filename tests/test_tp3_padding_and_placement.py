@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -134,7 +135,9 @@ def test_tp3_geometry_and_hardware_alignments() -> None:
     assert (g4.padded_moe_inter // 4) in SUPPORTED_INTERMEDIATE_SHARDS  # 1792
 
 
-def test_vllm_config_hook_switches_pixtral_vit_to_data_parallel_on_tp3() -> None:
+def test_vllm_config_hook_shards_pixtral_vit_weights_on_tp3_and_supports_data_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     text_cfg = _flash_text_config()
     draft_text_cfg = SimpleNamespace(
         model_type="mistral_large5_mtp",
@@ -146,7 +149,12 @@ def test_vllm_config_hook_switches_pixtral_vit_to_data_parallel_on_tp3() -> None
         intermediate_size=22528,
     )
     mm_cfg = SimpleNamespace(mm_encoder_tp_mode="weights")
-    vision_cfg = SimpleNamespace(num_attention_heads=16)
+    vision_cfg = SimpleNamespace(
+        hidden_size=2048,
+        num_attention_heads=16,
+        intermediate_size=6144,
+        num_hidden_layers=30,
+    )
     vllm_cfg = SimpleNamespace(
         model_config=SimpleNamespace(
             hf_text_config=text_cfg,
@@ -162,15 +170,28 @@ def test_vllm_config_hook_switches_pixtral_vit_to_data_parallel_on_tp3() -> None
             ),
         ),
     )
+    monkeypatch.setenv("VLLM_NEMOCHONK_VIT_TP_WEIGHTS", "1")
     geom = apply_tp_padding_to_vllm_config(vllm_cfg)
     assert geom is not None and geom.padded_moe_inter == 7680
-    assert mm_cfg.mm_encoder_tp_mode == "data"
+    assert mm_cfg.mm_encoder_tp_mode == "weights"
+    assert vision_cfg.num_attention_heads == 18
+    assert vision_cfg.head_dim == 128
+    assert vision_cfg.intermediate_size == 6144
     assert text_cfg.linear_num_key_heads == 42
     assert text_cfg.num_attention_heads == 33
     assert text_cfg.moe_intermediate_size == 7680
     assert draft_text_cfg.num_attention_heads == 33
     assert draft_text_cfg.moe_intermediate_size == 7680
     assert draft_text_cfg.eagle_input_size == 11520
+
+    # Fallback when VLLM_NEMOCHONK_VIT_TP_WEIGHTS=0 restores mm_encoder_tp_mode='data'.
+    monkeypatch.setenv("VLLM_NEMOCHONK_VIT_TP_WEIGHTS", "0")
+    vision_cfg_fb = SimpleNamespace(num_attention_heads=16)
+    mm_cfg_fb = SimpleNamespace(mm_encoder_tp_mode="weights")
+    vllm_cfg.model_config.hf_config.vision_config = vision_cfg_fb
+    vllm_cfg.model_config.multimodal_config = mm_cfg_fb
+    apply_tp_padding_to_vllm_config(vllm_cfg)
+    assert mm_cfg_fb.mm_encoder_tp_mode == "data"
 
 
 def test_water_filling_shard_plan_bijection_and_rank0_relief() -> None:
@@ -180,6 +201,8 @@ def test_water_filling_shard_plan_bijection_and_rank0_relief() -> None:
     assert len(plan["dsa"]) == 13  # 12 target + 1 MTP
     assert len(plan["moe"]) == 37  # 36 target + 1 MTP
     assert len(plan["mlp"]) == 4
+    assert len(plan["vit_attn"]) == 30
+    assert len(plan["vit_mlp"]) == 30
 
     for family, table in plan.items():
         for block_idx, perm in table.items():

@@ -1,3 +1,5 @@
+diff --git a/vllm/model_executor/layers/logits_processor.py b/vllm/model_executor/layers/logits_processor.py
+index 39487ae..095ea10 100644
 --- a/vllm/model_executor/layers/logits_processor.py
 +++ b/vllm/model_executor/layers/logits_processor.py
 @@ -2,6 +2,7 @@
@@ -8,7 +10,7 @@
  from collections.abc import Callable
  from functools import cache
  
-@@ -137,6 +138,78 @@
+@@ -137,6 +138,140 @@ class LogitsProcessor(PluggableLayer):
              logits = tensor_model_parallel_gather(logits)
          return logits
  
@@ -30,48 +32,110 @@
 +            lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
 +        ):
 +            return None
++
 +        weight = getattr(lm_head, "weight", None)
-+        if not isinstance(weight, torch.Tensor) or weight.dtype != torch.bfloat16:
-+            return None
-+        flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-+        m = int(flat.shape[0])
-+        if m == 0 or m > 128:
-+            return None
-+        n, k = int(weight.shape[0]), int(weight.shape[1])
-+        if n % 16 != 0 or k % 128 != 0:
-+            return None
 +        bf12_w = getattr(lm_head, "_bf12_csr_weight", None)
++        # If weights were reloaded in place after freeing, invalidate cached packed state.
++        if (
++            bf12_w is not None
++            and isinstance(weight, torch.Tensor)
++            and weight.dtype == torch.bfloat16
++            and weight.numel() > 0
++            and getattr(lm_head, "_bf12_weight_freed", False)
++        ):
++            bf12_w = None
++            lm_head._bf12_csr_weight = None
++            lm_head._cert2_packed_head = None
++            lm_head._bf12_weight_freed = False
++
 +        if bf12_w is None:
-+            if torch.cuda.is_current_stream_capturing():
++            if (
++                not isinstance(weight, torch.Tensor)
++                or weight.dtype != torch.bfloat16
++                or weight.numel() == 0
++                or torch.cuda.is_current_stream_capturing()
++            ):
++                return None
++            n, k = int(weight.shape[0]), int(weight.shape[1])
++            if n % 16 != 0 or k % 128 != 0:
 +                return None
 +            from b12x.gemm import bf12_csr_gemv as bf12
 +
 +            if not bf12.is_supported(weight.device):
 +                return None
-+            bf12_w = bf12.pack_bf12_csr_weight(weight.contiguous())
++            w_contig = weight.contiguous()
++            bf12_w = bf12.pack_bf12_csr_weight(w_contig)
++            if os.environ.get("VLLM_NEMOCHONK_BF12_VERIFY", "1") == "1":
++                unpacked = bf12.unpack_bf12_csr_weight(bf12_w)
++                if not torch.equal(
++                    unpacked.view(torch.int16), w_contig.view(torch.int16)
++                ):
++                    raise RuntimeError(
++                        f"BF12+CSR lossless verification failed on lm_head ({n} x {k})!"
++                    )
++                del unpacked
 +            lm_head._bf12_csr_weight = bf12_w
++            lm_head._bf12_orig_shape = (n, k)
 +            lm_head._bf12_compiled_dtypes = set()
++
++            cert2_w = None
++            try:
++                from spark_nemochonk.cert2_lmhead import (
++                    maybe_free_untied_lm_head_weight,
++                    pack_cert2_head_cuda,
++                )
++
++                cert2_w = pack_cert2_head_cuda(w_contig)
++                lm_head._cert2_packed_head = cert2_w
++                del w_contig
++                if maybe_free_untied_lm_head_weight(lm_head, n, k):
++                    lm_head._bf12_weight_freed = True
++            except ImportError:
++                del w_contig
++
 +            logger.info_once(
-+                "Packed lm_head (%d x %d) to bit-exact BF12+CSR (outliers=%d).",
++                "Packed lm_head (%d x %d) to bit-exact BF12+CSR (outliers=%d, cert2=%s, freed_bf16=%s).",
 +                n,
 +                k,
 +                int(bf12_w.csr_col_val.numel()),
++                cert2_w is not None,
++                bool(getattr(lm_head, "_bf12_weight_freed", False)),
 +            )
++
++        n, k = int(bf12_w.out_features), int(bf12_w.in_features)
++        flat = hidden_states.reshape(-1, hidden_states.shape[-1])
++        m = int(flat.shape[0])
++        if m == 0:
++            return torch.empty(
++                (*hidden_states.shape[:-1], n),
++                dtype=out_dtype,
++                device=hidden_states.device,
++            )
++
 +        from b12x.gemm import bf12_csr_gemv as bf12
 +
 +        compiled_dtypes = getattr(lm_head, "_bf12_compiled_dtypes", None)
 +        if compiled_dtypes is not None and out_dtype not in compiled_dtypes:
 +            if torch.cuda.is_current_stream_capturing():
 +                return None
-+            for m_cap in range(8, 129, 8):
-+                bf12.compile_bf12_csr_gemv(
-+                    n,
-+                    k,
-+                    m_cap,
-+                    out_dtype,
-+                    exp_lut=bf12_w.exp_lut,
-+                    device=weight.device,
-+                )
++            specs = [
++                (n, k, m_cap, out_dtype, bf12_w.exp_lut, hidden_states.device)
++                for m_cap in range(8, 129, 8)
++            ]
++            try:
++                from spark_nemochonk.roce_guard import compile_bf12_specs_parallel
++
++                compile_bf12_specs_parallel(specs)
++            except ImportError:
++                for _, _, m_cap, _, _, dev in specs:
++                    bf12.compile_bf12_csr_gemv(
++                        n,
++                        k,
++                        m_cap,
++                        out_dtype,
++                        exp_lut=bf12_w.exp_lut,
++                        device=dev,
++                    )
 +            compiled_dtypes.add(out_dtype)
 +
 +        logits = bf12.bf12_csr_gemv(
@@ -87,7 +151,7 @@
      def _apply_head(
          self,
          lm_head: VocabParallelEmbedding,
-@@ -144,6 +217,14 @@
+@@ -144,6 +279,14 @@ class LogitsProcessor(PluggableLayer):
          embedding_bias: torch.Tensor | None,
      ) -> torch.Tensor:
          """Project hidden states through the lm_head, honoring head_dtype."""
@@ -102,3 +166,22 @@
          if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
              return lm_head.quant_method.apply(
                  lm_head, hidden_states, bias=embedding_bias
+@@ -188,6 +331,18 @@ class LogitsProcessor(PluggableLayer):
+         embedding_bias: torch.Tensor | None,
+         skip_gather: bool = False,
+     ) -> torch.Tensor | None:
++        if getattr(lm_head, "_cert2_packed_head", None) is not None:
++            try:
++                from spark_nemochonk.cert2_lmhead import try_cert2_screened_get_logits
++
++                cert2_logits = try_cert2_screened_get_logits(
++                    self, lm_head, hidden_states, embedding_bias, skip_gather
++                )
++                if cert2_logits is not None:
++                    return cert2_logits
++            except ImportError:
++                pass
++
+         # Get the logits for the next tokens.
+         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+         if skip_gather:

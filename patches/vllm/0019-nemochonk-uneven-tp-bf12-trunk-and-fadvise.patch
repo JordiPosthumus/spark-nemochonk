@@ -1,11 +1,11 @@
-# Wire spark_nemochonk uneven-TP (TP=3..8) config/weight padding, deterministic
-# water-filling shard placement, bit-exact BF12+CSR trunk hooks, multi-TP
-# zero-skipping MoE, and POSIX_FADV_DONTNEED page-cache eviction into MistralLarge5.
+# Wire spark_nemochonk uneven-TP (TP=3..8) config/weight padding (trunk, MTP, and
+# 30-layer Pixtral ViT weight-sharding), deterministic water-filling shard placement,
+# bit-exact BF12+CSR trunk hooks, multi-TP zero-skipping MoE, and O_DIRECT loader.
 diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
-index 5b5e629..1a346b2 100644
+index b774a80..a042713 100644
 --- a/vllm/model_executor/models/config.py
 +++ b/vllm/model_executor/models/config.py
-@@ -2092,6 +2092,13 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
+@@ -2080,6 +2080,13 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
  
      @staticmethod
      def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -19,8 +19,129 @@ index 5b5e629..1a346b2 100644
          HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
  
          # Use the checked-in MoE tactic tables unless the user asked for autotuning.
+diff --git a/vllm/model_executor/models/pixtral.py b/vllm/model_executor/models/pixtral.py
+index f7f9505..4d8bd2e 100644
+--- a/vllm/model_executor/models/pixtral.py
++++ b/vllm/model_executor/models/pixtral.py
+@@ -959,6 +959,7 @@ class VisionEncoderArgs:
+     spatial_merge_size: int = 1
+     add_pre_mm_projector_layer_norm: bool = False
+     mm_projector_id: str = ""
++    head_dim: int | None = None
+ 
+ 
+ def precompute_freqs_cis_2d(
+@@ -1094,8 +1095,12 @@ class Attention(nn.Module):
+     ):
+         super().__init__()
+         self.args = args
+-        assert not args.hidden_size % args.num_attention_heads
+-        self.head_dim = args.hidden_size // args.num_attention_heads
++        if args.head_dim is not None:
++            self.head_dim = int(args.head_dim)
++        else:
++            assert not args.hidden_size % args.num_attention_heads
++            self.head_dim = args.hidden_size // args.num_attention_heads
++        total_attn_size = args.num_attention_heads * self.head_dim
+ 
+         self.qkv_proj = QKVParallelLinear(
+             hidden_size=args.hidden_size,
+@@ -1107,7 +1112,7 @@ class Attention(nn.Module):
+             disable_tp=disable_tp,
+         )
+         self.o_proj = RowParallelLinear(
+-            input_size=args.hidden_size,
++            input_size=total_attn_size,
+             output_size=args.hidden_size,
+             bias=False,
+             quant_config=quant_config,
+@@ -1274,7 +1279,12 @@ class VisionTransformer(nn.Module):
+             disable_tp=disable_tp,
+         )
+ 
+-        head_dim = self.args.hidden_size // self.args.num_attention_heads
++        head_dim = (
++            int(self.args.head_dim)
++            if self.args.head_dim is not None
++            else (self.args.hidden_size // self.args.num_attention_heads)
++        )
++        self._head_dim = head_dim
+         assert head_dim % 2 == 0, "ROPE requires even head_dim"
+         self._freqs_cis: torch.Tensor | None = None
+         self.fp8_padded_hidden_size = get_fp8_padded_hidden_size(
+@@ -1302,7 +1312,7 @@ class VisionTransformer(nn.Module):
+         if self._freqs_cis is None:
+             self._freqs_cis = torch.view_as_real(
+                 precompute_freqs_cis_2d(
+-                    dim=self.args.hidden_size // self.args.num_attention_heads,
++                    dim=self._head_dim,
+                     height=self.max_patches_per_side,
+                     width=self.max_patches_per_side,
+                     theta=self.args.rope_theta,
+@@ -1334,7 +1344,7 @@ class VisionTransformer(nn.Module):
+             _make_packed_sequence_metadata(
+                 sequence_lengths,
+                 self.attn_backend,
+-                self.args.hidden_size,
++                self.args.num_attention_heads * self._head_dim,
+                 1
+                 if is_vit_use_data_parallel()
+                 else get_tensor_model_parallel_world_size(),
+@@ -1640,10 +1650,14 @@ class PixtralHFAttention(nn.Module):
+         super().__init__()
+ 
+         self.config = config
+-        assert not config.hidden_size % config.num_attention_heads
+         self.total_num_heads = config.num_attention_heads
+-        self.head_dim = config.hidden_size // config.num_attention_heads
+-        assert self.total_num_heads * self.head_dim == config.hidden_size
++        cfg_head_dim = getattr(config, "head_dim", None)
++        if cfg_head_dim is not None:
++            self.head_dim = int(cfg_head_dim)
++        else:
++            assert not config.hidden_size % config.num_attention_heads
++            self.head_dim = config.hidden_size // config.num_attention_heads
++        total_attn_size = self.total_num_heads * self.head_dim
+ 
+         use_data_parallel = is_vit_use_data_parallel()
+         self.qkv_proj = QKVParallelLinear(
+@@ -1656,7 +1670,7 @@ class PixtralHFAttention(nn.Module):
+             disable_tp=use_data_parallel,
+         )
+         self.o_proj = RowParallelLinear(
+-            input_size=config.hidden_size,
++            input_size=total_attn_size,
+             output_size=config.hidden_size,
+             bias=False,
+             quant_config=quant_config,
+@@ -1923,11 +1937,15 @@ class PixtralHFVisionModel(nn.Module):
+ 
+         self.dtype = next(self.parameters()).dtype
+         self.device = next(self.parameters()).device
++        self._head_dim = int(
++            getattr(config, "head_dim", None)
++            or (config.hidden_size // config.num_attention_heads)
++        )
+         self.patch_positional_embedding = PixtralVisionRotaryEmbedding(config).to(
+             self.device
+         )
+         self.fp8_padded_hidden_size = get_fp8_padded_hidden_size(
+-            config.num_attention_heads, config.hidden_size // config.num_attention_heads
++            config.num_attention_heads, self._head_dim
+         )
+ 
+     @property
+@@ -1958,7 +1976,7 @@ class PixtralHFVisionModel(nn.Module):
+             _make_packed_sequence_metadata(
+                 sequence_lengths,
+                 self.attn_backend,
+-                self.config.hidden_size,
++                self.config.num_attention_heads * self._head_dim,
+                 self._first_attention.tp_size,
+                 device,
+                 num_sequences=num_sequences,
 diff --git a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mistral/mistral_large5/nvidia/model.py
-index 22e3d16..5e6476a 100644
+index 22e3d16..83ef6a4 100644
 --- a/vllm/models/mistral/mistral_large5/nvidia/model.py
 +++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
 @@ -736,6 +736,11 @@ def prepare_ml5_weights(
@@ -45,6 +166,29 @@ index 22e3d16..5e6476a 100644
  
      def _init_moe_metadata(self) -> None:
          self.expert_weights = []
+@@ -1011,4 +1019,21 @@ class MistralLarge5ForConditionalGeneration(
+         self._sync_moe_metadata_from_language_model()
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+-        return super().load_weights(self._trainer_vision_mapper.apply(weights))
++        from spark_nemochonk.tp_padding import pad_and_permute_nemochonk_vision_weights
++
++        mapped = self._trainer_vision_mapper.apply(weights)
++        text_cfg = getattr(self.config, "text_config", None)
++        pattern = str(
++            getattr(
++                text_cfg,
++                "original_hybrid_layer_pattern",
++                getattr(text_cfg, "hybrid_layer_pattern", ""),
++            )
++            or ""
++        )
++        mapped = pad_and_permute_nemochonk_vision_weights(
++            mapped,
++            getattr(self.config, "vision_config", None),
++            hybrid_layer_pattern=pattern,
++        )
++        return super().load_weights(mapped)
 diff --git a/vllm/models/mistral/mistral_large5/nvidia/mtp.py b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
 index b3c39b8..ea070c8 100644
 --- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py

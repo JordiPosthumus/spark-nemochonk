@@ -1,0 +1,19 @@
+# Recognize all dynamic speculative-decoding uniform decode query lengths
+# (e.g. MTP=3 query_len=4 for 1..4 streams and MTP=2 query_len=3 for 5+ streams)
+# in GPUModelRunner.execute_model CUDA-graph dispatch.
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 8dc1aaa..2f755fb 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -2001,7 +2001,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             allow_ubatching=(
+                 self.ubatch_runner is not None and not skip_attn_for_dummy_run
+             ),
+-            uniform_decode=uniform_tok_count == self.decode_query_len,
++            uniform_decode=(
++                uniform_tok_count is not None
++                and uniform_tok_count in self.cudagraph_manager.decode_max_reqs
++            ),
+             allow_skip_drafts=scheduler_output.skip_drafts,
+         )
+ 
