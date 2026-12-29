@@ -1561,32 +1561,55 @@ int launch_cert2_quant_act_and_screen_impl(
                 );
             }
         }
-    } else if (M <= 16) {
-        // `5 <= M <= 16`: SM121 Tensor-Core `m16n8k32` `s8` (`BM=16, BN=128, BK=128`).
-        const int n_tiles = (N_valid + 127) / 128;
-        cert2_screen_tc_s8_kernel<16, 128><<<dim3(n_tiles, 1), 256, 0, st>>>(
-            q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
-            row_mode_buf, row_temp_buf, row_word_seed_buf,
-            ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start
-        );
-    } else if (M <= 32) {
-        // `17 <= M <= 32`: SM121 Tensor-Core `m16n8k32` `s8` (`BM=32, BN=64, BK=128`).
-        const int n_tiles = (N_valid + 63) / 64;
-        cert2_screen_tc_s8_kernel<32, 64><<<dim3(n_tiles, 1), 256, 0, st>>>(
-            q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
-            row_mode_buf, row_temp_buf, row_word_seed_buf,
-            ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start
-        );
     } else {
-        // `33 <= M <= 64` (and safe grid-Y generalization above 64):
-        // SM121 Tensor-Core `m16n8k32` `s8` (`BM=64, BN=64, BK=128`).
+        // Configure 100% unified L1/SMEM carveout (`~99 KiB/SM` on SM121) once per process so:
+        // - `<16, 64>` (~24.9 KiB/CTA) schedules 3 CTAs/SM (24 warps/SM vs 1 CTA/SM at 48 KiB default!),
+        // - `<32, 64>` (~30.1 KiB/CTA) schedules 3 CTAs/SM (24 warps/SM vs 1 CTA/SM),
+        // - `<64, 64>` (~39.5 KiB/CTA) schedules 2 CTAs/SM (16 warps/SM vs 1 CTA/SM).
+        static bool tc_carveout_configured = false;
+        if (!tc_carveout_configured) {
+            (void)cudaFuncSetAttribute(
+                cert2_screen_tc_s8_kernel<16, 64>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaFuncSetAttribute(
+                cert2_screen_tc_s8_kernel<32, 64>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaFuncSetAttribute(
+                cert2_screen_tc_s8_kernel<64, 64>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            tc_carveout_configured = true;
+        }
         const int n_tiles = (N_valid + 63) / 64;
-        const int m_tiles = (M + 63) / 64;
-        cert2_screen_tc_s8_kernel<64, 64><<<dim3(n_tiles, m_tiles), 256, 0, st>>>(
-            q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
-            row_mode_buf, row_temp_buf, row_word_seed_buf,
-            ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start
-        );
+        if (M <= 16) {
+            // `5 <= M <= 16`: SM121 Tensor-Core `m16n8k32` `s8` (`BM=16, BN=64, BK=128`, 3 CTAs/SM).
+            cert2_screen_tc_s8_kernel<16, 64><<<dim3(n_tiles, 1), 256, 0, st>>>(
+                q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                row_mode_buf, row_temp_buf, row_word_seed_buf,
+                ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start
+            );
+        } else if (M <= 32) {
+            // `17 <= M <= 32`: SM121 Tensor-Core `m16n8k32` `s8` (`BM=32, BN=64, BK=128`, 3 CTAs/SM).
+            cert2_screen_tc_s8_kernel<32, 64><<<dim3(n_tiles, 1), 256, 0, st>>>(
+                q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                row_mode_buf, row_temp_buf, row_word_seed_buf,
+                ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start
+            );
+        } else {
+            // `33 <= M <= 64` (and safe grid-Y generalization above 64):
+            // SM121 Tensor-Core `m16n8k32` `s8` (`BM=64, BN=64, BK=128`, 2 CTAs/SM).
+            const int m_tiles = (M + 63) / 64;
+            cert2_screen_tc_s8_kernel<64, 64><<<dim3(n_tiles, m_tiles), 256, 0, st>>>(
+                q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                row_mode_buf, row_temp_buf, row_word_seed_buf,
+                ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start
+            );
+        }
     }
     return static_cast<int>(cudaGetLastError());
 }
