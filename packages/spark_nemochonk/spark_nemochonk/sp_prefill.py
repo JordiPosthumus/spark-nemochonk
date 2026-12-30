@@ -55,6 +55,16 @@ _SP_RS_STATIC_TILE_BUFFERS: dict[tuple[str, int, int, Any, int, int], Any] = {}
 # Cached `[m_pad, width]` NCCL pad buffers keyed by (dev_type, dev_idx, tp_rank, dtype, width)
 _SP_NCCL_PAD_BUFFERS: dict[tuple[str, int, int, Any, int], Any] = {}
 _SP_RS_PREWARMED: set[tuple[str, int, int, int]] = set()
+# Cached `(s_roce, ev_fork, ev_done)` high-priority (`priority=-1`) MoE side streams per device
+_SP_ROCE_SIDE_STREAMS: dict[tuple[str, int], tuple[Any, Any, Any]] = {}
+_SP_PREFILL_STATS: dict[str, int] = {
+    "direct_rs_launches": 0,
+    "tilelang_rs_fallbacks": 0,
+    "nccl_rs_fallbacks": 0,
+    "direct_column_alltoall_launches": 0,
+    "moe_s_roce_overlap_layers": 0,
+    "moe_presliced_up_proj_layers": 0,
+}
 
 
 def is_sp_residual_prefill_enabled() -> bool:
@@ -71,11 +81,33 @@ def sp_rs_mode() -> str:
     return mode if mode in ("sparknet_0ulp", "nccl") else "sparknet_0ulp"
 
 
+def is_sp_direct_rs_enabled() -> bool:
+    raw = os.environ.get("VLLM_NEMOCHONK_SP_DIRECT_RS", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
+def is_sp_rs_double_slot_enabled() -> bool:
+    raw = os.environ.get("VLLM_NEMOCHONK_SP_RS_DOUBLE_SLOT", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
+def is_sp_moe_overlap_enabled() -> bool:
+    raw = os.environ.get("VLLM_NEMOCHONK_SP_MOE_OVERLAP", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
 def clear_sp_prefill_caches() -> None:
-    """Clear static tile & pad buffers (used by tests)."""
+    """Clear static tile & pad buffers, side streams, and stats (used by tests)."""
     _SP_RS_STATIC_TILE_BUFFERS.clear()
     _SP_NCCL_PAD_BUFFERS.clear()
     _SP_RS_PREWARMED.clear()
+    _SP_ROCE_SIDE_STREAMS.clear()
+    for k in _SP_PREFILL_STATS:
+        _SP_PREFILL_STATS[k] = 0
+
+
+def get_sp_prefill_stats() -> dict[str, int]:
+    return dict(_SP_PREFILL_STATS)
 
 
 def compute_sp_padding_geometry(
@@ -158,6 +190,89 @@ def _resolve_roce_comm(tp_group: Any) -> Any | None:
         return roce_direct
     dev_comm = getattr(tp_group, "device_communicator", None)
     return getattr(dev_comm, "roce_ar_comm", None)
+
+
+def _is_direct_handle_capable_comm(
+    cand: Any,
+    *,
+    tp_size: int | None = None,
+    tp_rank: int | None = None,
+) -> bool:
+    if cand is None:
+        return False
+    if not (
+        callable(getattr(cand, "direct_handle", None))
+        and callable(getattr(cand, "prepare_direct_op", None))
+        and callable(getattr(cand, "finish_direct_op", None))
+    ):
+        return False
+    handle = cand.direct_handle()
+    if handle is None:
+        return False
+    if tp_size is not None and int(getattr(handle, "world", -1)) != int(tp_size):
+        return False
+    if tp_rank is not None and int(getattr(handle, "rank", -1)) != int(tp_rank):
+        return False
+    return True
+
+
+def _resolve_direct_sparknet_comm(
+    tp_group: Any,
+    roce_comm: Any = None,
+    *,
+    tp_size: int | None = None,
+    tp_rank: int | None = None,
+) -> Any | None:
+    """Return DirectHandle-capable `SparknetOneShotAllReduce` for `(tp_size, tp_rank)` if active."""
+    r_comm = roce_comm if roce_comm is not None else _resolve_roce_comm(tp_group)
+    for cand in (
+        r_comm,
+        getattr(r_comm, "_sparknet_comm", None) if r_comm is not None else None,
+        getattr(tp_group, "_sparknet_comm", None) if tp_group is not None else None,
+    ):
+        if _is_direct_handle_capable_comm(cand, tp_size=tp_size, tp_rank=tp_rank):
+            return cand
+    with contextlib.suppress(Exception):
+        from .fused_roce_wideresidual import _resolve_tp_sparknet_comm
+
+        global_cand = _resolve_tp_sparknet_comm()
+        if _is_direct_handle_capable_comm(global_cand, tp_size=tp_size, tp_rank=tp_rank):
+            return global_cand
+    return None
+
+
+def can_use_sp_direct_rs(
+    *,
+    tp_group: Any = None,
+    roce_comm: Any = None,
+    tp_size: int | None = None,
+    tp_rank: int | None = None,
+) -> bool:
+    """Return True when ABI v4 `sparknet_direct_reduce_scatter_0ulp_launch` is ready."""
+    if not is_sp_direct_rs_enabled() or torch is None:
+        return False
+    from .fused_roce_wideresidual import frwr_loaded_abi
+
+    if frwr_loaded_abi() < 4:
+        return False
+    return (
+        _resolve_direct_sparknet_comm(
+            tp_group, roce_comm, tp_size=tp_size, tp_rank=tp_rank
+        )
+        is not None
+    )
+
+
+def _get_sp_roce_side_stream_state(device: Any) -> tuple[Any, Any, Any]:
+    dkey = _dev_key(device)
+    state = _SP_ROCE_SIDE_STREAMS.get(dkey)
+    if state is None:
+        s_roce = torch.cuda.Stream(device=device, priority=-1)
+        ev_fork = torch.cuda.Event(enable_timing=False)
+        ev_done = torch.cuda.Event(enable_timing=False)
+        state = (s_roce, ev_fork, ev_done)
+        _SP_ROCE_SIDE_STREAMS[dkey] = state
+    return state
 
 
 def _resolve_max_collective_bytes(roce_comm: Any) -> int:
@@ -258,6 +373,47 @@ def sp_reduce_scatter_padded(
 
     if (
         eff_mode == "sparknet_0ulp"
+        and is_sp_direct_rs_enabled()
+        and full_2d.dtype == torch.bfloat16
+        and (width & 7) == 0
+    ):
+        direct_comm = _resolve_direct_sparknet_comm(
+            tp_group, r_comm, tp_size=tp_size, tp_rank=tp_rank
+        )
+        if direct_comm is not None:
+            from .fused_roce_wideresidual import (
+                frwr_loaded_abi,
+                launch_sparknet_direct_reduce_scatter_0ulp,
+            )
+
+            if frwr_loaded_abi() >= 4:
+                d_handle = direct_comm.direct_handle()
+                cap_bytes = min(
+                    int(getattr(d_handle, "slot_bytes", _DEFAULT_MAX_COLLECTIVE_BYTES)),
+                    _DEFAULT_MAX_COLLECTIVE_BYTES,
+                )
+                tile_shard = (
+                    compute_sp_rs_tile_rows(
+                        width, tp_size, max_bytes=cap_bytes, elem_bytes=2
+                    )
+                    // tp_size
+                )
+                direct_out = launch_sparknet_direct_reduce_scatter_0ulp(
+                    full_2d,
+                    num_tokens=num_tokens,
+                    tp_size=tp_size,
+                    tp_rank=tp_rank,
+                    comm=direct_comm,
+                    tile_shard=tile_shard,
+                    double_slot=is_sp_rs_double_slot_enabled(),
+                    allow_cpu_for_sim=not full_2d.is_cuda,
+                )
+                if direct_out is not None:
+                    _SP_PREFILL_STATS["direct_rs_launches"] += 1
+                    return direct_out
+
+    if (
+        eff_mode == "sparknet_0ulp"
         and r_comm is not None
         and callable(getattr(r_comm, "should_reduce_scatter", None))
         and callable(getattr(r_comm, "reduce_scatter", None))
@@ -300,9 +456,11 @@ def sp_reduce_scatter_padded(
                             tile_3d[dest_r, :valid_n].copy_(full_2d[g0 : g0 + valid_n])
                 tile_out = r_comm.reduce_scatter(tile_buf, 0)
                 out_local[offset : offset + chunk].copy_(tile_out[:chunk])
+            _SP_PREFILL_STATS["tilelang_rs_fallbacks"] += 1
             return out_local
 
     # Fallback `"nccl"` (`tp_group.reduce_scatter` on contiguous zero-padded `[m_pad, width]`):
+    _SP_PREFILL_STATS["nccl_rs_fallbacks"] += 1
     if m_pad == num_tokens:
         padded = full_2d
     else:
@@ -542,6 +700,156 @@ def _strip_wide_read_linear(reads: tuple[Any, ...]) -> tuple[Any, ...]:
         )
 
 
+def _unpack_linear_out(res: Any) -> Any:
+    return res[0] if isinstance(res, tuple) else res
+
+
+def _up_proj_accepts_presliced_shard(up_proj: Any, col_shard: int) -> bool:
+    """Return True when `routed_expert_up_proj` is a `RowParallelLinear` module accepting a `[M, col_shard]` shard."""
+    if up_proj is None or col_shard <= 0 or not hasattr(up_proj, "input_is_parallel"):
+        return False
+    bf12_shape = getattr(up_proj, "_bf12_orig_shape", None)
+    if isinstance(bf12_shape, tuple) and len(bf12_shape) == 2:
+        return int(bf12_shape[1]) == int(col_shard)
+    part_in = getattr(up_proj, "input_size_per_partition", None)
+    if part_in is not None:
+        return int(part_in) == int(col_shard)
+    w = getattr(up_proj, "weight", None)
+    if torch is not None and isinstance(w, torch.Tensor) and w.ndim == 2 and w.numel() > 0:
+        return int(w.shape[1]) == int(col_shard)
+    return bool(getattr(up_proj, "input_is_parallel", False)) or hasattr(
+        up_proj, "quant_method"
+    )
+
+
+def _apply_routed_expert_up_proj(
+    up_proj: Any,
+    x: Any,
+    *,
+    presliced: bool,
+    tp_rank: int,
+    col_shard: int,
+) -> Any:
+    """Execute `routed_expert_up_proj` cleanly across `input_is_parallel=True` and `False` (`0-ULP`)."""
+    if presliced:
+        if bool(getattr(up_proj, "input_is_parallel", False)):
+            return _unpack_linear_out(up_proj(x))
+        prev_iip = up_proj.input_is_parallel
+        up_proj.input_is_parallel = True
+        try:
+            return _unpack_linear_out(up_proj(x))
+        finally:
+            up_proj.input_is_parallel = prev_iip
+
+    if col_shard > 0 and bool(getattr(up_proj, "input_is_parallel", False)):
+        x_slice = x[:, tp_rank * col_shard : (tp_rank + 1) * col_shard].contiguous()
+        return _unpack_linear_out(up_proj(x_slice))
+    return _unpack_linear_out(up_proj(x))
+
+
+def _execute_sp_moe_overlap(
+    mlp: Any,
+    *,
+    ffn_input: Any,
+    shortcut_local: Any,
+    use_local_moe: bool,
+    num_tokens: int,
+    tp_size: int,
+    tp_rank: int,
+    tp_group: Any,
+    roce_comm: Any,
+    rs_mode: str | None,
+    sp_gather: Callable[[Any], Any],
+    sp_scatter: Callable[[Any], Any],
+) -> tuple[None, Any]:
+    """Overlap `scatter -> routed_expert_norm -> column_alltoall / gather` on `S_roce` (`priority=-1`) with `shared_experts` on `S_main`."""
+    if use_local_moe:
+        router_logits = local_router_logits_0ulp(mlp.gate, shortcut_local)
+        routed_in = _unpack_linear_out(mlp.routed_expert_down_proj(shortcut_local))
+        routed_in = sp_gather(routed_in)
+    else:
+        shortcut_full = sp_gather(shortcut_local)
+        router_logits = _unpack_linear_out(mlp.gate(shortcut_full))
+        routed_in = _unpack_linear_out(mlp.routed_expert_down_proj(shortcut_full))
+
+    routed_partial = mlp.experts(routed_in, router_logits)
+    latent_dim = int(routed_partial.shape[-1])
+    col_shard = (latent_dim // tp_size) if (latent_dim % tp_size == 0) else 0
+    up_proj = mlp.routed_expert_up_proj
+    eff_rs_mode = sp_rs_mode() if rs_mode is None else rs_mode
+    direct_comm = (
+        _resolve_direct_sparknet_comm(
+            tp_group, roce_comm, tp_size=tp_size, tp_rank=tp_rank
+        )
+        if (eff_rs_mode == "sparknet_0ulp" and is_sp_direct_rs_enabled())
+        else None
+    )
+    want_col_a2a = (
+        direct_comm is not None
+        and col_shard > 0
+        and (col_shard & 7) == 0
+        and _up_proj_accepts_presliced_shard(up_proj, col_shard)
+    )
+
+    def _run_routed_collectives_and_norm() -> tuple[Any, bool]:
+        r_local = sp_scatter(routed_partial)
+        r_norm = mlp.routed_expert_norm(r_local)
+        if want_col_a2a:
+            from .fused_roce_wideresidual import (
+                launch_sparknet_direct_column_alltoall_0ulp,
+            )
+
+            r_contig = r_norm if r_norm.is_contiguous() else r_norm.contiguous()
+            r_sliced = launch_sparknet_direct_column_alltoall_0ulp(
+                r_contig,
+                num_tokens=num_tokens,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                comm=direct_comm,
+                allow_cpu_for_sim=not r_contig.is_cuda,
+            )
+            if r_sliced is not None:
+                _SP_PREFILL_STATS["direct_column_alltoall_launches"] += 1
+                return (r_sliced, True)
+        return (sp_gather(r_norm), False)
+
+    use_cuda_side_stream = (
+        isinstance(routed_partial, torch.Tensor)
+        and routed_partial.is_cuda
+        and torch.cuda.is_available()
+        and not torch.cuda.is_current_stream_capturing()
+    )
+    if use_cuda_side_stream:
+        s_roce, ev_fork, ev_done = _get_sp_roce_side_stream_state(routed_partial.device)
+        s_main = torch.cuda.current_stream(routed_partial.device)
+        ev_fork.record(s_main)
+        s_roce.wait_event(ev_fork)
+        routed_partial.record_stream(s_roce)
+        with torch.cuda.stream(s_roce):
+            routed_for_up, presliced = _run_routed_collectives_and_norm()
+        ev_done.record(s_roce)
+        shared_out = mlp.shared_experts(ffn_input)
+        s_main.wait_event(ev_done)
+        if isinstance(routed_for_up, torch.Tensor) and routed_for_up.is_cuda:
+            routed_for_up.record_stream(s_main)
+    else:
+        routed_for_up, presliced = _run_routed_collectives_and_norm()
+        shared_out = mlp.shared_experts(ffn_input)
+
+    _SP_PREFILL_STATS["moe_s_roce_overlap_layers"] += 1
+    if presliced:
+        _SP_PREFILL_STATS["moe_presliced_up_proj_layers"] += 1
+    routed_up = _apply_routed_expert_up_proj(
+        up_proj,
+        routed_for_up,
+        presliced=presliced,
+        tp_rank=tp_rank,
+        col_shard=col_shard,
+    )
+    combined = shared_out + routed_up
+    return (None, combined)
+
+
 def forward_sp_prefill(
     model: Any,
     input_ids: Any,
@@ -586,7 +894,10 @@ def forward_sp_prefill(
             from .l2_prefetch import L2Prefetcher
 
             L2Prefetcher.get(dev).maybe_reset_for_prefill(num_tokens)
-        maybe_prewarm_sp_rs_tiles(dev, tp_group=grp)
+        if not can_use_sp_direct_rs(
+            tp_group=grp, roce_comm=roce_comm, tp_size=tp_size, tp_rank=tp_rank
+        ):
+            maybe_prewarm_sp_rs_tiles(dev, tp_group=grp)
 
     # Shard hidden_states to `[m_shard, hidden_size]` BEFORE `.float().repeat(1, 3)`
     # (saves 92.3 MiB peak allocation at M=2048 and keeps dummy tail rows exact 0.0):
@@ -688,7 +999,44 @@ def forward_sp_prefill(
                         use_local_moe = ensure_local_moe_router(
                             layer.mlp, gather_override=sp_gather_n
                         )
-                        if use_local_moe:
+                        can_overlap_moe = (
+                            is_sp_moe_overlap_enabled()
+                            and bool(getattr(layer.mlp, "up_sharded", False))
+                            and all(
+                                hasattr(layer.mlp, attr)
+                                for attr in (
+                                    "gate",
+                                    "routed_expert_down_proj",
+                                    "experts",
+                                    "routed_expert_norm",
+                                    "routed_expert_up_proj",
+                                    "shared_experts",
+                                )
+                            )
+                            and not bool(
+                                getattr(
+                                    getattr(layer.mlp.shared_experts, "w2", None),
+                                    "reduce_results",
+                                    False,
+                                )
+                            )
+                        )
+                        if can_overlap_moe:
+                            routed_out, shared_out = _execute_sp_moe_overlap(
+                                layer.mlp,
+                                ffn_input=ffn_input,
+                                shortcut_local=shortcut_local,
+                                use_local_moe=use_local_moe,
+                                num_tokens=num_tokens,
+                                tp_size=tp_size,
+                                tp_rank=tp_rank,
+                                tp_group=grp,
+                                roce_comm=roce_comm,
+                                rs_mode=rs_mode,
+                                sp_gather=sp_gather,
+                                sp_scatter=sp_scatter,
+                            )
+                        elif use_local_moe:
                             routed_out, shared_out = layer.mlp(
                                 ffn_input,
                                 shortcut_local,
@@ -747,12 +1095,17 @@ def forward_sp_prefill(
 __all__ = [
     "ROUTER_MIN_ROWS",
     "SPLocalRouting",
+    "can_use_sp_direct_rs",
     "clear_sp_prefill_caches",
     "compute_sp_padding_geometry",
     "compute_sp_rs_tile_rows",
     "ensure_local_moe_router",
     "forward_sp_prefill",
+    "get_sp_prefill_stats",
+    "is_sp_direct_rs_enabled",
+    "is_sp_moe_overlap_enabled",
     "is_sp_residual_prefill_enabled",
+    "is_sp_rs_double_slot_enabled",
     "local_router_logits_0ulp",
     "maybe_prewarm_sp_rs_tiles",
     "should_use_sp_residual_prefill",
