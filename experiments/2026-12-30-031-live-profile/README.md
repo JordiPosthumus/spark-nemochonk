@@ -1,0 +1,115 @@
+# 0.1.2 live Ring 1 passive profile (2026-12-30)
+
+**Scope:** passive observation of the production `spark-nemochonk 0.1.2` Ring 1 while the user was actively using it. No inference requests were sent, no profiler was attached, no drain/restart/config change was performed, and no prompt or client content was recorded.
+
+## 1. Why this capture
+
+Synthetic suite numbers are not the live workload. This capture establishes what a real user session looks like before the next optimization round: concurrency, context length, prefix-cache reuse, MTP acceptance, latency distribution, and host clock/thermal state. It also gives a live baseline against which candidate `bb8c70f` can be compared once a free ring window is available.
+
+- Ring 1 model: `NemoChonkFlash`, image `spark-nemochonk:0.1.2` (running ~4 h at capture).
+- Capture 1 (`capture-1819`): 2026-12-30 22:21:40–22:24:35 UTC, 175 s, 34 snapshots.
+- Capture 2 (`capture-1826`): 2026-12-30 22:26:09–22:27:38 UTC, 90 s, 76 snapshots.
+- Rolling log window: 2026-12-30 17:58:24–22:28:55 UTC (container lifetime available in logs).
+- Raw artifacts and scripts are in this directory; `capture-*/profile_summary.json` and `rolling_log_summary.json` contain the machine-readable summaries.
+
+## 2. Headline findings
+
+### Real usage is long-context, mostly single-stream
+
+| Observed workload (rolling logs) | Value |
+|---|---:|
+| Completed requests in rolling window | 132 |
+| Engine metric samples (`~10 s`) | 504 |
+| Spec-decode metric samples (`~10 s`) | 462 |
+| Running requests, median / p90 / p99 / max | 1 / 1 / 8 / 16 |
+| Waiting requests, median / p99 / max | 0 / 0 / 8 |
+| Prompt tokens/request, median / mean / p90 / p99 | 640k / 484k / 928k / 993k |
+| Generation tokens/request, median / mean / p90 / p99 | 717 / 998 / 2,738 / 9,300 |
+| KV cache usage while running, median / p90 / max | 67.2% / 78.1% / 79.4% |
+| Prefix-cache hit rate, median / p90 | 97.5% / 98.4% |
+
+In the 175 s capture, prompt-token delta was 832,987 of which 832,832 were cached (99.98%), while one request was active almost the entire window (`num_requests_running` mean 0.97). This is a long-context interactive/agent-style workload dominated by `c=1`, not by high-concurrency batched decode.
+
+### End-to-end live latency and throughput (cumulative since process start, n=128 requests in capture 2)
+
+| Metric | Mean | p50 | p90 | p99 |
+|---|---:|---:|---:|---:|
+| TTFT | 11.36 s | 4.77 s | 16.7 s | 74.2 s |
+| Prefill time | 9.55 s | 2.39 s | 13.5 s | 103.2 s |
+| Decode time | 37.8 s | 27.2 s | 79.4 s | 228.8 s |
+| End-to-end request latency | 49.2 s | 35.0 s | 94.5 s | 412.8 s |
+| Queue time | 0.83 s | 0.18 s | 3.0 s | 12.9 s |
+| Inter-step interval (spec decode) | 92.2 ms | 88.9 ms | 114.5 ms | 195.3 ms |
+
+`vllm:inter_token_latency_seconds` is emitted per speculative-decode engine iteration (its count matches draft steps), not per generated token. With mean acceptance ~2.4, that is roughly 36–38 ms per generated token in this session.
+
+### MTP acceptance is healthy but highly phase-dependent
+
+Rolling logs (462 ten-second samples, weighted by estimated draft steps):
+
+| Metric | Value |
+|---|---:|
+| Mean acceptance length (weighted) | 2.47 |
+| Draft acceptance rate (weighted) | 49.5% |
+| Per-position acceptance, position 0 / 1 / 2 | 70.5% / 47.2% / 31.1% |
+| Per-sample mean acceptance p10 / median / p90 | 1.84 / 2.28 / 3.52 |
+| Accepted throughput, median / mean / p90 | 13.6 / 15.5 / 28.5 tok/s |
+| Generation throughput while running, median / p90 / max | 24.9 / 41.3 / 211.7 tok/s |
+
+Acceptance divides into distinct real-workload phases:
+
+| Per-10 s mean acceptance | 10 s samples | Mean accepted tok/s | Mean draft rate |
+|---|---:|---:|---:|
+| < 2.25 | 225 (48.7%) | 11.38 | 33.0% |
+| 2.25–2.75 | 81 (17.5%) | 15.60 | 49.5% |
+| 2.75–3.25 | 60 (13.0%) | 19.55 | 66.4% |
+| > 3.25 | 96 (20.8%) | 22.53 | 83.4% |
+
+Almost half of the active 10-second samples run in a low-acceptance regime (<2.25) with only ~11.4 accepted tok/s, while the top fifth run at ~22.5 accepted tok/s. This variance is a property of the real request mix; optimizing only one synthetic case would miss half of the observed active time. It also shows why acceptance telemetry is a first-class performance metric here.
+
+**Comparison with candidate `e7261bf`:** the disqualified candidate showed mean acceptance 1.00–1.06 during the full suite and 0–1.9% average draft rate, with decode_short collapsing to 9.51 tok/s. Live `0.1.2` is at weighted mean acceptance 2.47 and median accepted throughput 13.6 tok/s on real traffic. That gap is consistent with the captured-MTP correctness bugs fixed in `bb8c70f`; the live baseline is the recovery target.
+
+### Host state
+
+In both captures, all three ranks reported ~96% GPU utilization in almost every sample (mean ~90%, with one 0% sample at a request boundary), SM clocks 2,171–2,190 MHz, temperatures 50–55 °C, and host load averages ~2 on workers and ~4.8 on the head. No thermal or clock throttling is visible. GPU power telemetry read ~22–26 W (the GB10 `power.limit`/`memory.used` fields are `[N/A]` in `nvidia-smi`, so power is not a reliable bottleneck indicator here). The GPU is busy during the active request; the question the trace must answer is *which kernels and gaps make up the ~85 ms step and the long TTFT*.
+
+## 3. What passive telemetry can and cannot tell us
+
+**Can show:** real request mix, concurrency, context length, prefix-cache dependence, TTFT/decode/e2e latency distributions, MTP acceptance and its variance, throughput phases, and whether clocks/temperature are healthy.
+
+**Cannot show:** target-forward vs draft-prefill vs each MTP step vs verify vs lm_head/sampling time, per-kernel attribution, CPU launch gaps, communication time, or kernel occupancy/stall/bandwidth limits. Those require `torch.profiler`/CUPTI or Nsight Systems and, for counters, Nsight Compute. The passive numbers are therefore the baseline and prioritization input, not a kernel profile.
+
+## 4. Concrete next steps
+
+1. **Profile the real phases in a free window.** Use the exact procedure in [PROFILE_RUNBOOK.md](PROFILE_RUNBOOK.md). Start with `torch.profiler` via vLLM’s native `/start_profile` / `/stop_profile` controls (`--profiler-config.profiler=torch`), fixed `delay_iterations`/`max_iterations`, and the same controlled prompt for `0.1.2` and `bb8c70f`. The first traces should cover:
+   - a long-context single-stream decode window (including one low-acceptance prompt class and one high-acceptance prompt class, without recording user content);
+   - a cold 64k/128k prefill for TTFT attribution.
+2. **Rank kernels and gaps from the trace** with `analyze_torch_trace.py`; then use `ncu` only on top kernels via a standalone harness. Host `nsys` 2025.3.2 and `ncu` 2025.3.1 are present on the head node; container/permission/SM121 behavior still needs verification in the free window.
+3. **Then pick the optimization target from evidence.** Expected candidates, to be confirmed rather than assumed:
+   - if target decode kernels dominate: DSA sparse attention / MoE / lm_head path;
+   - if draft MTP steps dominate: MTP depth and draft-kernel cost, especially in the <2.25 acceptance phase;
+   - if gaps dominate: graph coverage/CPU launch overhead or prefill graph dispatch;
+   - if TTFT is dominated by cold prefill: chunked-prefill/indexer/prefill kernels.
+4. **Validate `bb8c70f` first.** The MTP acceptance recovery is still the highest-value ring experiment; the live baseline says success should show weighted acceptance moving back toward ~2.4 and accepted throughput toward the 13–28 tok/s range, with decode speed recovering from the −65–70% deficit. Do not tune further kernels against the broken `e7261bf` arm.
+
+## 5. Limits
+
+- Traffic is uncontrolled; the user’s prompts and arrival pattern can change minute to minute. The 10 s log buckets are observational, not an experiment arm.
+- Deltas across idle gaps are not imputed; `finish` counts and log line presence depend on vLLM’s periodic logging.
+- Histogram quantiles are interpolated from Prometheus buckets; the inter-step latency is not per-generated-token latency.
+- `nvidia-smi` utilization is a coarse, ~1 s sampled counter; it cannot resolve sub-millisecond launch gaps.
+- No claims are made about kernel causes until a trace is captured.
+
+## 6. Files
+
+- `collect_passive.py` — read-only GET `/health`, GET `/metrics`, and `nvidia-smi`/`/proc/loadavg` sampler; no inference or profiler attach.
+- `analyze_passive.py` — Prometheus + host telemetry summary.
+- `analyze_logs.py` — rolling vLLM engine/SpecDecoding log summary.
+- `make_profile_config.py` — generates an ignored `config/cluster-profile.local.json` with `--profiler-config` for a future drained window; canonical config untouched.
+- `analyze_torch_trace.py` — torch/Chrome trace kernel-time and GPU busy/gap summarizer; tested on a prior PyTorch trace.
+- `capture-1819/`, `capture-1826/` — manifests, summaries, metrics/host JSONL, filtered logs.
+- Per-sample Prometheus snapshots are stored compressed as `capture-*/raw/metrics_*.prom.gz`; `analyze_passive.py` reads them directly.
+- `rolling_log_summary.json` — rolling 4.5 h summary.
+- `PROFILE_RUNBOOK.md` — exact free-window procedure and guardrails.
+
+*No ring changes, restarts, drains, inference requests, or profiler attachments were performed for this report.*
