@@ -64,6 +64,8 @@ _SP_PREFILL_STATS: dict[str, int] = {
     "direct_column_alltoall_launches": 0,
     "moe_s_roce_overlap_layers": 0,
     "moe_presliced_up_proj_layers": 0,
+    "aot_inplace_wide_reads": 0,
+    "aot_inplace_wide_write_reads": 0,
 }
 
 
@@ -671,17 +673,87 @@ def _sp_sublayer_no_allreduce_ctx(model: Any):
             mcfg.skip_final_all_reduce = False
 
 
+def sp_wide_reads(
+    streams: Any,
+    reads: tuple[Any, ...],
+    *,
+    model: Any = None,
+    allow_cpu_for_sim: bool = False,
+) -> tuple[Any, tuple[Any, ...]]:
+    """Block-0 / final `wide_reads` for SP prefill (`ABI v5` AoT `frwr_local_wideresidual_h5632` when eligible)."""
+    custom_wr = getattr(model, "_sp_wide_reads_fn", None) if model is not None else None
+    if callable(custom_wr):
+        return custom_wr(streams, reads)
+
+    from .fused_roce_wideresidual import (
+        is_aot_local_wideresidual_enabled,
+        try_local_wideresidual_h5632,
+    )
+
+    if is_aot_local_wideresidual_enabled() and torch is not None and isinstance(streams, torch.Tensor):
+        aot_res = try_local_wideresidual_h5632(
+            streams,
+            reads,
+            inplace=True,
+            allow_cpu_for_sim=allow_cpu_for_sim or not streams.is_cuda,
+        )
+        if aot_res is not None:
+            _SP_PREFILL_STATS["aot_inplace_wide_reads"] += 1
+            return (streams, aot_res[1])
+
+    from vllm.models.mistral.mistral_large5.nvidia.wide_residual import wide_reads
+
+    return wide_reads(streams, reads)
+
+
+def sp_wide_write_reads(
+    connection: Any,
+    streams: Any,
+    update: Any,
+    extra_update: Any,
+    reads: tuple[Any, ...],
+    *,
+    model: Any = None,
+    reduce_update: bool = False,
+    allow_cpu_for_sim: bool = False,
+) -> tuple[Any, tuple[Any, ...]]:
+    """In-place `[M_shard, 3*H]` FP32 `WideResidual` write+read (`ABI v5` AoT `frwr_local_wideresidual_h5632`)."""
+    custom_wr = getattr(model, "_sp_wide_reads_fn", None) if model is not None else None
+    if not reduce_update and not callable(custom_wr):
+        from .fused_roce_wideresidual import (
+            is_aot_local_wideresidual_enabled,
+            try_local_wideresidual_h5632,
+        )
+
+        if is_aot_local_wideresidual_enabled() and torch is not None and isinstance(streams, torch.Tensor):
+            aot_res = try_local_wideresidual_h5632(
+                streams,
+                reads,
+                connection=connection,
+                update=update,
+                extra_update=extra_update,
+                inplace=True,
+                allow_cpu_for_sim=allow_cpu_for_sim or not streams.is_cuda,
+            )
+            if aot_res is not None:
+                _SP_PREFILL_STATS["aot_inplace_wide_write_reads"] += 1
+                return aot_res
+
+    return connection.write_and_read(
+        streams,
+        update,
+        extra_update,
+        reads,
+        reduce_update=reduce_update,
+    )
+
+
 def _wide_reads_for_model(
     model: Any,
     streams: Any,
     reads: tuple[Any, ...],
 ) -> tuple[Any, tuple[Any, ...]]:
-    custom_wr = getattr(model, "_sp_wide_reads_fn", None)
-    if callable(custom_wr):
-        return custom_wr(streams, reads)
-    from vllm.models.mistral.mistral_large5.nvidia.wide_residual import wide_reads
-
-    return wide_reads(streams, reads)
+    return sp_wide_reads(streams, reads, model=model)
 
 
 def _strip_wide_read_linear(reads: tuple[Any, ...]) -> tuple[Any, ...]:
@@ -972,11 +1044,13 @@ def forward_sp_prefill(
                             ),
                         )
                     )
-                    residual_streams, (ffn_result,) = connection.write_and_read(
+                    residual_streams, (ffn_result,) = sp_wide_write_reads(
+                        connection,
                         residual_streams,
                         update_local,
                         None,
                         ffn_read,
+                        model=model,
                         reduce_update=False,
                     )
                     normed_ffn_local = ffn_result[0]
@@ -1065,14 +1139,47 @@ def forward_sp_prefill(
                 if layer.next_wide_reads is None:
                     if extra_update_local is not None:
                         update_local = update_local + extra_update_local
-                    residual_streams = connection.write(residual_streams, update_local)
-                    block_input = None
+                    if (
+                        (idx + 1) == end_layer
+                        and getattr(model, "_sp_wide_reads_fn", None) is None
+                        and hasattr(model, "wide_residual_readout")
+                        and hasattr(model, "norm")
+                    ):
+                        fin_reads = _strip_wide_read_linear(
+                            (
+                                type(layer.input_reads()[0])(
+                                    model.wide_residual_readout, model.norm
+                                ),
+                            )
+                        )
+                        residual_streams, block_input = sp_wide_write_reads(
+                            connection,
+                            residual_streams,
+                            update_local,
+                            None,
+                            fin_reads,
+                            model=model,
+                            reduce_update=False,
+                        )
+                    else:
+                        residual_streams, _ = sp_wide_write_reads(
+                            connection,
+                            residual_streams,
+                            update_local,
+                            None,
+                            (),
+                            model=model,
+                            reduce_update=False,
+                        )
+                        block_input = None
                 else:
-                    residual_streams, block_input = connection.write_and_read(
+                    residual_streams, block_input = sp_wide_write_reads(
+                        connection,
                         residual_streams,
                         update_local,
                         extra_update_local,
                         _strip_wide_read_linear(layer.next_wide_reads()),
+                        model=model,
                         reduce_update=False,
                     )
 
@@ -1113,4 +1220,6 @@ __all__ = [
     "sp_reduce_scatter_padded",
     "sp_residual_min_tokens",
     "sp_rs_mode",
+    "sp_wide_reads",
+    "sp_wide_write_reads",
 ]

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused SM121 `SparknetDirectHandle` RoCEv2 `all_reduce` + 3-stream FP32 `WideResidual` + dual `RMSNorm` (`ABI v2`).
+"""Fused SM121 `SparknetDirectHandle` RoCEv2 `all_reduce` + 3-stream FP32 `WideResidual` + dual `RMSNorm` (`ABI v5`).
 
 Integrates Christopher Owen's capture-invariant `SparknetDirectHandle`
-(`dgx-spark-networking` v0.9.4+ patches `0001..0005`, Apache-2.0) and GB10 `24 MiB`
+(`christopherowen/dgx-spark-networking` v0.9.4+ patches `0001..0005` &
+`christopherowen/spark-ds41f`, Apache-2.0) and GB10 `24 MiB`
 Persisting-L2 `WideResidual` windowing into Mistral 5 Flash / NemoChonk:
 - Eliminates 92 separate RoCE `all_reduce` -> DRAM write -> `WideResidual` DRAM
   read round-trips per step (`0-ULP` rank-ordered `r = 0 .. world - 1` FP32 sum
@@ -18,6 +19,17 @@ Persisting-L2 `WideResidual` windowing into Mistral 5 Flash / NemoChonk:
   `FFN` `L2::evict_last` weight prefetch and `1.031 MiB` `P_streams[:16]` coexist),
   populates & pins `P_streams[:M]` on Block 0 (`update is None`), and runs all 92
   `update is not None` consumer launches in place (`streams_ptr == new_streams_ptr`).
+- Wave-13 Lane 13A (`ABI v5`, `VLLM_NEMOCHONK_AOT_LOCAL_WIDERESIDUAL=1` &
+  `VLLM_NEMOCHONK_FUSED_TRUNK_PROLOGUE=1`):
+  * Kernel 5A (`frwr_local_wideresidual_h5632_launch`, `__launch_bounds__(704, 1)`):
+    AoT `704`-thread local read-only (`HAS_UPDATE=false` + fused Block-0 `copy_and_pin`)
+    and in-place (`new_streams_out == streams_in`) `WideResidual` across `M = 1..4096+`
+    (reusing one `[M_shard, 3*5632]` FP32 buffer across all 52 SP-prefill layers:
+    `-4.25 GiB/chunk`, `-93` Triton launches/chunk).
+  * Kernel 5B (`trunk_roce_seed_wideresidual_h5632_launch`, `__launch_bounds__(704, 1)`):
+    2-kernel PDL Target Trunk prologue pairing `mtp_vocab_embed_doorbell_producer_kernel`
+    (`mask_bos_pos0=0`) with `trunk_roce_seed_wideresidual_h5632_consumer_kernel`
+    (`7+` Block-0 entry launches -> `2` AoT launches, `0` Triton).
 """
 
 from __future__ import annotations
@@ -88,6 +100,16 @@ def is_mtp_fused_roce_norm_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "off", "no", "")
 
 
+def is_aot_local_wideresidual_enabled() -> bool:
+    raw = os.environ.get("VLLM_NEMOCHONK_AOT_LOCAL_WIDERESIDUAL", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
+def is_fused_trunk_prologue_enabled() -> bool:
+    raw = os.environ.get("VLLM_NEMOCHONK_FUSED_TRUNK_PROLOGUE", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
 def l2_pin_streams_max_tokens() -> int:
     return max(0, int(os.environ.get("VLLM_NEMOCHONK_L2_PIN_STREAMS_MAX_M", "48")))
 
@@ -114,13 +136,13 @@ def reset_fused_roce_wr_lib_cache() -> None:
 
 
 def frwr_loaded_abi() -> int:
-    """Return loaded `libfused_roce_wideresidual.so` ABI version (`1`..`4`), or `0` if unloaded."""
+    """Return loaded `libfused_roce_wideresidual.so` ABI version (`1`..`5`), or `0` if unloaded."""
     load_fused_roce_wr_lib()
     return _FRWR_ABI_LOADED
 
 
 def load_fused_roce_wr_lib() -> ctypes.CDLL | None:
-    """Load `/opt/spark-nemochonk/libfused_roce_wideresidual.so` (`ABI v1`..`v4`) if present."""
+    """Load `/opt/spark-nemochonk/libfused_roce_wideresidual.so` (`ABI v1`..`v5`) if present."""
     global _FRWR_LIB, _FRWR_LIB_PATH_LOADED, _FRWR_ABI_LOADED
     path = fused_roce_lib_path()
     if _FRWR_LIB_PATH_LOADED == path:
@@ -135,7 +157,7 @@ def load_fused_roce_wr_lib() -> ctypes.CDLL | None:
         lib.frwr_abi_version.argtypes = []
         lib.frwr_abi_version.restype = ctypes.c_int
         abi = int(lib.frwr_abi_version())
-        if abi not in (1, 2, 3, 4):
+        if abi not in (1, 2, 3, 4, 5):
             logger.warning("[fused_roce_wideresidual] ABI mismatch in %s (got %d)", path, abi)
             return None
 
@@ -170,6 +192,20 @@ def load_fused_roce_wr_lib() -> ctypes.CDLL | None:
 
             lib.frwr_copy_and_pin_streams_f32_launch.argtypes = [vp, vp, ci64, ci64, vp]
             lib.frwr_copy_and_pin_streams_f32_launch.restype = ci
+
+            if hasattr(lib, "frwr_host_last_pin_base_ptr"):
+                lib.frwr_host_last_persisting_l2_bytes.argtypes = []
+                lib.frwr_host_last_persisting_l2_bytes.restype = csz
+                lib.frwr_host_reset_count.argtypes = []
+                lib.frwr_host_reset_count.restype = ci64
+                lib.frwr_host_last_pin_base_ptr.argtypes = []
+                lib.frwr_host_last_pin_base_ptr.restype = cu64
+                lib.frwr_host_last_pin_bytes.argtypes = []
+                lib.frwr_host_last_pin_bytes.restype = ci64
+                lib.frwr_host_cons_pin_count.argtypes = []
+                lib.frwr_host_cons_pin_count.restype = ci64
+                lib.frwr_host_copy_pin_count.argtypes = []
+                lib.frwr_host_copy_pin_count.restype = ci64
 
             lib.sparknet_direct_stage_doorbell_launch.argtypes = [
                 vp, cu64, ci64, ci64, ci64,
@@ -262,6 +298,37 @@ def load_fused_roce_wr_lib() -> ctypes.CDLL | None:
                 lib.frwr_sim_proxy_bytes_posted.restype = ci64
                 lib.frwr_sim_proxy_destroy.argtypes = [vp]
                 lib.frwr_sim_proxy_destroy.restype = None
+
+        if abi >= 5:
+            lib.frwr_local_wideresidual_h5632_launch.argtypes = [
+                vp, vp, vp, vp, vp, cf,
+                vp, vp, cf, ci,
+                vp, vp, cf, ci, ci,
+                vp, vp, vp,
+                ci, ci, vp, ci64,
+            ]
+            lib.frwr_local_wideresidual_h5632_launch.restype = ci
+
+            lib.trunk_roce_seed_wideresidual_h5632_consumer_launch.argtypes = [
+                vp, cu64, ci64, ci64, ci64, ci64, ci64,
+                ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci,
+                vp, vp, cf, ci,
+                vp, vp, cf, ci, ci,
+                vp, vp, vp,
+                ci, ci, vp, ci64,
+            ]
+            lib.trunk_roce_seed_wideresidual_h5632_consumer_launch.restype = ci
+
+            lib.trunk_roce_seed_wideresidual_h5632_launch.argtypes = [
+                vp, cu64, ci64, ci64, ci64, ci64, ci64,
+                ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci,
+                vp, ci, vp, ci64, ci64, ci64, ci64, ci64, ci64,
+                vp, vp, cf, ci,
+                vp, vp, cf, ci, ci,
+                vp, vp, vp,
+                ci, ci, vp, ci64,
+            ]
+            lib.trunk_roce_seed_wideresidual_h5632_launch.restype = ci
 
         _FRWR_LIB = lib
         _FRWR_ABI_LOADED = abi
@@ -378,6 +445,10 @@ def clear_pinned_streams_state() -> None:
     _PINNED_ACTIVE_PASS.clear()
     for k in _PINNED_STATS:
         _PINNED_STATS[k] = 0
+    for k in _LOCAL_WR_STATS:
+        _LOCAL_WR_STATS[k] = 0
+    for k in _TRUNK_PROLOGUE_STATS:
+        _TRUNK_PROLOGUE_STATS[k] = 0
 
 
 def get_pinned_streams_stats() -> dict[str, int]:
@@ -562,6 +633,320 @@ def resolve_inplace_pinned_streams(
     return (pinned_view, pinned_view, pin_bytes)
 
 
+_LOCAL_WR_STATS: dict[str, int] = {
+    "aot_local_read_only_launches": 0,
+    "aot_local_write_read_inplace_launches": 0,
+    "aot_local_write_read_outofplace_launches": 0,
+    "aot_local_write_only_launches": 0,
+}
+
+_TRUNK_PROLOGUE_STATS: dict[str, int] = {
+    "fused_2kernel_launches": 0,
+    "pinned_seed_launches": 0,
+    "dynamic_seed_launches": 0,
+    "fallback_launches": 0,
+}
+
+
+def clear_local_wideresidual_stats() -> None:
+    for k in _LOCAL_WR_STATS:
+        _LOCAL_WR_STATS[k] = 0
+
+
+def get_local_wideresidual_stats() -> dict[str, int]:
+    return dict(_LOCAL_WR_STATS)
+
+
+def clear_trunk_prologue_stats() -> None:
+    for k in _TRUNK_PROLOGUE_STATS:
+        _TRUNK_PROLOGUE_STATS[k] = 0
+
+
+def get_trunk_prologue_stats() -> dict[str, int]:
+    return dict(_TRUNK_PROLOGUE_STATS)
+
+
+def _empty_quant_placeholders(device: Any) -> tuple[Any, Any]:
+    q_dtype = getattr(torch, "float8_e4m3fn", torch.uint8)
+    return (
+        torch.empty((0,), dtype=q_dtype, device=device),
+        torch.empty((0,), dtype=torch.uint8, device=device),
+    )
+
+
+def _is_custom_non_vllm_fallback(fallback_op: Callable[..., Any] | None) -> bool:
+    if fallback_op is None:
+        return False
+    mod_name = str(getattr(fallback_op, "__module__", "") or "")
+    return not mod_name.startswith("vllm.")
+
+
+def launch_local_wideresidual_h5632(
+    streams: Any,
+    *,
+    update: Any = None,
+    extra_update: Any = None,
+    write_logit: Any = None,
+    retention_logit: Any = None,
+    max_forget: float = 0.0,
+    read_logit1: Any = None,
+    weight1: Any = None,
+    eps1: float = 1e-5,
+    store_normed1: bool = True,
+    read_logit2: Any = None,
+    weight2: Any = None,
+    eps2: float = 1e-5,
+    store_normed2: bool = False,
+    new_streams_out: Any = None,
+    inplace: bool = False,
+    pin_streams_bytes: int = 0,
+    allow_cpu_for_sim: bool = False,
+) -> tuple[Any, Any, Any] | None:
+    """Launch AoT `frwr_local_wideresidual_h5632_kernel` (`ABI v5`, `704` threads, `H = 5632`)."""
+    if not is_aot_local_wideresidual_enabled() or torch is None:
+        return None
+    if not isinstance(streams, torch.Tensor) or streams.ndim != 2:
+        return None
+    if streams.dtype != torch.float32 or not streams.is_contiguous():
+        return None
+    m, width = int(streams.shape[0]), int(streams.shape[1])
+    if m <= 0 or width != 3 * 5632:
+        return None
+    if allow_cpu_for_sim or _COMM_OVERRIDE_FOR_TESTS is not None:
+        allow_cpu_for_sim = True
+    if not (streams.is_cuda or (allow_cpu_for_sim and load_fused_roce_wr_lib() is not None)):
+        return None
+    import sys as _sys
+
+    envs_mod = _sys.modules.get("vllm.envs")
+    if envs_mod is not None and bool(getattr(envs_mod, "VLLM_BATCH_INVARIANT", False)):
+        return None
+
+    lib = load_fused_roce_wr_lib()
+    if lib is None or _FRWR_ABI_LOADED < 5:
+        return None
+
+    has_update = update is not None
+    if has_update:
+        if (
+            not isinstance(update, torch.Tensor)
+            or update.dtype != torch.bfloat16
+            or not update.is_contiguous()
+            or tuple(update.shape) != (m, 5632)
+            or not isinstance(write_logit, torch.Tensor)
+            or write_logit.dtype != torch.float32
+            or not write_logit.is_contiguous()
+            or tuple(write_logit.shape) != (3,)
+            or not isinstance(retention_logit, torch.Tensor)
+            or retention_logit.dtype != torch.float32
+            or not retention_logit.is_contiguous()
+            or tuple(retention_logit.shape) != (3,)
+        ):
+            return None
+        if extra_update is not None and (
+            not isinstance(extra_update, torch.Tensor)
+            or extra_update.dtype != torch.bfloat16
+            or not extra_update.is_contiguous()
+            or tuple(extra_update.shape) != (m, 5632)
+        ):
+            return None
+    elif extra_update is not None:
+        return None
+
+    do_read1 = bool(store_normed1)
+    if do_read1:
+        if (
+            not isinstance(read_logit1, torch.Tensor)
+            or read_logit1.dtype != torch.float32
+            or not read_logit1.is_contiguous()
+            or tuple(read_logit1.shape) != (3,)
+            or not isinstance(weight1, torch.Tensor)
+            or weight1.dtype != torch.bfloat16
+            or not weight1.is_contiguous()
+            or tuple(weight1.shape) != (5632,)
+        ):
+            return None
+
+    read2 = read_logit2 is not None
+    if read2:
+        if (
+            not isinstance(read_logit2, torch.Tensor)
+            or read_logit2.dtype != torch.float32
+            or not read_logit2.is_contiguous()
+            or tuple(read_logit2.shape) != (3,)
+            or not isinstance(weight2, torch.Tensor)
+            or weight2.dtype != torch.bfloat16
+            or not weight2.is_contiguous()
+            or tuple(weight2.shape) != (5632,)
+        ):
+            return None
+
+    dev = streams.device
+    if new_streams_out is not None:
+        eff_new_streams = new_streams_out
+        new_streams_ptr = ctypes.c_void_p(eff_new_streams.data_ptr())
+    elif inplace:
+        eff_new_streams = streams
+        new_streams_ptr = ctypes.c_void_p(streams.data_ptr()) if has_update else ctypes.c_void_p(0)
+    elif has_update:
+        eff_new_streams = torch.empty_like(streams, memory_format=torch.contiguous_format)
+        new_streams_ptr = ctypes.c_void_p(eff_new_streams.data_ptr())
+    else:
+        eff_new_streams = streams.new_empty((0,))
+        new_streams_ptr = ctypes.c_void_p(0)
+
+    out1 = (
+        torch.empty((m, 5632), dtype=torch.bfloat16, device=dev)
+        if do_read1
+        else torch.empty((0,), dtype=torch.bfloat16, device=dev)
+    )
+    do_store2 = bool(read2 and store_normed2)
+    out2 = (
+        torch.empty((m, 5632), dtype=torch.bfloat16, device=dev)
+        if do_store2
+        else torch.empty((0,), dtype=torch.bfloat16, device=dev)
+    )
+
+    enable_pdl = _pdl_flag_for_device(dev)
+    st = ctypes.c_void_p(_stream_ptr(dev))
+    rc = int(
+        lib.frwr_local_wideresidual_h5632_launch(
+            ctypes.c_void_p(streams.data_ptr()),
+            ctypes.c_void_p(update.data_ptr()) if has_update else ctypes.c_void_p(0),
+            ctypes.c_void_p(extra_update.data_ptr()) if extra_update is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(write_logit.data_ptr()) if has_update else ctypes.c_void_p(0),
+            ctypes.c_void_p(retention_logit.data_ptr()) if has_update else ctypes.c_void_p(0),
+            ctypes.c_float(float(max_forget) if has_update else 0.0),
+            ctypes.c_void_p(read_logit1.data_ptr()) if (do_read1 and read_logit1 is not None) else ctypes.c_void_p(0),
+            ctypes.c_void_p(weight1.data_ptr()) if (do_read1 and weight1 is not None) else ctypes.c_void_p(0),
+            ctypes.c_float(float(eps1) if do_read1 else 1e-5),
+            1 if do_read1 else 0,
+            ctypes.c_void_p(read_logit2.data_ptr()) if read2 else ctypes.c_void_p(0),
+            ctypes.c_void_p(weight2.data_ptr()) if read2 else ctypes.c_void_p(0),
+            ctypes.c_float(float(eps2) if read2 else 1e-5),
+            1 if read2 else 0,
+            1 if do_store2 else 0,
+            new_streams_ptr,
+            ctypes.c_void_p(out1.data_ptr()) if do_read1 else ctypes.c_void_p(0),
+            ctypes.c_void_p(out2.data_ptr()) if do_store2 else ctypes.c_void_p(0),
+            m,
+            enable_pdl,
+            st,
+            ctypes.c_int64(int(pin_streams_bytes)),
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"frwr_local_wideresidual_h5632_launch failed with CUDA error {rc}")
+
+    if not has_update:
+        _LOCAL_WR_STATS["aot_local_read_only_launches"] += 1
+    elif not do_read1 and not read2:
+        _LOCAL_WR_STATS["aot_local_write_only_launches"] += 1
+    elif int(eff_new_streams.data_ptr()) == int(streams.data_ptr()):
+        _LOCAL_WR_STATS["aot_local_write_read_inplace_launches"] += 1
+    else:
+        _LOCAL_WR_STATS["aot_local_write_read_outofplace_launches"] += 1
+    return (eff_new_streams, out1, out2)
+
+
+def _wide_read_uses_mxfp8_quant(read_spec: Any) -> bool:
+    linear = getattr(read_spec, "linear", None)
+    if linear is None:
+        return False
+    import sys as _sys
+
+    qa_mod = _sys.modules.get("vllm.model_executor.layers.fusion.quant_activation")
+    qu_mod = _sys.modules.get("vllm.model_executor.layers.quantization.utils.quant_utils")
+    if qa_mod is None or qu_mod is None:
+        return False
+    get_key = getattr(qa_mod, "get_input_quant_key", None)
+    mxfp8_key = getattr(qu_mod, "kMxfp8Dynamic", None)
+    if not callable(get_key) or mxfp8_key is None:
+        return False
+    with contextlib.suppress(Exception):
+        return get_key(linear) == mxfp8_key
+    return False
+
+
+def try_local_wideresidual_h5632(
+    streams: Any,
+    reads: tuple[Any, ...],
+    *,
+    connection: Any = None,
+    update: Any = None,
+    extra_update: Any = None,
+    inplace: bool = False,
+    pin_streams_bytes: int = 0,
+    allow_cpu_for_sim: bool = False,
+) -> tuple[Any, tuple[tuple[Any, Any], ...]] | None:
+    """High-level `WideRead` wrapper around `launch_local_wideresidual_h5632` (`len(reads) in {0, 1, 2}`)."""
+    if len(reads) > 2:
+        return None
+    for rd in reads:
+        if _wide_read_uses_mxfp8_quant(rd):
+            return None
+    if len(reads) == 0:
+        if connection is None or update is None:
+            return None
+        res = launch_local_wideresidual_h5632(
+            streams,
+            update=update,
+            extra_update=extra_update,
+            write_logit=connection.write_logit,
+            retention_logit=connection.retention_logit,
+            max_forget=float(connection.max_forget),
+            store_normed1=False,
+            inplace=inplace,
+            pin_streams_bytes=pin_streams_bytes,
+            allow_cpu_for_sim=allow_cpu_for_sim,
+        )
+        if res is None:
+            return None
+        return (res[0], ())
+
+    r0 = reads[0]
+    norm0 = r0.norm
+    eps0 = float(getattr(norm0, "variance_epsilon", getattr(norm0, "eps", 1e-5)))
+    if len(reads) == 2:
+        r1 = reads[1]
+        norm1 = r1.norm
+        rl2 = r1.readout.read_logit
+        w2 = norm1.weight
+        eps2 = float(getattr(norm1, "variance_epsilon", getattr(norm1, "eps", 1e-5)))
+        sn2 = True
+    else:
+        rl2 = None
+        w2 = None
+        eps2 = 1e-5
+        sn2 = False
+
+    res = launch_local_wideresidual_h5632(
+        streams,
+        update=update if connection is not None else None,
+        extra_update=extra_update if connection is not None else None,
+        write_logit=connection.write_logit if connection is not None else None,
+        retention_logit=connection.retention_logit if connection is not None else None,
+        max_forget=float(connection.max_forget) if connection is not None else 0.0,
+        read_logit1=r0.readout.read_logit,
+        weight1=norm0.weight,
+        eps1=eps0,
+        store_normed1=True,
+        read_logit2=rl2,
+        weight2=w2,
+        eps2=eps2,
+        store_normed2=sn2,
+        inplace=inplace,
+        pin_streams_bytes=pin_streams_bytes,
+        allow_cpu_for_sim=allow_cpu_for_sim,
+    )
+    if res is None:
+        return None
+    s_out, out1, out2 = res
+    if len(reads) == 2:
+        return (s_out, ((out1, out1), (out2, out2)))
+    return (s_out, ((out1, out1),))
+
+
 _IN_PINNED_FALLBACK = False
 
 
@@ -591,8 +976,154 @@ def try_pinned_wide_write_read_rms_norm(
     if _IN_PINNED_FALLBACK or torch is None or weight is None:
         return None
     hidden_size = int(weight.shape[0])
-    if not _can_pin_streams_tensor(streams, hidden_size, allow_cpu_for_sim=allow_cpu_for_sim):
+    read2 = read_logit2 is not None
+    can_pin = _can_pin_streams_tensor(
+        streams, hidden_size, allow_cpu_for_sim=allow_cpu_for_sim
+    )
+    want_aot_local = (
+        is_aot_local_wideresidual_enabled()
+        and hidden_size == 5632
+        and not quantize
+        and not (read2 and quantize2)
+        and not _is_custom_non_vllm_fallback(fallback_op)
+    )
+
+    if not can_pin:
+        if want_aot_local:
+            aot_unpinned = launch_local_wideresidual_h5632(
+                streams,
+                update=update,
+                extra_update=extra_update,
+                write_logit=write_logit,
+                retention_logit=retention_logit,
+                max_forget=max_forget,
+                read_logit1=read_logit,
+                weight1=weight,
+                eps1=eps,
+                store_normed1=store_normed,
+                read_logit2=read_logit2,
+                weight2=weight2,
+                eps2=eps2,
+                store_normed2=bool(read2 and store_normed2),
+                inplace=False,
+                pin_streams_bytes=0,
+                allow_cpu_for_sim=allow_cpu_for_sim,
+            )
+            if aot_unpinned is not None:
+                ns_u, out1_u, out2_u = aot_unpinned
+                eq_u, es_u = _empty_quant_placeholders(streams.device)
+                return (ns_u, out1_u, eq_u, es_u, out2_u, eq_u, es_u)
         return None
+
+    if want_aot_local:
+        if update is None:
+            ensure_persisting_l2_configured(streams.device)
+            m, width = int(streams.shape[0]), int(streams.shape[1])
+            arena = get_or_alloc_pinned_streams_arena(streams.device, width)
+            pinned_view = arena[:m]
+            pin_bytes = m * width * 4
+            aot_b0 = launch_local_wideresidual_h5632(
+                streams,
+                update=None,
+                read_logit1=read_logit,
+                weight1=weight,
+                eps1=eps,
+                store_normed1=store_normed,
+                read_logit2=read_logit2,
+                weight2=weight2,
+                eps2=eps2,
+                store_normed2=bool(read2 and store_normed2),
+                new_streams_out=pinned_view,
+                pin_streams_bytes=pin_bytes,
+                allow_cpu_for_sim=allow_cpu_for_sim,
+            )
+            if aot_b0 is not None:
+                _PINNED_ACTIVE_PASS[_device_key(streams.device)] = (
+                    int(streams.data_ptr()),
+                    m,
+                    width,
+                )
+                _PINNED_STATS["block0_pin_copies"] += 1
+                _mark_l2_prefetcher_persist_dirty(streams.device)
+                _, out1_b0, out2_b0 = aot_b0
+                eq_0, es_0 = _empty_quant_placeholders(streams.device)
+                return (
+                    streams.new_empty((0,)),
+                    out1_b0,
+                    eq_0,
+                    es_0,
+                    out2_b0,
+                    eq_0,
+                    es_0,
+                )
+        else:
+            resolved_aot = resolve_inplace_pinned_streams(
+                streams, hidden_size, allow_cpu_for_sim=allow_cpu_for_sim
+            )
+            if resolved_aot is not None:
+                in_v, out_v, pin_b = resolved_aot
+                aot_sub = launch_local_wideresidual_h5632(
+                    in_v,
+                    update=update,
+                    extra_update=extra_update,
+                    write_logit=write_logit,
+                    retention_logit=retention_logit,
+                    max_forget=max_forget,
+                    read_logit1=read_logit,
+                    weight1=weight,
+                    eps1=eps,
+                    store_normed1=store_normed,
+                    read_logit2=read_logit2,
+                    weight2=weight2,
+                    eps2=eps2,
+                    store_normed2=bool(read2 and store_normed2),
+                    new_streams_out=out_v,
+                    pin_streams_bytes=pin_b,
+                    allow_cpu_for_sim=allow_cpu_for_sim,
+                )
+                if aot_sub is not None:
+                    _, out1_s, out2_s = aot_sub
+                    eq_s, es_s = _empty_quant_placeholders(streams.device)
+                    return (out_v, out1_s, eq_s, es_s, out2_s, eq_s, es_s)
+                # Fallback path below consumes already-resolved `(in_v, out_v, pin_b)`:
+                if fallback_op is None:
+                    try:
+                        from vllm.models.mistral.mistral_large5.nvidia import (
+                            wide_residual as wr_mod,
+                        )
+
+                        fallback_op = getattr(
+                            wr_mod._fused_wide_write_read_rms_norm,
+                            "_spark_nemochonk_orig",
+                            wr_mod._fused_wide_write_read_rms_norm,
+                        )
+                    except ImportError:
+                        return None
+                _IN_PINNED_FALLBACK = True
+                try:
+                    fb_outs_a = fallback_op(
+                        in_v,
+                        update,
+                        extra_update,
+                        write_logit,
+                        retention_logit,
+                        max_forget,
+                        read_logit,
+                        weight,
+                        eps,
+                        store_normed,
+                        quantize,
+                        read_logit2,
+                        weight2,
+                        eps2,
+                        store_normed2,
+                        quantize2,
+                    )
+                finally:
+                    _IN_PINNED_FALLBACK = False
+                if int(fb_outs_a[0].data_ptr()) != int(out_v.data_ptr()):
+                    out_v.copy_(fb_outs_a[0])
+                return (out_v, *fb_outs_a[1:])
 
     if fallback_op is None:
         try:
@@ -1592,6 +2123,7 @@ def warmup_fused_roce_wideresidual(
         if l2_pin_streams_max_tokens() > 0:
             get_or_alloc_pinned_streams_arena(dev, hidden_size * num_streams)
     ensure_doorbell_custom_ops_registered()
+    ensure_trunk_prologue_custom_op_registered()
     logger.info(
         "Initialized fused SM121 SparkNet RoCE + 3-stream FP32 WideResidual + dual RMSNorm "
         "(abi=%d, world=%d, rank=%d, hidden=%d, streams=%d, ring4=%s, lanes=%d, pdl=%s, "
@@ -2539,6 +3071,469 @@ def install_mtp_fused_roce_norm_hook(root: Any = None) -> bool:
     return bool(ok_ops or tagged > 0)
 
 
+# ---------------------------------------------------------------------------
+# Wave 13 (`ABI v5`): 2-Kernel PDL Target Trunk Prologue
+# (`mtp_vocab_embed_doorbell_producer_kernel` + `trunk_roce_seed_wideresidual_h5632_consumer_kernel`)
+# ---------------------------------------------------------------------------
+
+_REGISTERED_TRUNK_MODELS: dict[int, Callable[[], Any]] = {}
+_TRUNK_PROLOGUE_CUSTOM_OP_REGISTERED = False
+
+
+def _extract_vocab_parallel_bounds_trunk(
+    embed_tokens: Any, num_rows: int
+) -> tuple[int, int, int, int, int]:
+    shard_idx = getattr(embed_tokens, "shard_indices", None)
+    if shard_idx is not None:
+        org_start = int(getattr(shard_idx, "org_vocab_start_index", 0))
+        org_end = int(getattr(shard_idx, "org_vocab_end_index", org_start + num_rows))
+        num_org_pad = int(getattr(shard_idx, "num_org_vocab_padding", 0))
+        add_start = int(getattr(shard_idx, "added_vocab_start_index", org_end))
+        add_end = int(getattr(shard_idx, "added_vocab_end_index", add_start))
+        return (org_start, org_end, num_org_pad, add_start, add_end)
+    v_start = int(getattr(embed_tokens, "vocab_start_index", 0))
+    v_end = int(getattr(embed_tokens, "vocab_end_index", v_start + num_rows))
+    return (v_start, v_end, 0, v_end, v_end)
+
+
+def try_fused_trunk_prologue(
+    input_ids: Any,
+    *,
+    embed_tokens: Any,
+    reads: tuple[Any, ...],
+    comm_override: Any = None,
+    allow_cpu_for_sim: bool = False,
+) -> tuple[Any, Any, Any] | None:
+    """Execute 2-kernel PDL Target Trunk Prologue (`ABI v5`), returning `(streams_out, norm1, norm2)` or `None`."""
+    if not is_fused_trunk_prologue_enabled() or torch is None:
+        return None
+    if not isinstance(input_ids, torch.Tensor) or input_ids.dtype not in (
+        torch.int32,
+        torch.int64,
+    ):
+        return None
+    if allow_cpu_for_sim or _COMM_OVERRIDE_FOR_TESTS is not None or comm_override is not None:
+        allow_cpu_for_sim = True
+    if not (input_ids.is_cuda or allow_cpu_for_sim):
+        return None
+    if len(reads) not in (1, 2):
+        return None
+    for rd in reads:
+        if _wide_read_uses_mxfp8_quant(rd):
+            return None
+
+    flat_ids = input_ids if input_ids.ndim == 1 else input_ids.reshape(-1)
+    m = int(flat_ids.numel())
+    if m <= 0 or m > fused_roce_max_tokens():
+        return None
+    if not flat_ids.is_contiguous():
+        flat_ids = flat_ids.contiguous()
+
+    embed_w = getattr(embed_tokens, "weight", embed_tokens)
+    if (
+        not isinstance(embed_w, torch.Tensor)
+        or embed_w.dtype != torch.bfloat16
+        or embed_w.ndim != 2
+        or int(embed_w.shape[1]) != 5632
+        or not embed_w.is_contiguous()
+    ):
+        return None
+    embed_rows = int(embed_w.shape[0])
+    if embed_rows <= 0:
+        return None
+    org_start, org_end, num_org_pad, add_start, add_end = (
+        _extract_vocab_parallel_bounds_trunk(embed_tokens, embed_rows)
+    )
+
+    r0 = reads[0]
+    rl1 = r0.readout.read_logit
+    w1 = r0.norm.weight
+    eps1 = float(getattr(r0.norm, "variance_epsilon", getattr(r0.norm, "eps", 1e-5)))
+    if (
+        not isinstance(rl1, torch.Tensor)
+        or rl1.dtype != torch.float32
+        or not rl1.is_contiguous()
+        or tuple(rl1.shape) != (3,)
+        or not isinstance(w1, torch.Tensor)
+        or w1.dtype != torch.bfloat16
+        or not w1.is_contiguous()
+        or tuple(w1.shape) != (5632,)
+    ):
+        return None
+
+    has_read2 = len(reads) == 2
+    rl2: Any = None
+    w2: Any = None
+    eps2 = 1e-5
+    if has_read2:
+        r1 = reads[1]
+        rl2 = r1.readout.read_logit
+        w2 = r1.norm.weight
+        eps2 = float(getattr(r1.norm, "variance_epsilon", getattr(r1.norm, "eps", 1e-5)))
+        if (
+            not isinstance(rl2, torch.Tensor)
+            or rl2.dtype != torch.float32
+            or not rl2.is_contiguous()
+            or tuple(rl2.shape) != (3,)
+            or not isinstance(w2, torch.Tensor)
+            or w2.dtype != torch.bfloat16
+            or not w2.is_contiguous()
+            or tuple(w2.shape) != (5632,)
+        ):
+            return None
+
+    lib = load_fused_roce_wr_lib()
+    if lib is None or _FRWR_ABI_LOADED < 5:
+        return None
+    comm = comm_override if comm_override is not None else _resolve_tp_sparknet_comm()
+    if comm is None:
+        return None
+    handle = comm.prepare_direct_op(m * 5632 * 2)
+    if handle is None:
+        return None
+
+    dev = embed_w.device
+    width = 3 * 5632
+    use_pinned = (
+        is_l2_pin_streams_enabled()
+        and 1 <= m <= l2_pin_streams_max_tokens()
+        and _is_pp_size_one()
+    )
+    if use_pinned:
+        ensure_persisting_l2_configured(dev)
+        arena = get_or_alloc_pinned_streams_arena(dev, width)
+        streams_out = arena[:m]
+        pin_bytes = m * width * 4
+    else:
+        streams_out = torch.empty((m, width), dtype=torch.float32, device=dev)
+        pin_bytes = 0
+
+    norm1 = torch.empty((m, 5632), dtype=torch.bfloat16, device=dev)
+    norm2 = (
+        torch.empty((m, 5632), dtype=torch.bfloat16, device=dev)
+        if has_read2
+        else torch.empty((0,), dtype=torch.bfloat16, device=dev)
+    )
+    ids_is_i64 = 1 if flat_ids.dtype == torch.int64 else 0
+    enable_pdl = _pdl_flag_for_device(dev)
+    st = ctypes.c_void_p(_stream_ptr(dev))
+
+    err = int(
+        lib.trunk_roce_seed_wideresidual_h5632_launch(
+            ctypes.c_void_p(handle.counters.data_ptr()),
+            ctypes.c_uint64(int(handle.region_base)),
+            ctypes.c_int64(int(handle.recv_off)),
+            ctypes.c_int64(int(handle.flag_off)),
+            ctypes.c_int64(int(handle.send_off)),
+            ctypes.c_int64(int(handle.ctrl_off)),
+            ctypes.c_int64(int(handle.slot_bytes)),
+            int(handle.stage_idx),
+            int(handle.tail_idx),
+            int(handle.rung_idx),
+            int(handle.arrival_idx),
+            int(handle.poller_idx),
+            int(handle.rank),
+            int(handle.world),
+            int(handle.single_lane_max_bytes),
+            1 if bool(handle.ring4) else 0,
+            int(handle.lanes),
+            int(handle.neighbor_lanes),
+            int(handle.slots),
+            int(handle.flag_stride),
+            ctypes.c_void_p(flat_ids.data_ptr()),
+            ids_is_i64,
+            ctypes.c_void_p(embed_w.data_ptr()),
+            ctypes.c_int64(embed_rows),
+            ctypes.c_int64(org_start),
+            ctypes.c_int64(org_end),
+            ctypes.c_int64(num_org_pad),
+            ctypes.c_int64(add_start),
+            ctypes.c_int64(add_end),
+            ctypes.c_void_p(rl1.data_ptr()),
+            ctypes.c_void_p(w1.data_ptr()),
+            ctypes.c_float(eps1),
+            1,
+            ctypes.c_void_p(rl2.data_ptr()) if has_read2 else ctypes.c_void_p(0),
+            ctypes.c_void_p(w2.data_ptr()) if has_read2 else ctypes.c_void_p(0),
+            ctypes.c_float(eps2 if has_read2 else 1e-5),
+            1 if has_read2 else 0,
+            1 if has_read2 else 0,
+            ctypes.c_void_p(streams_out.data_ptr()),
+            ctypes.c_void_p(norm1.data_ptr()),
+            ctypes.c_void_p(norm2.data_ptr()) if has_read2 else ctypes.c_void_p(0),
+            m,
+            enable_pdl,
+            st,
+            ctypes.c_int64(pin_bytes),
+        )
+    )
+    comm.finish_direct_op()
+    if err != 0:
+        fail_msg = None
+        fail_fn = getattr(comm, "failure", None)
+        if callable(fail_fn):
+            with contextlib.suppress(Exception):
+                fail_msg = fail_fn()
+        raise RuntimeError(
+            fail_msg or f"trunk_roce_seed_wideresidual_h5632_launch failed with CUDA error {err}"
+        )
+
+    if use_pinned:
+        _PINNED_ACTIVE_PASS[_device_key(dev)] = None
+        _PINNED_STATS["block0_pin_copies"] += 1
+        _mark_l2_prefetcher_persist_dirty(dev)
+        _TRUNK_PROLOGUE_STATS["pinned_seed_launches"] += 1
+    else:
+        _TRUNK_PROLOGUE_STATS["dynamic_seed_launches"] += 1
+    _TRUNK_PROLOGUE_STATS["fused_2kernel_launches"] += 1
+    return (streams_out, norm1, norm2)
+
+
+def can_use_fused_trunk_prologue(
+    model: Any,
+    input_ids: Any,
+    *,
+    allow_cpu_for_sim: bool = False,
+) -> bool:
+    """Dynamo-safe (`0` imports, `0` SymInt branches) static eligibility check for `trunk_fused_prologue_op`."""
+    if not is_fused_trunk_prologue_enabled() or torch is None:
+        return False
+    if not isinstance(input_ids, torch.Tensor) or input_ids.dtype not in (
+        torch.int32,
+        torch.int64,
+    ):
+        return False
+    if not (input_ids.is_cuda or allow_cpu_for_sim or _COMM_OVERRIDE_FOR_TESTS is not None):
+        return False
+    if not bool(getattr(model, "fuse_wide_ar", False)):
+        return False
+    if not bool(getattr(model, "residual_in_fp32", False)):
+        return False
+    if int(getattr(model, "num_residual_streams", 0)) != 3:
+        return False
+    if getattr(model, "sp_residual", None) is not None:
+        return False
+
+    import sys as _sys
+
+    envs_mod = _sys.modules.get("vllm.envs")
+    if envs_mod is not None and bool(getattr(envs_mod, "VLLM_BATCH_INVARIANT", False)):
+        return False
+
+    layers = getattr(model, "layers", None)
+    start_layer = int(getattr(model, "start_layer", 0))
+    end_layer = int(getattr(model, "end_layer", len(layers) if layers is not None else 0))
+    if layers is None or end_layer <= start_layer:
+        return False
+
+    embed_tokens = getattr(model, "embed_tokens", None)
+    embed_w = getattr(embed_tokens, "weight", None)
+    if (
+        not isinstance(embed_w, torch.Tensor)
+        or embed_w.dtype != torch.bfloat16
+        or embed_w.ndim != 2
+        or int(embed_w.shape[1]) != 5632
+        or not embed_w.is_contiguous()
+    ):
+        return False
+
+    reads = layers[start_layer].input_reads()
+    if not isinstance(reads, tuple) or len(reads) not in (1, 2):
+        return False
+    for rd in reads:
+        if _wide_read_uses_mxfp8_quant(rd):
+            return False
+        nw = getattr(getattr(rd, "norm", None), "weight", None)
+        rl = getattr(getattr(rd, "readout", None), "read_logit", None)
+        if (
+            not isinstance(nw, torch.Tensor)
+            or nw.dtype != torch.bfloat16
+            or tuple(nw.shape) != (5632,)
+            or not nw.is_contiguous()
+            or not isinstance(rl, torch.Tensor)
+            or rl.dtype != torch.float32
+            or tuple(rl.shape) != (3,)
+            or not rl.is_contiguous()
+        ):
+            return False
+
+    if _FRWR_ABI_LOADED < 5 and (load_fused_roce_wr_lib() is None or _FRWR_ABI_LOADED < 5):
+        return False
+    comm = _resolve_tp_sparknet_comm()
+    return comm is not None and comm.direct_handle() is not None
+
+
+def register_trunk_prologue_model(model: Any) -> int:
+    import weakref as _weakref
+
+    mid = id(model)
+    try:
+        _REGISTERED_TRUNK_MODELS[mid] = _weakref.ref(model)
+    except TypeError:
+        _REGISTERED_TRUNK_MODELS[mid] = lambda _m=model: _m
+    return mid
+
+
+def _apply_registered_trunk_prologue_impl(
+    input_ids: Any,
+    model_id: int,
+    has_read2: bool,
+) -> tuple[Any, Any, Any]:
+    ref = _REGISTERED_TRUNK_MODELS.get(int(model_id))
+    model = ref() if ref is not None else None
+    if model is None:
+        raise RuntimeError(f"unregistered trunk model id {model_id}")
+
+    start_layer = int(getattr(model, "start_layer", 0))
+    reads = model.layers[start_layer].input_reads()
+    fused = try_fused_trunk_prologue(
+        input_ids,
+        embed_tokens=model.embed_tokens,
+        reads=reads,
+        allow_cpu_for_sim=not input_ids.is_cuda,
+    )
+    if fused is not None:
+        return fused
+
+    # Clean shape-compatible fallback for `m == 0` or `m > fused_roce_max_tokens()` (e.g. startup compile warmup):
+    flat_ids = input_ids if input_ids.ndim == 1 else input_ids.reshape(-1)
+    m = int(flat_ids.numel())
+    dev = model.embed_tokens.weight.device
+    if m == 0:
+        return (
+            torch.empty((0, 16896), dtype=torch.float32, device=dev),
+            torch.empty((0, 5632), dtype=torch.bfloat16, device=dev),
+            torch.empty((0, 5632) if has_read2 else (0,), dtype=torch.bfloat16, device=dev),
+        )
+
+    _TRUNK_PROLOGUE_STATS["fallback_launches"] += 1
+    hidden_states = model.embed_input_ids(flat_ids).float()
+    streams_out = hidden_states.repeat(1, 3)
+    local_res = try_local_wideresidual_h5632(
+        streams_out,
+        reads,
+        inplace=False,
+        allow_cpu_for_sim=not streams_out.is_cuda,
+    )
+    if local_res is not None:
+        _, r_tuple = local_res
+        norm1 = r_tuple[0][1]
+        norm2 = (
+            r_tuple[1][1]
+            if has_read2
+            else torch.empty((0,), dtype=torch.bfloat16, device=dev)
+        )
+        return (streams_out, norm1, norm2)
+
+    norm1 = reads[0].readout.read_normed(streams_out, reads[0].norm)
+    norm2 = (
+        reads[1].readout.read_normed(streams_out, reads[1].norm)
+        if has_read2
+        else torch.empty((0,), dtype=torch.bfloat16, device=dev)
+    )
+    return (streams_out, norm1, norm2)
+
+
+def _apply_registered_trunk_prologue_fake(
+    input_ids: Any,
+    model_id: int,
+    has_read2: bool,
+) -> tuple[Any, Any, Any]:
+    del model_id
+    m = input_ids.reshape(-1).shape[0]
+    streams = input_ids.new_empty((m, 16896), dtype=torch.float32)
+    norm1 = input_ids.new_empty((m, 5632), dtype=torch.bfloat16)
+    norm2 = input_ids.new_empty(
+        (m, 5632) if has_read2 else (0,), dtype=torch.bfloat16
+    )
+    return (streams, norm1, norm2)
+
+
+if torch is not None and hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
+
+    @torch.library.custom_op(
+        "spark_nemochonk::nemochonk_trunk_fused_prologue", mutates_args=()
+    )
+    def _sn_trunk_fused_prologue_op(
+        input_ids: torch.Tensor,
+        model_id: int,
+        has_read2: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _apply_registered_trunk_prologue_impl(input_ids, model_id, has_read2)
+
+    @_sn_trunk_fused_prologue_op.register_fake
+    def _sn_trunk_fused_prologue_fake(
+        input_ids: torch.Tensor,
+        model_id: int,
+        has_read2: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _apply_registered_trunk_prologue_fake(input_ids, model_id, has_read2)
+
+else:  # pragma: no cover
+    _sn_trunk_fused_prologue_op = None
+
+
+def ensure_trunk_prologue_custom_op_registered() -> bool:
+    """Idempotently register `torch.ops.vllm.nemochonk_trunk_fused_prologue`."""
+    global _TRUNK_PROLOGUE_CUSTOM_OP_REGISTERED
+    if _TRUNK_PROLOGUE_CUSTOM_OP_REGISTERED:
+        return True
+    if torch is None:
+        return False
+    load_fused_roce_wr_lib()
+    try:
+        from vllm.utils.torch_utils import direct_register_custom_op
+    except ImportError:
+        _TRUNK_PROLOGUE_CUSTOM_OP_REGISTERED = True
+        return _sn_trunk_fused_prologue_op is not None
+
+    if not hasattr(getattr(torch.ops, "vllm", None), "nemochonk_trunk_fused_prologue"):
+        direct_register_custom_op(
+            op_name="nemochonk_trunk_fused_prologue",
+            op_func=_apply_registered_trunk_prologue_impl,
+            fake_impl=_apply_registered_trunk_prologue_fake,
+        )
+    _TRUNK_PROLOGUE_CUSTOM_OP_REGISTERED = True
+    return True
+
+
+def trunk_fused_prologue_op(
+    model: Any,
+    input_ids: Any,
+) -> tuple[Any, tuple[tuple[Any, Any], ...]]:
+    """Opaque custom-op entrypoint for `MistralLarge5Model` 2-kernel PDL Target Trunk Prologue (`ABI v5`)."""
+    if not _TRUNK_PROLOGUE_CUSTOM_OP_REGISTERED:
+        ensure_trunk_prologue_custom_op_registered()
+    mid = getattr(model, "_nemochonk_trunk_prologue_id", None)
+    if mid is None or int(mid) not in _REGISTERED_TRUNK_MODELS:
+        mid = register_trunk_prologue_model(model)
+        model._nemochonk_trunk_prologue_id = mid
+
+    start_layer = int(getattr(model, "start_layer", 0))
+    reads = model.layers[start_layer].input_reads()
+    has_read2 = len(reads) == 2
+
+    vllm_ns = getattr(torch.ops, "vllm", None) if torch is not None else None
+    if vllm_ns is not None and hasattr(vllm_ns, "nemochonk_trunk_fused_prologue"):
+        streams_out, norm1, norm2 = vllm_ns.nemochonk_trunk_fused_prologue(
+            input_ids, int(mid), has_read2
+        )
+    elif _sn_trunk_fused_prologue_op is not None:
+        streams_out, norm1, norm2 = (
+            torch.ops.spark_nemochonk.nemochonk_trunk_fused_prologue(
+                input_ids, int(mid), has_read2
+            )
+        )
+    else:
+        streams_out, norm1, norm2 = _apply_registered_trunk_prologue_impl(
+            input_ids, int(mid), has_read2
+        )
+
+    if has_read2:
+        return (streams_out, ((norm1, norm1), (norm2, norm2)))
+    return (streams_out, ((norm1, norm1),))
+
+
 _HOOK_INSTALLED = False
 
 
@@ -2547,6 +3542,7 @@ def install_fused_roce_wideresidual_hook() -> bool:
     global _HOOK_INSTALLED
     ensure_doorbell_custom_ops_registered()
     ensure_mtp_roce_norm_custom_ops_registered()
+    ensure_trunk_prologue_custom_op_registered()
     if _HOOK_INSTALLED:
         return True
     try:
@@ -2914,39 +3910,140 @@ def reference_rmsnorm_1024_butterfly_bf16(
     return norm_u16, res_u16
 
 
+def reference_local_wideresidual_h5632(
+    streams_f32: np.ndarray,
+    read_logit1_f32: np.ndarray,
+    weight1_bf16_u16: np.ndarray,
+    eps1: float,
+    *,
+    update_bf16_u16: np.ndarray | None = None,
+    extra_update_bf16_u16: np.ndarray | None = None,
+    write_logit_f32: np.ndarray | None = None,
+    retention_logit_f32: np.ndarray | None = None,
+    max_forget: float = 0.0,
+    read_logit2_f32: np.ndarray | None = None,
+    weight2_bf16_u16: np.ndarray | None = None,
+    eps2: float = 1e-5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Exact IEEE-754 `0-ULP` reference for local `frwr_local_wideresidual_h5632_kernel` (`HAS_UPDATE` true/false)."""
+    import math as _math
+
+    m, width = streams_f32.shape
+    h = width // 3
+    assert h == 5632 and width == 3 * h
+
+    old_s = np.ascontiguousarray(streams_f32, dtype=np.float32).reshape(m, 3, h)
+    if update_bf16_u16 is not None:
+        assert write_logit_f32 is not None and retention_logit_f32 is not None
+        upd = _bf16_u16_to_f32(update_bf16_u16)
+        if extra_update_bf16_u16 is not None:
+            upd = (upd + _bf16_u16_to_f32(extra_update_bf16_u16)).astype(np.float32)
+        wl = np.asarray(write_logit_f32, dtype=np.float32)
+        rl = np.asarray(retention_logit_f32, dtype=np.float32)
+        sig_w = (1.0 / (1.0 + np.exp(-wl.astype(np.float64)))).astype(np.float32)
+        write_f = (sig_w * np.float32(2.0)).astype(np.float32)
+        sig_ret = (1.0 / (1.0 + np.exp(rl.astype(np.float64)))).astype(np.float32)
+        ret_f = np.array(
+            [_math.fma(float(sig_ret[s]), float(-np.float32(max_forget)), 1.0) for s in range(3)],
+            dtype=np.float32,
+        )
+        cur_s = np.empty_like(old_s)
+        for s in range(3):
+            retained = (old_s[:, s, :] * ret_f[s]).astype(np.float32)
+            cur_s[:, s, :] = np.fromiter(
+                (_math.fma(float(u), float(write_f[s]), float(rt)) for u, rt in zip(upd.flat, retained.flat)),
+                dtype=np.float32,
+                count=m * h,
+            ).reshape(m, h)
+    else:
+        cur_s = old_s.copy()
+
+    rd1 = np.asarray(read_logit1_f32, dtype=np.float32)
+    read1_f = (1.0 / (1.0 + np.exp(-rd1.astype(np.float64)))).astype(np.float32)
+    mix1 = np.zeros((m, h), dtype=np.float32)
+    has_read2 = read_logit2_f32 is not None and weight2_bf16_u16 is not None
+    read2_f = (
+        (1.0 / (1.0 + np.exp(-np.asarray(read_logit2_f32, dtype=np.float64)))).astype(np.float32)
+        if has_read2
+        else None
+    )
+    mix2 = np.zeros((m, h), dtype=np.float32) if has_read2 else None
+
+    for s in range(3):
+        ns = cur_s[:, s, :]
+        mix1 = np.fromiter(
+            (_math.fma(float(read1_f[s]), float(x), float(acc_m)) for x, acc_m in zip(ns.flat, mix1.flat)),
+            dtype=np.float32,
+            count=m * h,
+        ).reshape(m, h)
+        if has_read2 and read2_f is not None and mix2 is not None:
+            mix2 = np.fromiter(
+                (_math.fma(float(read2_f[s]), float(x), float(acc_m)) for x, acc_m in zip(ns.flat, mix2.flat)),
+                dtype=np.float32,
+                count=m * h,
+            ).reshape(m, h)
+
+    x1_f32 = _bf16_u16_to_f32(_f32_to_bf16_u16_rne(mix1))
+    sum1 = _tree_sum_rmsnorm_x2(x1_f32)
+    var1 = (sum1 / np.float32(h)).astype(np.float32)
+    inv1 = (np.float32(1.0) / np.sqrt((var1 + np.float32(eps1)).astype(np.float32))).astype(np.float32)
+    g1_f32 = _bf16_u16_to_f32(weight1_bf16_u16)[None, :]
+    norm1_u16 = _f32_to_bf16_u16_rne(((x1_f32 * inv1[:, None]).astype(np.float32) * g1_f32).astype(np.float32))
+
+    norm2_u16: np.ndarray | None = None
+    if has_read2 and mix2 is not None and weight2_bf16_u16 is not None:
+        x2_f32 = _bf16_u16_to_f32(_f32_to_bf16_u16_rne(mix2))
+        sum2 = _tree_sum_rmsnorm_x2(x2_f32)
+        var2 = (sum2 / np.float32(h)).astype(np.float32)
+        inv2 = (np.float32(1.0) / np.sqrt((var2 + np.float32(eps2)).astype(np.float32))).astype(np.float32)
+        g2_f32 = _bf16_u16_to_f32(weight2_bf16_u16)[None, :]
+        norm2_u16 = _f32_to_bf16_u16_rne(((x2_f32 * inv2[:, None]).astype(np.float32) * g2_f32).astype(np.float32))
+
+    return cur_s.reshape(m, 3 * h), norm1_u16, norm2_u16
+
+
 __all__ = [
     "abort_bf12_fused_roce_doorbell_op",
     "begin_bf12_fused_roce_doorbell_op",
     "bf12_fused_roce_doorbell_max_m",
+    "can_use_fused_trunk_prologue",
     "can_use_sparknet_direct_doorbell",
     "clear_bf12_roce_doorbell_state",
     "clear_doorbell_stats",
+    "clear_local_wideresidual_stats",
     "clear_pinned_streams_state",
+    "clear_trunk_prologue_stats",
     "commit_bf12_fused_roce_doorbell_op",
     "configure_mtp_model_roce_norm_exits",
     "ensure_doorbell_custom_ops_registered",
     "ensure_mtp_roce_norm_custom_ops_registered",
     "ensure_persisting_l2_configured",
+    "ensure_trunk_prologue_custom_op_registered",
     "frwr_loaded_abi",
     "fused_roce_lib_path",
     "fused_roce_max_tokens",
     "get_bf12_roce_doorbell_stats",
     "get_doorbell_stats",
+    "get_local_wideresidual_stats",
     "get_or_alloc_pinned_streams_arena",
     "get_pinned_streams_stats",
+    "get_trunk_prologue_stats",
     "has_pending_bf12_roce_doorbell",
     "install_fused_roce_wideresidual_hook",
     "install_mtp_fused_roce_norm_hook",
+    "is_aot_local_wideresidual_enabled",
     "is_bf12_fused_roce_doorbell_enabled",
     "is_fused_roce_pdl_enabled",
     "is_fused_roce_wideresidual_active",
     "is_fused_roce_wideresidual_enabled",
+    "is_fused_trunk_prologue_enabled",
     "is_l2_pin_streams_enabled",
     "is_moe_doorbell_first_enabled",
     "is_mtp_fused_roce_norm_enabled",
     "l2_persist_limit_bytes",
     "l2_persist_limit_mb",
     "l2_pin_streams_max_tokens",
+    "launch_local_wideresidual_h5632",
     "launch_sparknet_direct_column_alltoall_0ulp",
     "launch_sparknet_direct_reduce_scatter_0ulp",
     "launch_sparknet_direct_stage_doorbell",
@@ -2954,10 +4051,12 @@ __all__ = [
     "load_fused_roce_wr_lib",
     "mtp_roce_rmsnorm_op",
     "prepare_pinned_streams_for_read_only",
+    "reference_local_wideresidual_h5632",
     "reference_rank_ordered_bf16_allreduce",
     "reference_rmsnorm_1024_butterfly_bf16",
     "reference_unfused_roce_wideresidual",
     "register_mtp_roce_norm_module",
+    "register_trunk_prologue_model",
     "reset_fused_roce_wr_lib_cache",
     "reset_persisting_l2_stream_policy",
     "resolve_inplace_pinned_streams",
@@ -2965,8 +4064,11 @@ __all__ = [
     "roce_doorbell_end_op",
     "run_high_priority_roce_overlap",
     "set_test_sparknet_comm_override",
+    "trunk_fused_prologue_op",
     "try_fused_roce_add_rmsnorm_h5632",
     "try_fused_roce_wide_write_read_rms_norm",
+    "try_fused_trunk_prologue",
+    "try_local_wideresidual_h5632",
     "try_pinned_wide_write_read_rms_norm",
     "warmup_fused_roce_wideresidual",
 ]
