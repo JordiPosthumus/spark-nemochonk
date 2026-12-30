@@ -177,6 +177,30 @@ __device__ __forceinline__ float roce_ld_global_coherent_f32(const float* src) {
 #endif
 }
 
+__device__ __forceinline__ int32_t roce_ld_global_coherent_i32(const int32_t* src) {
+#ifdef __CUDA_ARCH__
+    uint32_t v;
+    asm volatile("ld.global.b32 %0, [%1];" : "=r"(v) : "l"(src) : "memory");
+    return static_cast<int32_t>(v);
+#else
+    int32_t v;
+    std::memcpy(&v, src, sizeof(int32_t));
+    return v;
+#endif
+}
+
+__device__ __forceinline__ int64_t roce_ld_global_coherent_i64(const int64_t* src) {
+#ifdef __CUDA_ARCH__
+    uint64_t v;
+    asm volatile("ld.global.b64 %0, [%1];" : "=l"(v) : "l"(src) : "memory");
+    return static_cast<int64_t>(v);
+#else
+    int64_t v;
+    std::memcpy(&v, src, sizeof(int64_t));
+    return v;
+#endif
+}
+
 __device__ __forceinline__ float4 roce_ld_global_coherent_f32x4(const float* src) {
 #ifdef __CUDA_ARCH__
     if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
@@ -1290,6 +1314,514 @@ void fused_roce_wideresidual_general_consumer_kernel(
     pdl_trigger();
 }
 
+// ---------------------------------------------------------------------------
+// Wave 10 (`ABI v3`):
+// - Track 10A-2: `fused_roce_add_rmsnorm_h5632_consumer_kernel` (`grid = M`, `704` threads =
+//   `22` warps, `0-ULP` match to 1024-thread 32-warp butterfly RMSNorm / fused_add_rms_norm).
+// - Track 10B-1: `mtp_vocab_embed_doorbell_producer_kernel` (`grid = M`, `256` threads) +
+//   `mtp_roce_enorm_hnorm_eagle_shard_consumer_kernel` (`grid = M`, `704` threads, computing
+//   `norm_h` BEFORE `pdl_wait()` during RDMA flight, `positions[m] == 0` BOS masking,
+//   `0-ULP` `inputs_embeds` reduction + `norm_e`, and direct `[M, shard_size]` `eagle_out` write).
+// ---------------------------------------------------------------------------
+
+template <bool HAS_RESIDUAL_IN, bool STORE_RESIDUAL_OUT>
+__global__ __launch_bounds__(704, 1)
+void fused_roce_add_rmsnorm_h5632_consumer_kernel(
+    int32_t* counters,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int poller_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    uint32_t nbytes,
+    const uint8_t* residual_in_bytes,
+    uint8_t* residual_out_bytes,
+    const uint8_t* weight_bytes,
+    float eps,
+    uint8_t* norm_out_bytes
+) {
+    constexpr int kHidden = 5632;
+    constexpr int kWarps = 22;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int token = static_cast<int>(blockIdx.x);
+    const int64_t col = static_cast<int64_t>(tid) * 8ll;
+    const int64_t row_pack_byte_off = (static_cast<int64_t>(token) * kHidden + col) * 2ll;
+
+    __shared__ uint32_t s_leader[1];
+    __shared__ float sm_wsum[kWarps];
+    __shared__ float sm_inv_rms[1];
+
+    // Preload `gamma` and `residual_in` BEFORE `pdl_wait()` during RDMA flight:
+    const roce_pack g_pack = roce_ld_global_pack(weight_bytes + col * 2ll);
+    roce_pack res_in_pack = {{0u, 0u, 0u, 0u}};
+    if constexpr (HAS_RESIDUAL_IN) {
+        res_in_pack = roce_ld_global_pack(residual_in_bytes + row_pack_byte_off);
+    }
+
+    pdl_wait();
+    const uint32_t seq = roce_ld_relaxed_gpu_u32(&counters[0]) + 1u;
+    const int64_t slot = static_cast<int64_t>(seq & 1u);
+    uint8_t* region = roce_ptr(region_base);
+
+    roce_wait_peers_anygrid_rt(
+        tid,
+        s_leader,
+        &counters[poller_idx],
+        static_cast<uint32_t>(gridDim.x),
+        region + flag_off,
+        seq,
+        region + ctrl_off,
+        &counters[rung_idx],
+        &counters[arrival_idx],
+        nbytes,
+        world,
+        rank,
+        lanes,
+        neighbor_lanes,
+        ring4,
+        single_lane_max_bytes,
+        slots,
+        flag_stride
+    );
+
+    float red_f32[8];
+    roce_reduce_pack_bf16_rt(
+        region + send_off + slot * slot_bytes,
+        region + recv_off + slot * slot_bytes,
+        static_cast<int64_t>(slots) * slot_bytes,
+        rank,
+        world,
+        row_pack_byte_off,
+        red_f32
+    );
+
+    float x_f32[8];
+    if constexpr (HAS_RESIDUAL_IN) {
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            float rlo, rhi;
+            roce_unpack_bf16x2(res_in_pack.w[w], rlo, rhi);
+            x_f32[2 * w]     = round_f32_to_bf16_f32(__fadd_rn(red_f32[2 * w], rlo));
+            x_f32[2 * w + 1] = round_f32_to_bf16_f32(__fadd_rn(red_f32[2 * w + 1], rhi));
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            x_f32[i] = red_f32[i];
+        }
+    }
+
+    if constexpr (STORE_RESIDUAL_OUT) {
+        roce_pack res_out_pack;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            res_out_pack.w[w] = roce_pack_f32x2_to_bf16x2(x_f32[2 * w], x_f32[2 * w + 1]);
+        }
+        roce_st_global_pack(residual_out_bytes + row_pack_byte_off, res_out_pack);
+    }
+
+    float tsum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        tsum = __fadd_rn(tsum, __fmul_rn(x_f32[i], x_f32[i]));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        tsum = __fadd_rn(tsum, __shfl_down_sync(~0u, tsum, off));
+    }
+    if (lane == 0) {
+        sm_wsum[warp] = tsum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        roce_tail_anygrid_rt(&counters[tail_idx], static_cast<uint32_t>(gridDim.x), &counters[0], seq);
+    }
+
+    if (warp == 0) {
+        float b = (lane < kWarps) ? sm_wsum[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            b = __fadd_rn(b, __shfl_down_sync(~0u, b, off));
+        }
+        if (lane == 0) {
+            const float var = __fdiv_rn(b, static_cast<float>(kHidden));
+            sm_inv_rms[0] = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(var, eps)));
+        }
+    }
+    __syncthreads();
+
+    const float inv_rms = sm_inv_rms[0];
+    roce_pack out_pack;
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        float glo, ghi;
+        roce_unpack_bf16x2(g_pack.w[w], glo, ghi);
+        const float y0 = __fmul_rn(__fmul_rn(x_f32[2 * w], inv_rms), glo);
+        const float y1 = __fmul_rn(__fmul_rn(x_f32[2 * w + 1], inv_rms), ghi);
+        out_pack.w[w] = roce_pack_f32x2_to_bf16x2(y0, y1);
+    }
+    roce_st_global_pack(norm_out_bytes + row_pack_byte_off, out_pack);
+    pdl_trigger();
+}
+
+__device__ __forceinline__ int64_t roce_read_idx_elem(const void* ptr, int is_i64, int idx) {
+    if (is_i64 != 0) {
+        return roce_ld_global_coherent_i64(static_cast<const int64_t*>(ptr) + idx);
+    }
+    return static_cast<int64_t>(roce_ld_global_coherent_i32(static_cast<const int32_t*>(ptr) + idx));
+}
+
+__device__ __forceinline__ int64_t resolve_vocab_parallel_local_row(
+    int64_t tok_id,
+    int64_t embed_num_rows,
+    int64_t org_vocab_start,
+    int64_t org_vocab_end,
+    int64_t num_org_vocab_padding,
+    int64_t added_vocab_start,
+    int64_t added_vocab_end
+) {
+    int64_t local_row = -1ll;
+    if (tok_id >= org_vocab_start && tok_id < org_vocab_end) {
+        local_row = tok_id - org_vocab_start;
+    } else if (tok_id >= added_vocab_start && tok_id < added_vocab_end) {
+        const int64_t org_shard_rows = (org_vocab_end - org_vocab_start) + num_org_vocab_padding;
+        local_row = (tok_id - added_vocab_start) + org_shard_rows;
+    }
+    if (local_row < 0ll || local_row >= embed_num_rows) {
+        return -1ll;
+    }
+    return local_row;
+}
+
+__global__ __launch_bounds__(256, 4)
+void mtp_vocab_embed_doorbell_producer_kernel(
+    int32_t* counters,
+    uint64_t region_base,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int stage_idx,
+    int rung_idx,
+    int single_lane_max_bytes,
+    const void* input_ids_ptr,
+    int ids_is_i64,
+    const void* positions_ptr,
+    int pos_is_i64,
+    int mask_bos_pos0,
+    const uint8_t* embed_weight_bytes,
+    int64_t embed_num_rows,
+    int64_t org_vocab_start,
+    int64_t org_vocab_end,
+    int64_t num_org_vocab_padding,
+    int64_t added_vocab_start,
+    int64_t added_vocab_end,
+    int H,
+    uint32_t nbytes
+) {
+    pdl_wait();
+    const uint32_t seq = roce_ld_relaxed_gpu_u32(&counters[0]) + 1u;
+    const int64_t slot = static_cast<int64_t>(seq & 1u);
+    uint8_t* region = roce_ptr(region_base);
+    uint8_t* send_base = region + send_off + slot * slot_bytes;
+
+    const int token = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int row_packs = H >> 3;
+    uint8_t* dst_row = send_base + static_cast<int64_t>(token) * static_cast<int64_t>(H) * 2ll;
+
+    bool bos_masked = false;
+    if (mask_bos_pos0 != 0 && positions_ptr != nullptr) {
+        bos_masked = (roce_read_idx_elem(positions_ptr, pos_is_i64, token) == 0ll);
+    }
+
+    int64_t local_row = -1ll;
+    if (!bos_masked) {
+        const int64_t tok_id = roce_read_idx_elem(input_ids_ptr, ids_is_i64, token);
+        local_row = resolve_vocab_parallel_local_row(
+            tok_id,
+            embed_num_rows,
+            org_vocab_start,
+            org_vocab_end,
+            num_org_vocab_padding,
+            added_vocab_start,
+            added_vocab_end
+        );
+    }
+
+    const roce_pack zero_pack = {{0u, 0u, 0u, 0u}};
+    if (local_row >= 0ll) {
+        const uint8_t* src_row =
+            embed_weight_bytes + local_row * static_cast<int64_t>(H) * 2ll;
+        for (int p = tid; p < row_packs; p += 256) {
+            const int64_t byte_off = static_cast<int64_t>(p) * 16ll;
+            roce_st_global_pack(dst_row + byte_off, roce_ld_global_pack(src_row + byte_off));
+        }
+    } else {
+        for (int p = tid; p < row_packs; p += 256) {
+            const int64_t byte_off = static_cast<int64_t>(p) * 16ll;
+            roce_st_global_pack(dst_row + byte_off, zero_pack);
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        roce_doorbell_anygrid_rt(
+            &counters[stage_idx],
+            static_cast<uint32_t>(gridDim.x),
+            region + ctrl_off,
+            nbytes,
+            seq,
+            single_lane_max_bytes,
+            &counters[rung_idx]
+        );
+    }
+    pdl_trigger();
+}
+
+template <bool HAS_ENORM, bool HAS_HNORM>
+__global__ __launch_bounds__(704, 1)
+void mtp_roce_enorm_hnorm_eagle_shard_consumer_kernel(
+    int32_t* counters,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int poller_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    uint32_t nbytes,
+    const void* positions_ptr,
+    int pos_is_i64,
+    int mask_bos_pos0,
+    const uint8_t* hidden_bytes,
+    const uint8_t* enorm_weight_bytes,
+    float eps_e,
+    const uint8_t* hnorm_weight_bytes,
+    float eps_h,
+    uint8_t* eagle_out_bytes,
+    int tp_rank,
+    int shard_size
+) {
+    constexpr int kHidden = 5632;
+    constexpr int kWarps = 22;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int token = static_cast<int>(blockIdx.x);
+    const int col = tid * 8;
+    const int64_t col64 = static_cast<int64_t>(col);
+    const int64_t row_pack_byte_off = (static_cast<int64_t>(token) * kHidden + col64) * 2ll;
+
+    __shared__ uint32_t s_leader[1];
+    __shared__ float sm_wsum[kWarps];
+    __shared__ float sm_inv_rms[1];
+
+    // 1. Compute `norm_h(hidden_states[token])` BEFORE `pdl_wait()` while RDMA is in flight!
+    roce_pack h_pack = roce_ld_global_pack(hidden_bytes + row_pack_byte_off);
+    roce_pack ge_pack = {{0u, 0u, 0u, 0u}};
+    if constexpr (HAS_ENORM) {
+        ge_pack = roce_ld_global_pack(enorm_weight_bytes + col64 * 2ll);
+    }
+    bool bos_masked = false;
+    if (mask_bos_pos0 != 0 && positions_ptr != nullptr) {
+        bos_masked = (roce_read_idx_elem(positions_ptr, pos_is_i64, token) == 0ll);
+    }
+
+    roce_pack norm_h_pack = h_pack;
+    if constexpr (HAS_HNORM) {
+        const roce_pack gh_pack = roce_ld_global_pack(hnorm_weight_bytes + col64 * 2ll);
+        float h_f32[8];
+        float tsum_h = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            roce_unpack_bf16x2(h_pack.w[w], h_f32[2 * w], h_f32[2 * w + 1]);
+            tsum_h = __fadd_rn(tsum_h, __fmul_rn(h_f32[2 * w], h_f32[2 * w]));
+            tsum_h = __fadd_rn(tsum_h, __fmul_rn(h_f32[2 * w + 1], h_f32[2 * w + 1]));
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            tsum_h = __fadd_rn(tsum_h, __shfl_down_sync(~0u, tsum_h, off));
+        }
+        if (lane == 0) {
+            sm_wsum[warp] = tsum_h;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float bh = (lane < kWarps) ? sm_wsum[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                bh = __fadd_rn(bh, __shfl_down_sync(~0u, bh, off));
+            }
+            if (lane == 0) {
+                const float var_h = __fdiv_rn(bh, static_cast<float>(kHidden));
+                sm_inv_rms[0] = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(var_h, eps_h)));
+            }
+        }
+        __syncthreads();
+        const float inv_h = sm_inv_rms[0];
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            float glo, ghi;
+            roce_unpack_bf16x2(gh_pack.w[w], glo, ghi);
+            const float y0 = __fmul_rn(__fmul_rn(h_f32[2 * w], inv_h), glo);
+            const float y1 = __fmul_rn(__fmul_rn(h_f32[2 * w + 1], inv_h), ghi);
+            norm_h_pack.w[w] = roce_pack_f32x2_to_bf16x2(y0, y1);
+        }
+    }
+
+    // 2. Wait for RDMA peer embeddings, reduce `inputs_embeds` in 0-ULP rank order, and compute `norm_e`:
+    pdl_wait();
+    const uint32_t seq = roce_ld_relaxed_gpu_u32(&counters[0]) + 1u;
+    const int64_t slot = static_cast<int64_t>(seq & 1u);
+    uint8_t* region = roce_ptr(region_base);
+
+    roce_wait_peers_anygrid_rt(
+        tid,
+        s_leader,
+        &counters[poller_idx],
+        static_cast<uint32_t>(gridDim.x),
+        region + flag_off,
+        seq,
+        region + ctrl_off,
+        &counters[rung_idx],
+        &counters[arrival_idx],
+        nbytes,
+        world,
+        rank,
+        lanes,
+        neighbor_lanes,
+        ring4,
+        single_lane_max_bytes,
+        slots,
+        flag_stride
+    );
+
+    const roce_pack zero_pack = {{0u, 0u, 0u, 0u}};
+    roce_pack norm_e_pack = zero_pack;
+    if constexpr (HAS_ENORM) {
+        float e_f32[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (!bos_masked) {
+            roce_reduce_pack_bf16_rt(
+                region + send_off + slot * slot_bytes,
+                region + recv_off + slot * slot_bytes,
+                static_cast<int64_t>(slots) * slot_bytes,
+                rank,
+                world,
+                row_pack_byte_off,
+                e_f32
+            );
+        }
+        float tsum_e = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            tsum_e = __fadd_rn(tsum_e, __fmul_rn(e_f32[i], e_f32[i]));
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            tsum_e = __fadd_rn(tsum_e, __shfl_down_sync(~0u, tsum_e, off));
+        }
+        if (lane == 0) {
+            sm_wsum[warp] = tsum_e;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            roce_tail_anygrid_rt(&counters[tail_idx], static_cast<uint32_t>(gridDim.x), &counters[0], seq);
+        }
+        if (warp == 0) {
+            float be = (lane < kWarps) ? sm_wsum[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                be = __fadd_rn(be, __shfl_down_sync(~0u, be, off));
+            }
+            if (lane == 0) {
+                const float var_e = __fdiv_rn(be, static_cast<float>(kHidden));
+                sm_inv_rms[0] = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(var_e, eps_e)));
+            }
+        }
+        __syncthreads();
+        if (!bos_masked) {
+            const float inv_e = sm_inv_rms[0];
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                float glo, ghi;
+                roce_unpack_bf16x2(ge_pack.w[w], glo, ghi);
+                const float y0 = __fmul_rn(__fmul_rn(e_f32[2 * w], inv_e), glo);
+                const float y1 = __fmul_rn(__fmul_rn(e_f32[2 * w + 1], inv_e), ghi);
+                norm_e_pack.w[w] = roce_pack_f32x2_to_bf16x2(y0, y1);
+            }
+        }
+    } else {
+        if (!bos_masked) {
+            norm_e_pack = roce_reduce_pack_bf16_packed_rt(
+                region + send_off + slot * slot_bytes,
+                region + recv_off + slot * slot_bytes,
+                static_cast<int64_t>(slots) * slot_bytes,
+                rank,
+                world,
+                row_pack_byte_off
+            );
+        }
+        __syncthreads();
+        if (tid == 0) {
+            roce_tail_anygrid_rt(&counters[tail_idx], static_cast<uint32_t>(gridDim.x), &counters[0], seq);
+        }
+    }
+
+    // 3. Write rank-specific `[M_d, shard_size]` (`[M_d, 3840]` on TP=3) `eagle_out` slice directly:
+    const int rank_start = tp_rank * shard_size;
+    const int rank_end = rank_start + shard_size;
+    constexpr int kRawTotal = 2 * kHidden;  // 11264
+    uint8_t* dst_row =
+        eagle_out_bytes + static_cast<int64_t>(token) * static_cast<int64_t>(shard_size) * 2ll;
+
+    if (col >= rank_start && col < rank_end) {
+        const int dst_col = col - rank_start;
+        roce_st_global_pack(dst_row + static_cast<int64_t>(dst_col) * 2ll, norm_e_pack);
+    }
+    const int h_global_col = kHidden + col;
+    if (h_global_col >= rank_start && h_global_col < rank_end) {
+        const int dst_col = h_global_col - rank_start;
+        roce_st_global_pack(dst_row + static_cast<int64_t>(dst_col) * 2ll, norm_h_pack);
+    }
+    if (rank_end > kRawTotal) {
+        const int pad_start_global = (rank_start > kRawTotal) ? rank_start : kRawTotal;
+        const int pad_packs = (rank_end - pad_start_global) >> 3;
+        const int pad_dst_col0 = pad_start_global - rank_start;
+        for (int p = tid; p < pad_packs; p += 704) {
+            const int dst_col = pad_dst_col0 + p * 8;
+            roce_st_global_pack(dst_row + static_cast<int64_t>(dst_col) * 2ll, zero_pack);
+        }
+    }
+    pdl_trigger();
+}
+
 static std::atomic<uint64_t> s_roce_carveout_mask{0ULL};
 static std::atomic<size_t> s_max_apw_bytes[64];
 
@@ -1340,6 +1872,51 @@ inline size_t ensure_frwr_device_setup() {
                 cudaFuncAttributePreferredSharedMemoryCarveout,
                 100
             );
+            (void)cudaFuncSetAttribute(
+                fused_roce_add_rmsnorm_h5632_consumer_kernel<false, false>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaFuncSetAttribute(
+                fused_roce_add_rmsnorm_h5632_consumer_kernel<false, true>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaFuncSetAttribute(
+                fused_roce_add_rmsnorm_h5632_consumer_kernel<true, false>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaFuncSetAttribute(
+                fused_roce_add_rmsnorm_h5632_consumer_kernel<true, true>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaFuncSetAttribute(
+                mtp_vocab_embed_doorbell_producer_kernel,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaFuncSetAttribute(
+                mtp_roce_enorm_hnorm_eagle_shard_consumer_kernel<false, false>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaFuncSetAttribute(
+                mtp_roce_enorm_hnorm_eagle_shard_consumer_kernel<true, true>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaFuncSetAttribute(
+                mtp_roce_enorm_hnorm_eagle_shard_consumer_kernel<true, false>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaFuncSetAttribute(
+                mtp_roce_enorm_hnorm_eagle_shard_consumer_kernel<false, true>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
             cudaDeviceProp prop{};
             if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
                 s_max_apw_bytes[dev].store(
@@ -1359,7 +1936,7 @@ inline size_t ensure_frwr_device_setup() {
 }  // namespace
 
 extern "C" int frwr_abi_version() {
-    return 2;
+    return 3;
 }
 
 extern "C" int frwr_configure_persisting_l2(size_t target_bytes) {
@@ -1948,7 +2525,613 @@ extern "C" int fused_roce_wideresidual_launch(
     );
 }
 
-#else  // !__CUDACC__: Exact Bit-Accurate C++17 Multi-CTA Host Simulator (`ABI v2`)
+extern "C" int fused_roce_wideresidual_consumer_only_launch(
+    void* counters_ptr,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int poller_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    const void* streams_f32,
+    const void* extra_update_bf16,
+    const void* write_logit_f32,
+    const void* retention_logit_f32,
+    float max_forget,
+    const void* read_logit1_f32,
+    const void* weight1_bf16,
+    float eps1,
+    int store_normed1,
+    const void* read_logit2_f32,
+    const void* weight2_bf16,
+    float eps2,
+    int read2,
+    int store_normed2,
+    void* new_streams_f32,
+    void* norm_out1_bf16,
+    void* norm_out2_bf16,
+    int M,
+    int H,
+    int enable_pdl,
+    void* stream,
+    int64_t pin_streams_bytes
+) {
+    if (
+        counters_ptr == nullptr
+        || streams_f32 == nullptr
+        || write_logit_f32 == nullptr
+        || retention_logit_f32 == nullptr
+        || read_logit1_f32 == nullptr
+        || weight1_bf16 == nullptr
+        || new_streams_f32 == nullptr
+        || M <= 0
+        || H <= 0
+        || (H & 7) != 0
+        || H > 8192
+        || world <= 1
+        || world > 8
+    ) {
+        return -2;
+    }
+    const int size_packs = (M * H) >> 3;
+    const uint32_t nbytes = static_cast<uint32_t>(size_packs) * 16u;
+    if (slot_bytes <= 0 || static_cast<int64_t>(nbytes) > slot_bytes) {
+        return -2;
+    }
+    const size_t max_apw = ensure_frwr_device_setup();
+
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    cudaLaunchAttribute attr_pdl = {};
+    attr_pdl.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr_pdl.val.programmaticStreamSerializationAllowed = 1;
+
+    cudaLaunchAttribute cons_attrs[2] = {};
+    unsigned int num_cons_attrs = 0u;
+    if (enable_pdl != 0) {
+        cons_attrs[num_cons_attrs] = attr_pdl;
+        ++num_cons_attrs;
+    }
+    if (pin_streams_bytes > 0 && new_streams_f32 != nullptr && max_apw > 0) {
+        const size_t win_bytes = std::min<size_t>(
+            static_cast<size_t>(pin_streams_bytes),
+            max_apw
+        );
+        if (win_bytes > 0) {
+            cudaLaunchAttribute& attr_apw = cons_attrs[num_cons_attrs];
+            attr_apw.id = cudaLaunchAttributeAccessPolicyWindow;
+            attr_apw.val.accessPolicyWindow.base_ptr = new_streams_f32;
+            attr_apw.val.accessPolicyWindow.num_bytes = win_bytes;
+            attr_apw.val.accessPolicyWindow.hitRatio = 1.0f;
+            attr_apw.val.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+            attr_apw.val.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+            ++num_cons_attrs;
+        }
+    }
+
+    cudaLaunchConfig_t cfg_cons = {};
+    cfg_cons.gridDim = dim3(static_cast<unsigned int>(M), 1u, 1u);
+    cfg_cons.blockDim = dim3(H == 5632 ? 704u : 256u, 1u, 1u);
+    cfg_cons.dynamicSmemBytes = 0;
+    cfg_cons.stream = st;
+    cfg_cons.attrs = (num_cons_attrs > 0u) ? cons_attrs : nullptr;
+    cfg_cons.numAttrs = num_cons_attrs;
+
+    const bool has_extra = (extra_update_bf16 != nullptr);
+    const bool has_read2 = (read2 != 0 && read_logit2_f32 != nullptr && weight2_bf16 != nullptr);
+    cudaError_t err = cudaSuccess;
+
+    if (H == 5632) {
+        auto launch_h5632 = [&](auto kfn) {
+            return cudaLaunchKernelEx(
+                &cfg_cons,
+                kfn,
+                static_cast<int32_t*>(counters_ptr),
+                region_base,
+                recv_off,
+                flag_off,
+                send_off,
+                ctrl_off,
+                slot_bytes,
+                tail_idx,
+                rung_idx,
+                arrival_idx,
+                poller_idx,
+                rank,
+                world,
+                single_lane_max_bytes,
+                ring4,
+                lanes,
+                neighbor_lanes,
+                slots,
+                flag_stride,
+                nbytes,
+                static_cast<const float*>(streams_f32),
+                static_cast<const uint8_t*>(extra_update_bf16),
+                static_cast<const float*>(write_logit_f32),
+                static_cast<const float*>(retention_logit_f32),
+                max_forget,
+                static_cast<const float*>(read_logit1_f32),
+                static_cast<const uint8_t*>(weight1_bf16),
+                eps1,
+                store_normed1,
+                static_cast<const float*>(read_logit2_f32),
+                static_cast<const uint8_t*>(weight2_bf16),
+                eps2,
+                store_normed2,
+                static_cast<float*>(new_streams_f32),
+                static_cast<uint8_t*>(norm_out1_bf16),
+                static_cast<uint8_t*>(norm_out2_bf16)
+            );
+        };
+        if (!has_extra && !has_read2) {
+            err = launch_h5632(fused_roce_wideresidual_h5632_consumer_kernel<false, false>);
+        } else if (has_extra && !has_read2) {
+            err = launch_h5632(fused_roce_wideresidual_h5632_consumer_kernel<true, false>);
+        } else if (!has_extra && has_read2) {
+            err = launch_h5632(fused_roce_wideresidual_h5632_consumer_kernel<false, true>);
+        } else {
+            err = launch_h5632(fused_roce_wideresidual_h5632_consumer_kernel<true, true>);
+        }
+    } else {
+        err = cudaLaunchKernelEx(
+            &cfg_cons,
+            fused_roce_wideresidual_general_consumer_kernel,
+            static_cast<int32_t*>(counters_ptr),
+            region_base,
+            recv_off,
+            flag_off,
+            send_off,
+            ctrl_off,
+            slot_bytes,
+            tail_idx,
+            rung_idx,
+            arrival_idx,
+            poller_idx,
+            rank,
+            world,
+            single_lane_max_bytes,
+            ring4,
+            lanes,
+            neighbor_lanes,
+            slots,
+            flag_stride,
+            nbytes,
+            static_cast<const float*>(streams_f32),
+            static_cast<const uint8_t*>(extra_update_bf16),
+            static_cast<const float*>(write_logit_f32),
+            static_cast<const float*>(retention_logit_f32),
+            max_forget,
+            static_cast<const float*>(read_logit1_f32),
+            static_cast<const uint8_t*>(weight1_bf16),
+            eps1,
+            store_normed1,
+            static_cast<const float*>(read_logit2_f32),
+            static_cast<const uint8_t*>(weight2_bf16),
+            eps2,
+            has_read2 ? 1 : 0,
+            store_normed2,
+            static_cast<float*>(new_streams_f32),
+            static_cast<uint8_t*>(norm_out1_bf16),
+            static_cast<uint8_t*>(norm_out2_bf16),
+            H
+        );
+    }
+    return static_cast<int>(err);
+}
+
+extern "C" int fused_roce_add_rmsnorm_h5632_consumer_launch(
+    void* counters_ptr,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int poller_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    const void* residual_in_bf16,
+    void* residual_out_bf16,
+    const void* weight_bf16,
+    float eps,
+    void* norm_out_bf16,
+    int M,
+    int enable_pdl,
+    void* stream
+) {
+    constexpr int kHidden = 5632;
+    if (
+        counters_ptr == nullptr
+        || weight_bf16 == nullptr
+        || norm_out_bf16 == nullptr
+        || M <= 0
+        || world <= 1
+        || world > 8
+    ) {
+        return -2;
+    }
+    const int64_t nbytes64 = static_cast<int64_t>(M) * kHidden * 2ll;
+    if (slot_bytes <= 0 || nbytes64 > slot_bytes || nbytes64 > 0x7FFFFFFFll) {
+        return -2;
+    }
+    (void)ensure_frwr_device_setup();
+
+    cudaLaunchAttribute attr_pdl = {};
+    attr_pdl.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr_pdl.val.programmaticStreamSerializationAllowed = 1;
+
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(static_cast<unsigned int>(M), 1u, 1u);
+    cfg.blockDim = dim3(704u, 1u, 1u);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = static_cast<cudaStream_t>(stream);
+    if (enable_pdl != 0) {
+        cfg.attrs = &attr_pdl;
+        cfg.numAttrs = 1u;
+    }
+
+    const uint32_t nbytes = static_cast<uint32_t>(nbytes64);
+    const bool has_res_in = (residual_in_bf16 != nullptr);
+    const bool store_res_out = (residual_out_bf16 != nullptr);
+    auto launch_fn = [&](auto kfn) {
+        return cudaLaunchKernelEx(
+            &cfg,
+            kfn,
+            static_cast<int32_t*>(counters_ptr),
+            region_base,
+            recv_off,
+            flag_off,
+            send_off,
+            ctrl_off,
+            slot_bytes,
+            tail_idx,
+            rung_idx,
+            arrival_idx,
+            poller_idx,
+            rank,
+            world,
+            single_lane_max_bytes,
+            ring4,
+            lanes,
+            neighbor_lanes,
+            slots,
+            flag_stride,
+            nbytes,
+            static_cast<const uint8_t*>(residual_in_bf16),
+            static_cast<uint8_t*>(residual_out_bf16),
+            static_cast<const uint8_t*>(weight_bf16),
+            eps,
+            static_cast<uint8_t*>(norm_out_bf16)
+        );
+    };
+
+    cudaError_t err = cudaSuccess;
+    if (!has_res_in && !store_res_out) {
+        err = launch_fn(fused_roce_add_rmsnorm_h5632_consumer_kernel<false, false>);
+    } else if (!has_res_in && store_res_out) {
+        err = launch_fn(fused_roce_add_rmsnorm_h5632_consumer_kernel<false, true>);
+    } else if (has_res_in && !store_res_out) {
+        err = launch_fn(fused_roce_add_rmsnorm_h5632_consumer_kernel<true, false>);
+    } else {
+        err = launch_fn(fused_roce_add_rmsnorm_h5632_consumer_kernel<true, true>);
+    }
+    return static_cast<int>(err);
+}
+
+extern "C" int fused_roce_add_rmsnorm_h5632_launch(
+    void* counters_ptr,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int stage_idx,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int poller_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    const void* update_bf16,
+    const void* residual_in_bf16,
+    void* residual_out_bf16,
+    const void* weight_bf16,
+    float eps,
+    void* norm_out_bf16,
+    int M,
+    int enable_pdl,
+    void* stream
+) {
+    constexpr int kHidden = 5632;
+    if (update_bf16 == nullptr || M <= 0) {
+        return -2;
+    }
+    const int rc = sparknet_direct_stage_doorbell_launch(
+        counters_ptr,
+        region_base,
+        send_off,
+        ctrl_off,
+        slot_bytes,
+        stage_idx,
+        rung_idx,
+        single_lane_max_bytes,
+        update_bf16,
+        static_cast<int64_t>(M) * kHidden,
+        enable_pdl,
+        stream
+    );
+    if (rc != 0) {
+        return rc;
+    }
+    return fused_roce_add_rmsnorm_h5632_consumer_launch(
+        counters_ptr,
+        region_base,
+        recv_off,
+        flag_off,
+        send_off,
+        ctrl_off,
+        slot_bytes,
+        tail_idx,
+        rung_idx,
+        arrival_idx,
+        poller_idx,
+        rank,
+        world,
+        single_lane_max_bytes,
+        ring4,
+        lanes,
+        neighbor_lanes,
+        slots,
+        flag_stride,
+        residual_in_bf16,
+        residual_out_bf16,
+        weight_bf16,
+        eps,
+        norm_out_bf16,
+        M,
+        enable_pdl,
+        stream
+    );
+}
+
+extern "C" int mtp_vocab_embed_doorbell_producer_launch(
+    void* counters_ptr,
+    uint64_t region_base,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int stage_idx,
+    int rung_idx,
+    int single_lane_max_bytes,
+    const void* input_ids,
+    int ids_is_i64,
+    const void* positions,
+    int pos_is_i64,
+    int mask_bos_pos0,
+    const void* embed_weight_bf16,
+    int64_t embed_num_rows,
+    int64_t org_vocab_start,
+    int64_t org_vocab_end,
+    int64_t num_org_vocab_padding,
+    int64_t added_vocab_start,
+    int64_t added_vocab_end,
+    int M,
+    int H,
+    int enable_pdl,
+    void* stream
+) {
+    if (
+        counters_ptr == nullptr
+        || input_ids == nullptr
+        || embed_weight_bf16 == nullptr
+        || embed_num_rows <= 0
+        || M <= 0
+        || H <= 0
+        || (H & 7) != 0
+    ) {
+        return -2;
+    }
+    const int64_t nbytes64 = static_cast<int64_t>(M) * static_cast<int64_t>(H) * 2ll;
+    if (slot_bytes <= 0 || nbytes64 > slot_bytes || nbytes64 > 0x7FFFFFFFll) {
+        return -2;
+    }
+    (void)ensure_frwr_device_setup();
+
+    cudaLaunchAttribute attr_pdl = {};
+    attr_pdl.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr_pdl.val.programmaticStreamSerializationAllowed = 1;
+
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(static_cast<unsigned int>(M), 1u, 1u);
+    cfg.blockDim = dim3(256u, 1u, 1u);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = static_cast<cudaStream_t>(stream);
+    if (enable_pdl != 0) {
+        cfg.attrs = &attr_pdl;
+        cfg.numAttrs = 1u;
+    }
+
+    cudaError_t err = cudaLaunchKernelEx(
+        &cfg,
+        mtp_vocab_embed_doorbell_producer_kernel,
+        static_cast<int32_t*>(counters_ptr),
+        region_base,
+        send_off,
+        ctrl_off,
+        slot_bytes,
+        stage_idx,
+        rung_idx,
+        single_lane_max_bytes,
+        input_ids,
+        ids_is_i64,
+        positions,
+        pos_is_i64,
+        mask_bos_pos0,
+        static_cast<const uint8_t*>(embed_weight_bf16),
+        embed_num_rows,
+        org_vocab_start,
+        org_vocab_end,
+        num_org_vocab_padding,
+        added_vocab_start,
+        added_vocab_end,
+        H,
+        static_cast<uint32_t>(nbytes64)
+    );
+    return static_cast<int>(err);
+}
+
+extern "C" int mtp_roce_enorm_hnorm_eagle_shard_consumer_launch(
+    void* counters_ptr,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int poller_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    const void* positions,
+    int pos_is_i64,
+    int mask_bos_pos0,
+    const void* hidden_states_bf16,
+    const void* enorm_weight_bf16,
+    float eps_e,
+    const void* hnorm_weight_bf16,
+    float eps_h,
+    void* eagle_out_bf16,
+    int M,
+    int tp_rank,
+    int shard_size,
+    int enable_pdl,
+    void* stream
+) {
+    constexpr int kHidden = 5632;
+    if (
+        counters_ptr == nullptr
+        || hidden_states_bf16 == nullptr
+        || eagle_out_bf16 == nullptr
+        || M <= 0
+        || tp_rank < 0
+        || shard_size <= 0
+        || (shard_size & 7) != 0
+        || world <= 1
+        || world > 8
+    ) {
+        return -2;
+    }
+    const int64_t nbytes64 = static_cast<int64_t>(M) * kHidden * 2ll;
+    if (slot_bytes <= 0 || nbytes64 > slot_bytes || nbytes64 > 0x7FFFFFFFll) {
+        return -2;
+    }
+    (void)ensure_frwr_device_setup();
+
+    cudaLaunchAttribute attr_pdl = {};
+    attr_pdl.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr_pdl.val.programmaticStreamSerializationAllowed = 1;
+
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(static_cast<unsigned int>(M), 1u, 1u);
+    cfg.blockDim = dim3(704u, 1u, 1u);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = static_cast<cudaStream_t>(stream);
+    if (enable_pdl != 0) {
+        cfg.attrs = &attr_pdl;
+        cfg.numAttrs = 1u;
+    }
+
+    const uint32_t nbytes = static_cast<uint32_t>(nbytes64);
+    const bool has_enorm = (enorm_weight_bf16 != nullptr);
+    const bool has_hnorm = (hnorm_weight_bf16 != nullptr);
+    auto launch_fn = [&](auto kfn) {
+        return cudaLaunchKernelEx(
+            &cfg,
+            kfn,
+            static_cast<int32_t*>(counters_ptr),
+            region_base,
+            recv_off,
+            flag_off,
+            send_off,
+            ctrl_off,
+            slot_bytes,
+            tail_idx,
+            rung_idx,
+            arrival_idx,
+            poller_idx,
+            rank,
+            world,
+            single_lane_max_bytes,
+            ring4,
+            lanes,
+            neighbor_lanes,
+            slots,
+            flag_stride,
+            nbytes,
+            positions,
+            pos_is_i64,
+            mask_bos_pos0,
+            static_cast<const uint8_t*>(hidden_states_bf16),
+            static_cast<const uint8_t*>(enorm_weight_bf16),
+            eps_e,
+            static_cast<const uint8_t*>(hnorm_weight_bf16),
+            eps_h,
+            static_cast<uint8_t*>(eagle_out_bf16),
+            tp_rank,
+            shard_size
+        );
+    };
+
+    cudaError_t err = cudaSuccess;
+    if (has_enorm && has_hnorm) {
+        err = launch_fn(mtp_roce_enorm_hnorm_eagle_shard_consumer_kernel<true, true>);
+    } else if (!has_enorm && !has_hnorm) {
+        err = launch_fn(mtp_roce_enorm_hnorm_eagle_shard_consumer_kernel<false, false>);
+    } else if (has_enorm && !has_hnorm) {
+        err = launch_fn(mtp_roce_enorm_hnorm_eagle_shard_consumer_kernel<true, false>);
+    } else {
+        err = launch_fn(mtp_roce_enorm_hnorm_eagle_shard_consumer_kernel<false, true>);
+    }
+    return static_cast<int>(err);
+}
+
+#else  // !__CUDACC__: Exact Bit-Accurate C++17 Multi-CTA Host Simulator (`ABI v3`)
 
 namespace {
 
@@ -2155,10 +3338,68 @@ inline roce_pack host_reduce_pack_bf16_packed(
     return out_p;
 }
 
+inline float host_butterfly_rmsnorm_h5632_sum_sq(const float* rx_5632) {
+    float tsum[22][32] = {};
+    for (int w = 0; w < 22; ++w) {
+        for (int l = 0; l < 32; ++l) {
+            const int base = (w * 32 + l) * 8;
+            float acc = 0.0f;
+            for (int i = 0; i < 8; ++i) {
+                acc = acc + (rx_5632[base + i] * rx_5632[base + i]);
+            }
+            tsum[w][l] = acc;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            for (int l = 0; l < off; ++l) {
+                tsum[w][l] = tsum[w][l] + tsum[w][l + off];
+            }
+        }
+    }
+    float wsum[32] = {};
+    for (int w = 0; w < 22; ++w) {
+        wsum[w] = tsum[w][0];
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        for (int l = 0; l < off; ++l) {
+            wsum[l] = wsum[l] + wsum[l + off];
+        }
+    }
+    return wsum[0];
+}
+
+inline int64_t host_read_idx_elem(const void* ptr, int is_i64, int idx) {
+    if (is_i64 != 0) {
+        return static_cast<const int64_t*>(ptr)[idx];
+    }
+    return static_cast<int64_t>(static_cast<const int32_t*>(ptr)[idx]);
+}
+
+inline int64_t host_resolve_vocab_parallel_local_row(
+    int64_t tok_id,
+    int64_t embed_num_rows,
+    int64_t org_vocab_start,
+    int64_t org_vocab_end,
+    int64_t num_org_vocab_padding,
+    int64_t added_vocab_start,
+    int64_t added_vocab_end
+) {
+    int64_t local_row = -1ll;
+    if (tok_id >= org_vocab_start && tok_id < org_vocab_end) {
+        local_row = tok_id - org_vocab_start;
+    } else if (tok_id >= added_vocab_start && tok_id < added_vocab_end) {
+        const int64_t org_shard_rows = (org_vocab_end - org_vocab_start) + num_org_vocab_padding;
+        local_row = (tok_id - added_vocab_start) + org_shard_rows;
+    }
+    if (local_row < 0ll || local_row >= embed_num_rows) {
+        return -1ll;
+    }
+    return local_row;
+}
+
 }  // namespace
 
 extern "C" int frwr_abi_version() {
-    return 2;
+    return 3;
 }
 
 extern "C" size_t frwr_host_last_persisting_l2_bytes() {
@@ -2797,6 +4038,849 @@ extern "C" int fused_roce_wideresidual_launch(
         stream,
         0ll
     );
+}
+
+extern "C" int fused_roce_wideresidual_consumer_only_launch(
+    void* counters_ptr,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int poller_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    const void* streams_f32,
+    const void* extra_update_bf16,
+    const void* write_logit_f32,
+    const void* retention_logit_f32,
+    float max_forget,
+    const void* read_logit1_f32,
+    const void* weight1_bf16,
+    float eps1,
+    int store_normed1,
+    const void* read_logit2_f32,
+    const void* weight2_bf16,
+    float eps2,
+    int read2,
+    int store_normed2,
+    void* new_streams_f32,
+    void* norm_out1_bf16,
+    void* norm_out2_bf16,
+    int M,
+    int H,
+    int enable_pdl,
+    void* stream,
+    int64_t pin_streams_bytes
+) {
+    (void)ctrl_off;
+    (void)enable_pdl;
+    (void)stream;
+    if (
+        counters_ptr == nullptr
+        || streams_f32 == nullptr
+        || write_logit_f32 == nullptr
+        || retention_logit_f32 == nullptr
+        || read_logit1_f32 == nullptr
+        || weight1_bf16 == nullptr
+        || new_streams_f32 == nullptr
+        || M <= 0
+        || H <= 0
+        || (H & 7) != 0
+        || H > 8192
+        || world <= 1
+        || world > 8
+    ) {
+        return -2;
+    }
+    const int size_packs = (M * H) >> 3;
+    const uint32_t nbytes = static_cast<uint32_t>(size_packs) * 16u;
+    if (slot_bytes <= 0 || static_cast<int64_t>(nbytes) > slot_bytes) {
+        return -2;
+    }
+
+    uint32_t* u_counters = static_cast<uint32_t*>(counters_ptr);
+    uint8_t* region = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(region_base));
+    const uint32_t seq = u_counters[0] + 1u;
+    const int64_t slot = static_cast<int64_t>(seq & 1u);
+    const int rc = host_verify_wait_flags_sim(
+        u_counters,
+        region,
+        flag_off,
+        seq,
+        nbytes,
+        rung_idx,
+        world,
+        rank,
+        lanes,
+        neighbor_lanes,
+        ring4,
+        single_lane_max_bytes,
+        slots,
+        flag_stride
+    );
+    if (rc != 0) {
+        return rc;
+    }
+
+    if (pin_streams_bytes > 0 && new_streams_f32 != nullptr) {
+        const int64_t clamped = static_cast<int64_t>(
+            std::min<size_t>(static_cast<size_t>(pin_streams_bytes), kHostMaxPersistingL2Bytes)
+        );
+        g_host_last_pin_base_ptr.store(
+            reinterpret_cast<uintptr_t>(new_streams_f32),
+            std::memory_order_relaxed
+        );
+        g_host_last_pin_bytes.store(clamped, std::memory_order_relaxed);
+        g_host_cons_pin_count.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const float* s_in = static_cast<const float*>(streams_f32);
+    float* s_out = static_cast<float*>(new_streams_f32);
+    const uint8_t* ext_bytes = static_cast<const uint8_t*>(extra_update_bf16);
+    const float* wl = static_cast<const float*>(write_logit_f32);
+    const float* rl = static_cast<const float*>(retention_logit_f32);
+    const float* rd1 = static_cast<const float*>(read_logit1_f32);
+    const float* rd2 = static_cast<const float*>(read_logit2_f32);
+    const uint8_t* g1_bytes = static_cast<const uint8_t*>(weight1_bf16);
+    const uint8_t* g2_bytes = static_cast<const uint8_t*>(weight2_bf16);
+    uint8_t* out1_bytes = static_cast<uint8_t*>(norm_out1_bf16);
+    uint8_t* out2_bytes = static_cast<uint8_t*>(norm_out2_bf16);
+    const bool has_read2 = (read2 != 0 && rd2 != nullptr && g2_bytes != nullptr);
+
+    float coeff[12] = {};
+    for (int s = 0; s < 3; ++s) {
+        coeff[0 + s] = host_sigmoid_exact_f32(wl[s]) * 2.0f;
+        coeff[3 + s] = std::fma(host_sigmoid_exact_f32(-rl[s]), -max_forget, 1.0f);
+        coeff[6 + s] = host_sigmoid_exact_f32(rd1[s]);
+        coeff[9 + s] = has_read2 ? host_sigmoid_exact_f32(rd2[s]) : 0.0f;
+    }
+
+    const uint8_t* send_slot_ptr = region + send_off + slot * slot_bytes;
+    const uint8_t* recv_slot_base = region + recv_off + slot * slot_bytes;
+    const int64_t peer_stride = static_cast<int64_t>(slots) * slot_bytes;
+    const int num_packs_h = H >> 3;
+
+    for (int token = 0; token < M; ++token) {
+        if (M > 1) {
+            uint32_t prior = host_atomic_inc_mod_u32(
+                &u_counters[poller_idx],
+                static_cast<uint32_t>(M - 1)
+            );
+            if (prior == 0u) {
+                u_counters[arrival_idx] = seq;
+            }
+        }
+
+        float row_x1[8192];
+        float row_x2[8192];
+        for (int p = 0; p < num_packs_h; ++p) {
+            const int64_t col = static_cast<int64_t>(p) * 8ll;
+            const int64_t row_pack_byte_off = (static_cast<int64_t>(token) * H + col) * 2ll;
+            const roce_pack red_p = host_reduce_pack_bf16_packed(
+                send_slot_ptr,
+                recv_slot_base,
+                peer_stride,
+                rank,
+                world,
+                row_pack_byte_off
+            );
+            float upd[8];
+            for (int w = 0; w < 4; ++w) {
+                host_unpack_bf16x2(red_p.w[w], upd[2 * w], upd[2 * w + 1]);
+            }
+            if (ext_bytes != nullptr) {
+                roce_pack ext_p{};
+                std::memcpy(&ext_p, ext_bytes + row_pack_byte_off, sizeof(roce_pack));
+                for (int w = 0; w < 4; ++w) {
+                    float elo = 0.0f, ehi = 0.0f;
+                    host_unpack_bf16x2(ext_p.w[w], elo, ehi);
+                    upd[2 * w] = upd[2 * w] + elo;
+                    upd[2 * w + 1] = upd[2 * w + 1] + ehi;
+                }
+            }
+
+            const int64_t base0 = (static_cast<int64_t>(token) * 3ll + 0ll) * H + col;
+            const int64_t base1 = (static_cast<int64_t>(token) * 3ll + 1ll) * H + col;
+            const int64_t base2 = (static_cast<int64_t>(token) * 3ll + 2ll) * H + col;
+            float s0_loc[8], s1_loc[8], s2_loc[8];
+            std::memcpy(s0_loc, s_in + base0, 8 * sizeof(float));
+            std::memcpy(s1_loc, s_in + base1, 8 * sizeof(float));
+            std::memcpy(s2_loc, s_in + base2, 8 * sizeof(float));
+
+            for (int i = 0; i < 8; ++i) {
+                const float ns0 = std::fma(upd[i], coeff[0], s0_loc[i] * coeff[3]);
+                const float ns1 = std::fma(upd[i], coeff[1], s1_loc[i] * coeff[4]);
+                const float ns2 = std::fma(upd[i], coeff[2], s2_loc[i] * coeff[5]);
+                s0_loc[i] = ns0;
+                s1_loc[i] = ns1;
+                s2_loc[i] = ns2;
+
+                float m1 = std::fma(coeff[6], ns0, 0.0f);
+                m1 = std::fma(coeff[7], ns1, m1);
+                m1 = std::fma(coeff[8], ns2, m1);
+                row_x1[col + i] = host_round_f32_to_bf16_f32(m1);
+
+                if (has_read2) {
+                    float m2 = std::fma(coeff[9], ns0, 0.0f);
+                    m2 = std::fma(coeff[10], ns1, m2);
+                    m2 = std::fma(coeff[11], ns2, m2);
+                    row_x2[col + i] = host_round_f32_to_bf16_f32(m2);
+                }
+            }
+            std::memcpy(s_out + base0, s0_loc, 8 * sizeof(float));
+            std::memcpy(s_out + base1, s1_loc, 8 * sizeof(float));
+            std::memcpy(s_out + base2, s2_loc, 8 * sizeof(float));
+        }
+
+        auto tree_reduce_x2 = [&](const float* rx) -> float {
+            if (H == 5632) {
+                return host_butterfly_rmsnorm_h5632_sum_sq(rx);
+            }
+            float tsum_flat[256] = {};
+            for (int p = 0; p < num_packs_h; ++p) {
+                const int tid = p & 255;
+                const int base = p * 8;
+                float ps = rx[base] * rx[base];
+                for (int i = 1; i < 8; ++i) {
+                    ps = ps + (rx[base + i] * rx[base + i]);
+                }
+                tsum_flat[tid] = tsum_flat[tid] + ps;
+            }
+            for (int w = 0; w < 8; ++w) {
+                float* wl_arr = tsum_flat + w * 32;
+                for (int off = 16; off > 0; off >>= 1) {
+                    for (int l = 0; l < off; ++l) {
+                        wl_arr[l] = wl_arr[l] + wl_arr[l + off];
+                    }
+                }
+            }
+            float wsum[8];
+            for (int w = 0; w < 8; ++w) wsum[w] = tsum_flat[w * 32];
+            for (int off = 4; off > 0; off >>= 1) {
+                for (int l = 0; l < off; ++l) {
+                    wsum[l] = wsum[l] + wsum[l + off];
+                }
+            }
+            return wsum[0];
+        };
+
+        const float sum1 = tree_reduce_x2(row_x1);
+        const float inv1 = 1.0f / std::sqrt((sum1 / static_cast<float>(H)) + eps1);
+        const float inv2 = has_read2
+            ? (1.0f / std::sqrt((tree_reduce_x2(row_x2) / static_cast<float>(H)) + eps2))
+            : 0.0f;
+
+        if (store_normed1 != 0 && out1_bytes != nullptr) {
+            for (int p = 0; p < num_packs_h; ++p) {
+                const int64_t col = static_cast<int64_t>(p) * 8ll;
+                const int64_t row_pack_byte_off = (static_cast<int64_t>(token) * H + col) * 2ll;
+                roce_pack g1_p{};
+                std::memcpy(&g1_p, g1_bytes + col * 2ll, sizeof(roce_pack));
+                roce_pack o1_p{};
+                for (int w = 0; w < 4; ++w) {
+                    float glo = 0.0f, ghi = 0.0f;
+                    host_unpack_bf16x2(g1_p.w[w], glo, ghi);
+                    const float y0 = (row_x1[col + 2 * w] * inv1) * glo;
+                    const float y1 = (row_x1[col + 2 * w + 1] * inv1) * ghi;
+                    o1_p.w[w] = host_pack_f32x2_to_bf16x2(y0, y1);
+                }
+                std::memcpy(out1_bytes + row_pack_byte_off, &o1_p, sizeof(roce_pack));
+            }
+        }
+        if (has_read2 && store_normed2 != 0 && out2_bytes != nullptr) {
+            for (int p = 0; p < num_packs_h; ++p) {
+                const int64_t col = static_cast<int64_t>(p) * 8ll;
+                const int64_t row_pack_byte_off = (static_cast<int64_t>(token) * H + col) * 2ll;
+                roce_pack g2_p{};
+                std::memcpy(&g2_p, g2_bytes + col * 2ll, sizeof(roce_pack));
+                roce_pack o2_p{};
+                for (int w = 0; w < 4; ++w) {
+                    float glo = 0.0f, ghi = 0.0f;
+                    host_unpack_bf16x2(g2_p.w[w], glo, ghi);
+                    const float y0 = (row_x2[col + 2 * w] * inv2) * glo;
+                    const float y1 = (row_x2[col + 2 * w + 1] * inv2) * ghi;
+                    o2_p.w[w] = host_pack_f32x2_to_bf16x2(y0, y1);
+                }
+                std::memcpy(out2_bytes + row_pack_byte_off, &o2_p, sizeof(roce_pack));
+            }
+        }
+
+        if (M <= 1) {
+            u_counters[0] = seq;
+        } else {
+            uint32_t prior = host_atomic_inc_mod_u32(
+                &u_counters[tail_idx],
+                static_cast<uint32_t>(M - 1)
+            );
+            if (prior == static_cast<uint32_t>(M - 1)) {
+                u_counters[0] = seq;
+            }
+        }
+    }
+    return 0;
+}
+
+extern "C" int fused_roce_add_rmsnorm_h5632_consumer_launch(
+    void* counters_ptr,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int poller_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    const void* residual_in_bf16,
+    void* residual_out_bf16,
+    const void* weight_bf16,
+    float eps,
+    void* norm_out_bf16,
+    int M,
+    int enable_pdl,
+    void* stream
+) {
+    (void)ctrl_off;
+    (void)enable_pdl;
+    (void)stream;
+    constexpr int kHidden = 5632;
+    constexpr int kNumPacks = kHidden >> 3;  // 704
+    if (
+        counters_ptr == nullptr
+        || weight_bf16 == nullptr
+        || norm_out_bf16 == nullptr
+        || M <= 0
+        || world <= 1
+        || world > 8
+    ) {
+        return -2;
+    }
+    const int64_t nbytes64 = static_cast<int64_t>(M) * kHidden * 2ll;
+    if (slot_bytes <= 0 || nbytes64 > slot_bytes || nbytes64 > 0x7FFFFFFFll) {
+        return -2;
+    }
+
+    uint32_t* u_counters = static_cast<uint32_t*>(counters_ptr);
+    uint8_t* region = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(region_base));
+    const uint32_t seq = u_counters[0] + 1u;
+    const int64_t slot = static_cast<int64_t>(seq & 1u);
+    const uint32_t nbytes = static_cast<uint32_t>(nbytes64);
+
+    const int rc = host_verify_wait_flags_sim(
+        u_counters,
+        region,
+        flag_off,
+        seq,
+        nbytes,
+        rung_idx,
+        world,
+        rank,
+        lanes,
+        neighbor_lanes,
+        ring4,
+        single_lane_max_bytes,
+        slots,
+        flag_stride
+    );
+    if (rc != 0) {
+        return rc;
+    }
+
+    const uint8_t* send_slot_ptr = region + send_off + slot * slot_bytes;
+    const uint8_t* recv_slot_base = region + recv_off + slot * slot_bytes;
+    const int64_t peer_stride = static_cast<int64_t>(slots) * slot_bytes;
+    const uint8_t* res_in_bytes = static_cast<const uint8_t*>(residual_in_bf16);
+    uint8_t* res_out_bytes = static_cast<uint8_t*>(residual_out_bf16);
+    const uint8_t* g_bytes = static_cast<const uint8_t*>(weight_bf16);
+    uint8_t* norm_out_bytes = static_cast<uint8_t*>(norm_out_bf16);
+
+    for (int token = 0; token < M; ++token) {
+        if (M > 1) {
+            uint32_t prior = host_atomic_inc_mod_u32(
+                &u_counters[poller_idx],
+                static_cast<uint32_t>(M - 1)
+            );
+            if (prior == 0u) {
+                u_counters[arrival_idx] = seq;
+            }
+        }
+
+        float row_x[kHidden];
+        for (int p = 0; p < kNumPacks; ++p) {
+            const int64_t col = static_cast<int64_t>(p) * 8ll;
+            const int64_t row_pack_byte_off = (static_cast<int64_t>(token) * kHidden + col) * 2ll;
+            const roce_pack red_p = host_reduce_pack_bf16_packed(
+                send_slot_ptr,
+                recv_slot_base,
+                peer_stride,
+                rank,
+                world,
+                row_pack_byte_off
+            );
+            float red_f32[8];
+            for (int w = 0; w < 4; ++w) {
+                host_unpack_bf16x2(red_p.w[w], red_f32[2 * w], red_f32[2 * w + 1]);
+            }
+            if (res_in_bytes != nullptr) {
+                roce_pack res_in_p{};
+                std::memcpy(&res_in_p, res_in_bytes + row_pack_byte_off, sizeof(roce_pack));
+                for (int w = 0; w < 4; ++w) {
+                    float rlo = 0.0f, rhi = 0.0f;
+                    host_unpack_bf16x2(res_in_p.w[w], rlo, rhi);
+                    row_x[col + 2 * w] = host_round_f32_to_bf16_f32(red_f32[2 * w] + rlo);
+                    row_x[col + 2 * w + 1] = host_round_f32_to_bf16_f32(red_f32[2 * w + 1] + rhi);
+                }
+            } else {
+                for (int i = 0; i < 8; ++i) {
+                    row_x[col + i] = red_f32[i];
+                }
+            }
+            if (res_out_bytes != nullptr) {
+                roce_pack res_out_p{};
+                for (int w = 0; w < 4; ++w) {
+                    res_out_p.w[w] = host_pack_f32x2_to_bf16x2(row_x[col + 2 * w], row_x[col + 2 * w + 1]);
+                }
+                std::memcpy(res_out_bytes + row_pack_byte_off, &res_out_p, sizeof(roce_pack));
+            }
+        }
+
+        const float sum_sq = host_butterfly_rmsnorm_h5632_sum_sq(row_x);
+        const float inv_rms = 1.0f / std::sqrt((sum_sq / static_cast<float>(kHidden)) + eps);
+        for (int p = 0; p < kNumPacks; ++p) {
+            const int64_t col = static_cast<int64_t>(p) * 8ll;
+            const int64_t row_pack_byte_off = (static_cast<int64_t>(token) * kHidden + col) * 2ll;
+            roce_pack g_p{};
+            std::memcpy(&g_p, g_bytes + col * 2ll, sizeof(roce_pack));
+            roce_pack out_p{};
+            for (int w = 0; w < 4; ++w) {
+                float glo = 0.0f, ghi = 0.0f;
+                host_unpack_bf16x2(g_p.w[w], glo, ghi);
+                const float y0 = (row_x[col + 2 * w] * inv_rms) * glo;
+                const float y1 = (row_x[col + 2 * w + 1] * inv_rms) * ghi;
+                out_p.w[w] = host_pack_f32x2_to_bf16x2(y0, y1);
+            }
+            std::memcpy(norm_out_bytes + row_pack_byte_off, &out_p, sizeof(roce_pack));
+        }
+
+        if (M <= 1) {
+            u_counters[0] = seq;
+        } else {
+            uint32_t prior = host_atomic_inc_mod_u32(
+                &u_counters[tail_idx],
+                static_cast<uint32_t>(M - 1)
+            );
+            if (prior == static_cast<uint32_t>(M - 1)) {
+                u_counters[0] = seq;
+            }
+        }
+    }
+    return 0;
+}
+
+extern "C" int fused_roce_add_rmsnorm_h5632_launch(
+    void* counters_ptr,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int stage_idx,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int poller_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    const void* update_bf16,
+    const void* residual_in_bf16,
+    void* residual_out_bf16,
+    const void* weight_bf16,
+    float eps,
+    void* norm_out_bf16,
+    int M,
+    int enable_pdl,
+    void* stream
+) {
+    constexpr int kHidden = 5632;
+    if (update_bf16 == nullptr || M <= 0) {
+        return -2;
+    }
+    const int rc = sparknet_direct_stage_doorbell_launch(
+        counters_ptr,
+        region_base,
+        send_off,
+        ctrl_off,
+        slot_bytes,
+        stage_idx,
+        rung_idx,
+        single_lane_max_bytes,
+        update_bf16,
+        static_cast<int64_t>(M) * kHidden,
+        enable_pdl,
+        stream
+    );
+    if (rc != 0) {
+        return rc;
+    }
+    return fused_roce_add_rmsnorm_h5632_consumer_launch(
+        counters_ptr,
+        region_base,
+        recv_off,
+        flag_off,
+        send_off,
+        ctrl_off,
+        slot_bytes,
+        tail_idx,
+        rung_idx,
+        arrival_idx,
+        poller_idx,
+        rank,
+        world,
+        single_lane_max_bytes,
+        ring4,
+        lanes,
+        neighbor_lanes,
+        slots,
+        flag_stride,
+        residual_in_bf16,
+        residual_out_bf16,
+        weight_bf16,
+        eps,
+        norm_out_bf16,
+        M,
+        enable_pdl,
+        stream
+    );
+}
+
+extern "C" int mtp_vocab_embed_doorbell_producer_launch(
+    void* counters_ptr,
+    uint64_t region_base,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int stage_idx,
+    int rung_idx,
+    int single_lane_max_bytes,
+    const void* input_ids,
+    int ids_is_i64,
+    const void* positions,
+    int pos_is_i64,
+    int mask_bos_pos0,
+    const void* embed_weight_bf16,
+    int64_t embed_num_rows,
+    int64_t org_vocab_start,
+    int64_t org_vocab_end,
+    int64_t num_org_vocab_padding,
+    int64_t added_vocab_start,
+    int64_t added_vocab_end,
+    int M,
+    int H,
+    int enable_pdl,
+    void* stream
+) {
+    (void)enable_pdl;
+    (void)stream;
+    if (
+        counters_ptr == nullptr
+        || input_ids == nullptr
+        || embed_weight_bf16 == nullptr
+        || embed_num_rows <= 0
+        || M <= 0
+        || H <= 0
+        || (H & 7) != 0
+    ) {
+        return -2;
+    }
+    const int64_t nbytes64 = static_cast<int64_t>(M) * static_cast<int64_t>(H) * 2ll;
+    if (slot_bytes <= 0 || nbytes64 > slot_bytes || nbytes64 > 0x7FFFFFFFll) {
+        return -2;
+    }
+
+    uint32_t* u_counters = static_cast<uint32_t*>(counters_ptr);
+    uint8_t* region = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(region_base));
+    const uint32_t seq = u_counters[0] + 1u;
+    const int64_t slot = static_cast<int64_t>(seq & 1u);
+    uint8_t* send_base = region + send_off + slot * slot_bytes;
+    uint8_t* ctrl = region + ctrl_off;
+    const uint8_t* embed_bytes = static_cast<const uint8_t*>(embed_weight_bf16);
+    const size_t row_bytes = static_cast<size_t>(H) * 2u;
+    const uint32_t nbytes = static_cast<uint32_t>(nbytes64);
+
+    for (int token = 0; token < M; ++token) {
+        uint8_t* dst_row = send_base + static_cast<size_t>(token) * row_bytes;
+        bool bos_masked = false;
+        if (mask_bos_pos0 != 0 && positions != nullptr) {
+            bos_masked = (host_read_idx_elem(positions, pos_is_i64, token) == 0ll);
+        }
+        int64_t local_row = -1ll;
+        if (!bos_masked) {
+            const int64_t tok_id = host_read_idx_elem(input_ids, ids_is_i64, token);
+            local_row = host_resolve_vocab_parallel_local_row(
+                tok_id,
+                embed_num_rows,
+                org_vocab_start,
+                org_vocab_end,
+                num_org_vocab_padding,
+                added_vocab_start,
+                added_vocab_end
+            );
+        }
+        if (local_row >= 0ll) {
+            std::memcpy(
+                dst_row,
+                embed_bytes + static_cast<size_t>(local_row) * row_bytes,
+                row_bytes
+            );
+        } else {
+            std::memset(dst_row, 0, row_bytes);
+        }
+
+        bool ring_now = true;
+        if (M > 1) {
+            uint32_t prior = host_atomic_inc_mod_u32(
+                &u_counters[stage_idx],
+                static_cast<uint32_t>(M - 1)
+            );
+            ring_now = (prior == static_cast<uint32_t>(M - 1));
+        }
+        if (ring_now) {
+            uint32_t raw = nbytes;
+            if (
+                single_lane_max_bytes > 0
+                && (raw & ~(kRoceModeExchange | kRoceModeSingleLane)) <= static_cast<uint32_t>(single_lane_max_bytes)
+            ) {
+                raw |= kRoceModeSingleLane;
+            }
+            std::memcpy(ctrl + 4, &raw, sizeof(uint32_t));
+            std::memcpy(ctrl + 16 + slot * 4, &raw, sizeof(uint32_t));
+            std::memcpy(ctrl, &seq, sizeof(uint32_t));
+            u_counters[rung_idx] = seq;
+        }
+    }
+    return 0;
+}
+
+extern "C" int mtp_roce_enorm_hnorm_eagle_shard_consumer_launch(
+    void* counters_ptr,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int poller_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    const void* positions,
+    int pos_is_i64,
+    int mask_bos_pos0,
+    const void* hidden_states_bf16,
+    const void* enorm_weight_bf16,
+    float eps_e,
+    const void* hnorm_weight_bf16,
+    float eps_h,
+    void* eagle_out_bf16,
+    int M,
+    int tp_rank,
+    int shard_size,
+    int enable_pdl,
+    void* stream
+) {
+    (void)ctrl_off;
+    (void)enable_pdl;
+    (void)stream;
+    constexpr int kHidden = 5632;
+    constexpr int kNumPacks = kHidden >> 3;
+    constexpr int kRawTotal = 2 * kHidden;
+    if (
+        counters_ptr == nullptr
+        || hidden_states_bf16 == nullptr
+        || eagle_out_bf16 == nullptr
+        || M <= 0
+        || tp_rank < 0
+        || shard_size <= 0
+        || (shard_size & 7) != 0
+        || world <= 1
+        || world > 8
+    ) {
+        return -2;
+    }
+    const int64_t nbytes64 = static_cast<int64_t>(M) * kHidden * 2ll;
+    if (slot_bytes <= 0 || nbytes64 > slot_bytes || nbytes64 > 0x7FFFFFFFll) {
+        return -2;
+    }
+
+    uint32_t* u_counters = static_cast<uint32_t*>(counters_ptr);
+    uint8_t* region = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(region_base));
+    const uint32_t seq = u_counters[0] + 1u;
+    const int64_t slot = static_cast<int64_t>(seq & 1u);
+    const uint32_t nbytes = static_cast<uint32_t>(nbytes64);
+
+    const int rc = host_verify_wait_flags_sim(
+        u_counters,
+        region,
+        flag_off,
+        seq,
+        nbytes,
+        rung_idx,
+        world,
+        rank,
+        lanes,
+        neighbor_lanes,
+        ring4,
+        single_lane_max_bytes,
+        slots,
+        flag_stride
+    );
+    if (rc != 0) {
+        return rc;
+    }
+
+    const uint8_t* send_slot_ptr = region + send_off + slot * slot_bytes;
+    const uint8_t* recv_slot_base = region + recv_off + slot * slot_bytes;
+    const int64_t peer_stride = static_cast<int64_t>(slots) * slot_bytes;
+    const uint8_t* h_bytes = static_cast<const uint8_t*>(hidden_states_bf16);
+    const uint8_t* ge_bytes = static_cast<const uint8_t*>(enorm_weight_bf16);
+    const uint8_t* gh_bytes = static_cast<const uint8_t*>(hnorm_weight_bf16);
+    uint16_t* eagle_u16 = static_cast<uint16_t*>(eagle_out_bf16);
+
+    const int rank_start = tp_rank * shard_size;
+    const int rank_end = rank_start + shard_size;
+
+    for (int token = 0; token < M; ++token) {
+        if (M > 1) {
+            uint32_t prior = host_atomic_inc_mod_u32(
+                &u_counters[poller_idx],
+                static_cast<uint32_t>(M - 1)
+            );
+            if (prior == 0u) {
+                u_counters[arrival_idx] = seq;
+            }
+        }
+
+        const bool bos_masked =
+            (mask_bos_pos0 != 0 && positions != nullptr)
+            && (host_read_idx_elem(positions, pos_is_i64, token) == 0ll);
+
+        // 1. Pre-pdl_wait `norm_h`:
+        uint16_t row_h_u16[kHidden];
+        float row_h_f32[kHidden];
+        std::memcpy(
+            row_h_u16,
+            h_bytes + static_cast<int64_t>(token) * kHidden * 2ll,
+            kHidden * sizeof(uint16_t)
+        );
+        if (gh_bytes != nullptr) {
+            for (int c = 0; c < kHidden; ++c) {
+                row_h_f32[c] = host_bf16_to_f32(row_h_u16[c]);
+            }
+            const float sum_h = host_butterfly_rmsnorm_h5632_sum_sq(row_h_f32);
+            const float inv_h = 1.0f / std::sqrt((sum_h / static_cast<float>(kHidden)) + eps_h);
+            const uint16_t* gh_u16 = reinterpret_cast<const uint16_t*>(gh_bytes);
+            for (int c = 0; c < kHidden; ++c) {
+                const float g = host_bf16_to_f32(gh_u16[c]);
+                row_h_u16[c] = host_f32_to_bf16_rn((row_h_f32[c] * inv_h) * g);
+            }
+        }
+
+        // 2. Post-pdl_wait `inputs_embeds` reduction + `norm_e`:
+        uint16_t row_e_u16[kHidden] = {};
+        if (!bos_masked) {
+            float row_e_f32[kHidden];
+            for (int p = 0; p < kNumPacks; ++p) {
+                const int64_t col = static_cast<int64_t>(p) * 8ll;
+                const int64_t row_pack_byte_off = (static_cast<int64_t>(token) * kHidden + col) * 2ll;
+                const roce_pack red_p = host_reduce_pack_bf16_packed(
+                    send_slot_ptr,
+                    recv_slot_base,
+                    peer_stride,
+                    rank,
+                    world,
+                    row_pack_byte_off
+                );
+                std::memcpy(row_e_u16 + col, &red_p, sizeof(roce_pack));
+                for (int w = 0; w < 4; ++w) {
+                    host_unpack_bf16x2(red_p.w[w], row_e_f32[col + 2 * w], row_e_f32[col + 2 * w + 1]);
+                }
+            }
+            if (ge_bytes != nullptr) {
+                const float sum_e = host_butterfly_rmsnorm_h5632_sum_sq(row_e_f32);
+                const float inv_e = 1.0f / std::sqrt((sum_e / static_cast<float>(kHidden)) + eps_e);
+                const uint16_t* ge_u16 = reinterpret_cast<const uint16_t*>(ge_bytes);
+                for (int c = 0; c < kHidden; ++c) {
+                    const float g = host_bf16_to_f32(ge_u16[c]);
+                    row_e_u16[c] = host_f32_to_bf16_rn((row_e_f32[c] * inv_e) * g);
+                }
+            }
+        } else if (ge_bytes != nullptr) {
+            float zero_e[kHidden] = {};
+            (void)host_butterfly_rmsnorm_h5632_sum_sq(zero_e);
+        }
+
+        // 3. Write `[M, shard_size]` slice for `tp_rank`:
+        uint16_t* dst_u16 = eagle_u16 + static_cast<size_t>(token) * static_cast<size_t>(shard_size);
+        for (int s = 0; s < shard_size; ++s) {
+            const int gcol = rank_start + s;
+            if (gcol < kHidden) {
+                dst_u16[s] = row_e_u16[gcol];
+            } else if (gcol < kRawTotal) {
+                dst_u16[s] = row_h_u16[gcol - kHidden];
+            } else {
+                dst_u16[s] = 0u;
+            }
+        }
+        (void)rank_end;
+
+        if (M <= 1) {
+            u_counters[0] = seq;
+        } else {
+            uint32_t prior = host_atomic_inc_mod_u32(
+                &u_counters[tail_idx],
+                static_cast<uint32_t>(M - 1)
+            );
+            if (prior == static_cast<uint32_t>(M - 1)) {
+                u_counters[0] = seq;
+            }
+        }
+    }
+    return 0;
 }
 
 #endif  // __CUDACC__
