@@ -4,7 +4,7 @@
 
 ## 0. Decide what the trace must answer
 
-From the passive baseline ([README.md](README.md)), the first trace should separate:
+From the passive baseline ([README.md](README.md)), the first trace should separate (target range: **c1 primary, c2–c5 admitted concurrency**; c16 is not a priority):
 
 1. **Decode step budget:** target forward vs draft prefill vs each MTP step vs verification vs lm_head/sampling vs communication vs CPU launch gaps, for `c=1` long-context decode.
 2. **TTFT budget:** cold-prompt prefill kernels (indexer, attention, MoE, GDP, logits) on a 32k/64k/128k prompt.
@@ -91,10 +91,12 @@ Suggested session set (each prefix distinct):
 |---|---|---|
 | `*-c1-decode` | cache a ~32k/128k synthetic prompt first; then short decode (e.g. 32–64 tokens, `ignore_eos`) | per-step target/draft/verify breakdown |
 | `*-c1-prefill` | fresh unique-prefix 32k/64k/128k prompt, short output | TTFT prefill breakdown |
-| `*-c8-decode` | 8 synthetic concurrent requests, short output | compare batch-scaling/capture coverage; not the primary live shape |
+| `*-c4-decode` / `*-c5-decode` | 4/5 synthetic concurrent requests, long context, short output | scale the c1 findings to future admitted traffic and check graph coverage |
 | `*-moe-short` | small synthetic prompt | if TMA MoE is enabled for its validation arm, capture warmup/first-step behavior separately |
 
 Keep traces bounded (24 iterations; small prompts) — vLLM warns traces can be large and stop/flush can take minutes.
+
+For the companion throughput sweep, `config/suites/c1to5-longctx.json` covers c1/c2/c3/c4/c5 with long-context and short-decode cases. It is a diagnostic suite; `tp3-triangle` remains the qualification/freeze suite. Run the profile sessions and the unprofiled suite in separate passes.
 
 ## 4. Collect and summarize traces
 

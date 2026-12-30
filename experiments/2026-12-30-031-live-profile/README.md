@@ -28,7 +28,7 @@ Synthetic suite numbers are not the live workload. This capture establishes what
 | KV cache usage while running, median / p90 / max | 67.2% / 78.1% / 79.4% |
 | Prefix-cache hit rate, median / p90 | 97.5% / 98.4% |
 
-In the 175 s capture, prompt-token delta was 832,987 of which 832,832 were cached (99.98%), while one request was active almost the entire window (`num_requests_running` mean 0.97). This is a long-context interactive/agent-style workload dominated by `c=1`, not by high-concurrency batched decode.
+Across the 504 engine samples, concurrency was: `running=1` 83.7%, idle 14.1%, `running=2` 0.2%, `running=4–5` 0.4%, `running>5` 1.6%. In the 175 s capture, prompt-token delta was 832,987 of which 832,832 were cached (99.98%), while one request was active almost the entire window (`num_requests_running` mean 0.97). This is a long-context interactive/agent-style workload currently dominated by `c=1`, with occasional bursts; admission to StarGate is expected to add real `c=2–5` traffic, so the target range is **c1 first, then c2–c5** and not `c=16`.
 
 ### End-to-end live latency and throughput (cumulative since process start, n=128 requests in capture 2)
 
@@ -84,6 +84,7 @@ In both captures, all three ranks reported ~96% GPU utilization in almost every 
 1. **Profile the real phases in a free window.** Use the exact procedure in [PROFILE_RUNBOOK.md](PROFILE_RUNBOOK.md). Start with `torch.profiler` via vLLM’s native `/start_profile` / `/stop_profile` controls (`--profiler-config.profiler=torch`), fixed `delay_iterations`/`max_iterations`, and the same controlled prompt for `0.1.2` and `bb8c70f`. The first traces should cover:
    - a long-context single-stream decode window (including one low-acceptance prompt class and one high-acceptance prompt class, without recording user content);
    - a cold 64k/128k prefill for TTFT attribution.
+   - a `c4` and `c5` long-context decode window to check whether the c1 findings scale to the future admitted traffic.
 2. **Rank kernels and gaps from the trace** with `analyze_torch_trace.py`; then use `ncu` only on top kernels via a standalone harness. Host `nsys` 2025.3.2 and `ncu` 2025.3.1 are present on the head node; container/permission/SM121 behavior still needs verification in the free window.
 3. **Then pick the optimization target from evidence.** Expected candidates, to be confirmed rather than assumed:
    - if target decode kernels dominate: DSA sparse attention / MoE / lm_head path;
@@ -91,6 +92,7 @@ In both captures, all three ranks reported ~96% GPU utilization in almost every 
    - if gaps dominate: graph coverage/CPU launch overhead or prefill graph dispatch;
    - if TTFT is dominated by cold prefill: chunked-prefill/indexer/prefill kernels.
 4. **Validate `bb8c70f` first.** The MTP acceptance recovery is still the highest-value ring experiment; the live baseline says success should show weighted acceptance moving back toward ~2.4 and accepted throughput toward the 13–28 tok/s range, with decode speed recovering from the −65–70% deficit. Do not tune further kernels against the broken `e7261bf` arm.
+5. **Use the new c1–c5 diagnostic suite** in [`config/suites/c1to5-longctx.json`](../../config/suites/c1to5-longctx.json) when a ring window allows a concurrency sweep. It adds c2/c3/c5 and long-context cases that `tp3-triangle` does not cover; qualification remains on `tp3-triangle`.
 
 ## 5. Limits
 
