@@ -74,6 +74,22 @@ def is_eos_draft_stop_enabled() -> bool:
     return os.environ.get("VLLM_NEMOCHONK_EOS_DRAFT_STOP", default) == "1"
 
 
+def _is_fused_multistep_graph_active_on_spec(spec: Any) -> bool:
+    """Return True when Frontier 11A fused multi-step MTP CUDAGraph execution is active on `spec`."""
+    with contextlib.suppress(Exception):
+        from spark_nemochonk.cert2_lmhead import is_fused_mtp_multistep_graph_enabled
+
+        if not is_fused_mtp_multistep_graph_enabled():
+            return False
+        return bool(
+            getattr(spec, "_nemochonk_in_fused_multistep_capture", False)
+            or getattr(spec, "_nemochonk_fused_multistep_active", False)
+            or getattr(spec, "_nemochonk_mega_graphs", None)
+            or getattr(spec, "_nemochonk_dec_graphs", None)
+        )
+    return False
+
+
 def short_block(most: int, short: int | None = None) -> int:
     """Drafts a request gets unless its text earns more, capped at `most`."""
     s_val = earned_draft_short() if short is None else int(short)
@@ -692,6 +708,7 @@ def install_eos_draft_stop_hook() -> bool:
         eos_ids = _extract_speculator_eos_ids(self)
         active = (
             is_eos_draft_stop_enabled()
+            and not _is_fused_multistep_graph_active_on_spec(self)
             and not dummy_run
             and not capturing
             and bool(eos_ids)
@@ -730,6 +747,8 @@ def install_eos_draft_stop_hook() -> bool:
 
     def wrapped_on_prefill_end(self: Any, num_reqs: int, *args: Any, **kwargs: Any) -> Any:
         res = orig_on_prefill_end(self, num_reqs, *args, **kwargs)
+        if _is_fused_multistep_graph_active_on_spec(self):
+            return res
         state = getattr(self, "_nemochonk_eos_state", None)
         if state is not None:
             state["step_calls"] = 1
@@ -760,6 +779,8 @@ def install_eos_draft_stop_hook() -> bool:
 
     def wrapped_sample_draft(self: Any, *args: Any, **kwargs: Any) -> Any:
         sampled = orig_sample_draft(self, *args, **kwargs)
+        if _is_fused_multistep_graph_active_on_spec(self):
+            return sampled
         state = getattr(self, "_nemochonk_eos_state", None)
         if state is None or torch is None:
             return sampled

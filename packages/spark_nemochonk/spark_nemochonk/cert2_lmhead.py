@@ -106,6 +106,21 @@ def is_cert2_sparse_reset_enabled() -> bool:
     return os.environ.get("VLLM_NEMOCHONK_CERT2_SPARSE_RESET", "1") == "1"
 
 
+def is_cert2_fused_pipeline_enabled() -> bool:
+    return os.environ.get("VLLM_NEMOCHONK_CERT2_FUSED_PIPELINE", "1") == "1"
+
+
+def is_fused_mtp_multistep_graph_enabled() -> bool:
+    return (
+        is_mtp_shared_cert2_enabled()
+        and os.environ.get("VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH", "1") == "1"
+    )
+
+
+class _FusedMegaGraphDone(Exception):
+    """Internal control-flow fast-exit after `G_mega` replays all `0..K-1` MTP draft steps."""
+
+
 def cert2_allgather_max_bytes() -> int:
     return int(os.environ.get("SPARKNET_ROCE_ALLGATHER_MAX_BYTES", str(2 << 20)))
 
@@ -139,6 +154,130 @@ _CERT2_LIB: ctypes.CDLL | None = None
 _CERT2_LIB_LOADED = False
 
 
+def _configure_cert2_cdll(lib: ctypes.CDLL) -> int:
+    """Bind ABI v2 and (when `abi >= 3`) ABI v3 `ctypes` signatures on `lib`; return ABI version or `0`."""
+    lib.cert2_abi_version.argtypes = []
+    lib.cert2_abi_version.restype = ctypes.c_int
+    abi = int(lib.cert2_abi_version())
+    if abi not in (2, 3):
+        return 0
+
+    vp = ctypes.c_void_p
+    ci = ctypes.c_int
+    ci64 = ctypes.c_int64
+    cu32 = ctypes.c_uint32
+
+    lib.cert2_pack_weights.argtypes = [vp, ci, ci, vp, vp, vp, vp, vp]
+    lib.cert2_pack_weights.restype = ci
+
+    lib.cert2_quant_act_and_screen.argtypes = [
+        vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, vp
+    ]
+    lib.cert2_quant_act_and_screen.restype = ci
+
+    lib.cert2_compact_and_eval_bf12.argtypes = [
+        vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
+        cu32, cu32, cu32, cu32, vp, ci, ci, ci, ci, ci, ci, ci, vp,
+    ]
+    lib.cert2_compact_and_eval_bf12.restype = ci
+
+    lib.cert2_scatter_survivors.argtypes = [vp, vp, ci, ci, ci, ci, vp]
+    lib.cert2_scatter_survivors.restype = ci
+
+    lib.cert2_scatter_survivors_checked.argtypes = [vp, vp, vp, ci, ci, ci, ci, vp]
+    lib.cert2_scatter_survivors_checked.restype = ci
+
+    lib.cert2_packet_argmax.argtypes = [vp, vp, vp, vp, ci, ci, ci, ci, vp]
+    lib.cert2_packet_argmax.restype = ci
+
+    if hasattr(lib, "cert2_quant_act_and_screen_ex"):
+        lib.cert2_quant_act_and_screen_ex.argtypes = [
+            vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
+            vp, vp, vp, vp, vp, vp, vp, vp,
+            ci, ci, ci, ci, ci, ci, vp,
+        ]
+        lib.cert2_quant_act_and_screen_ex.restype = ci
+
+    if hasattr(lib, "cert2_compact_and_eval_bf12_ex"):
+        lib.cert2_compact_and_eval_bf12_ex.argtypes = [
+            vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
+            cu32, cu32, cu32, cu32, vp, ci, ci, ci, ci, ci, ci, ci, vp,
+        ]
+        lib.cert2_compact_and_eval_bf12_ex.restype = ci
+
+    if hasattr(lib, "cert2_reset_survivors"):
+        lib.cert2_reset_survivors.argtypes = [vp, vp, ci, ci, ci, ci, vp]
+        lib.cert2_reset_survivors.restype = ci
+
+    if abi >= 3:
+        if hasattr(lib, "cert2_quant_act_and_screen_v3"):
+            lib.cert2_quant_act_and_screen_v3.argtypes = [
+                vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
+                vp, vp, vp,
+                vp, ci, vp, vp, vp, vp, ci,
+                vp, vp, vp,
+                ci, ci, ci, ci, ci, ci, ci, ci, vp,
+            ]
+            lib.cert2_quant_act_and_screen_v3.restype = ci
+
+        if hasattr(lib, "cert2_compact_and_eval_bf12_v3"):
+            lib.cert2_compact_and_eval_bf12_v3.argtypes = [
+                vp, vp, vp, ci, vp, ci, vp, vp, vp, vp,
+                vp, vp, vp, cu32, cu32, cu32, cu32, vp,
+                ci, ci, ci, ci, ci, ci, ci, ci, ci, vp,
+            ]
+            lib.cert2_compact_and_eval_bf12_v3.restype = ci
+
+        if hasattr(lib, "cert2_scatter_survivors_v3"):
+            lib.cert2_scatter_survivors_v3.argtypes = [
+                vp, vp, vp, ci, ci, ci, ci, ci, ci, vp,
+            ]
+            lib.cert2_scatter_survivors_v3.restype = ci
+
+        if hasattr(lib, "cert2_reset_and_scatter_survivors"):
+            lib.cert2_reset_and_scatter_survivors.argtypes = [
+                vp, ci, ci, ci, vp, vp, vp, vp, ci, ci, ci, ci, ci, ci, vp,
+            ]
+            lib.cert2_reset_and_scatter_survivors.restype = ci
+
+        if hasattr(lib, "cert2_packet_argmax_v3"):
+            lib.cert2_packet_argmax_v3.argtypes = [
+                vp, vp, ci, vp, vp, vp, ci, ci, ci, ci, ci, vp,
+            ]
+            lib.cert2_packet_argmax_v3.restype = ci
+
+        if hasattr(lib, "cert2_extract_step0_sample_inputs"):
+            lib.cert2_extract_step0_sample_inputs.argtypes = [
+                vp, vp, vp, vp, vp, vp, vp, ci, ci, vp,
+            ]
+            lib.cert2_extract_step0_sample_inputs.restype = ci
+
+        if hasattr(lib, "cert2_mtp_advance_step"):
+            lib.cert2_mtp_advance_step.argtypes = [
+                ci, vp, vp, vp, vp, ci, vp,
+                vp, ci, ci, ci, ci,
+                vp, vp, vp, vp, vp, vp, ci, vp, vp,
+                vp, vp, vp, ci, vp, vp, vp, vp, ci64,
+                ci, ci, ci, ci, ci, vp,
+            ]
+            lib.cert2_mtp_advance_step.restype = ci
+
+    return abi
+
+
+def set_cert2_lib_for_testing(lib: ctypes.CDLL | None) -> ctypes.CDLL | None:
+    """Override cached `libcert2_lmhead` handle (and configure ABI signatures) for offline tests."""
+    global _CERT2_LIB, _CERT2_LIB_LOADED
+    prev = _CERT2_LIB
+    if lib is not None:
+        abi = _configure_cert2_cdll(lib)
+        if abi == 0:
+            raise ValueError("Unsupported cert2_abi_version() in test library")
+    _CERT2_LIB = lib
+    _CERT2_LIB_LOADED = lib is not None
+    return prev
+
+
 def load_cert2_lib() -> ctypes.CDLL | None:
     """Load `/opt/spark-nemochonk/libcert2_lmhead.so` once if available."""
     global _CERT2_LIB, _CERT2_LIB_LOADED
@@ -150,58 +289,9 @@ def load_cert2_lib() -> ctypes.CDLL | None:
         return None
     try:
         lib = ctypes.CDLL(path)
-        lib.cert2_abi_version.argtypes = []
-        lib.cert2_abi_version.restype = ctypes.c_int
-        if lib.cert2_abi_version() != 2:
+        if _configure_cert2_cdll(lib) == 0:
             logger.warning("Unexpected libcert2_lmhead ABI version in %s", path)
             return None
-
-        vp = ctypes.c_void_p
-        ci = ctypes.c_int
-        cu32 = ctypes.c_uint32
-
-        lib.cert2_pack_weights.argtypes = [vp, ci, ci, vp, vp, vp, vp, vp]
-        lib.cert2_pack_weights.restype = ci
-
-        lib.cert2_quant_act_and_screen.argtypes = [
-            vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, vp
-        ]
-        lib.cert2_quant_act_and_screen.restype = ci
-
-        lib.cert2_compact_and_eval_bf12.argtypes = [
-            vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
-            cu32, cu32, cu32, cu32, vp, ci, ci, ci, ci, ci, ci, ci, vp,
-        ]
-        lib.cert2_compact_and_eval_bf12.restype = ci
-
-        lib.cert2_scatter_survivors.argtypes = [vp, vp, ci, ci, ci, ci, vp]
-        lib.cert2_scatter_survivors.restype = ci
-
-        lib.cert2_scatter_survivors_checked.argtypes = [vp, vp, vp, ci, ci, ci, ci, vp]
-        lib.cert2_scatter_survivors_checked.restype = ci
-
-        lib.cert2_packet_argmax.argtypes = [vp, vp, vp, vp, ci, ci, ci, ci, vp]
-        lib.cert2_packet_argmax.restype = ci
-
-        if hasattr(lib, "cert2_quant_act_and_screen_ex"):
-            lib.cert2_quant_act_and_screen_ex.argtypes = [
-                vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
-                vp, vp, vp, vp, vp, vp, vp, vp,
-                ci, ci, ci, ci, ci, ci, vp,
-            ]
-            lib.cert2_quant_act_and_screen_ex.restype = ci
-
-        if hasattr(lib, "cert2_compact_and_eval_bf12_ex"):
-            lib.cert2_compact_and_eval_bf12_ex.argtypes = [
-                vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
-                cu32, cu32, cu32, cu32, vp, ci, ci, ci, ci, ci, ci, ci, vp,
-            ]
-            lib.cert2_compact_and_eval_bf12_ex.restype = ci
-
-        if hasattr(lib, "cert2_reset_survivors"):
-            lib.cert2_reset_survivors.argtypes = [vp, vp, ci, ci, ci, ci, vp]
-            lib.cert2_reset_survivors.restype = ci
-
         _CERT2_LIB = lib
         return lib
     except OSError as exc:
@@ -242,6 +332,8 @@ class Cert2PackedHead:
     greedy_idx_gpu: Any = None
     greedy_temp_gpu: Any = None
     greedy_minp_gpu: Any = None
+    cta_lb_buf: Any = None
+    cta_arrival_cnt: Any = None
     # Double-buffered persistent `[max_m, org_vocab_size]` FP32 `-inf` logits pool
     # (`-235 MB/step` DRAM RW at `c=16` via `cert2_reset_survivors` `<= 12 KiB` reset):
     logits_pool_m_cap: int = 0
@@ -272,9 +364,12 @@ class Cert2PackedHead:
             and int(self.packet_buf.numel()) >= pkt_words
             and self.argmax_buf is not None
             and self.overflow_gpu is not None
+            and self.cta_lb_buf is not None
+            and self.cta_arrival_cnt is not None
         ):
             return
         cap = max(need_m, 64 if need_m > 16 else 16)
+        is_cuda_dev = getattr(device, "type", "") == "cuda"
         self.q_x = torch.empty((cap, self.k), dtype=torch.int8, device=device)
         self.s_x = torch.empty((cap, self.g), dtype=torch.float32, device=device)
         self.norm_x = torch.empty((cap, self.g), dtype=torch.float32, device=device)
@@ -293,11 +388,17 @@ class Cert2PackedHead:
         self.argmax_buf = torch.empty((cap,), dtype=torch.int64, device=device)
         self.max_logit_buf = torch.empty((cap,), dtype=torch.float32, device=device)
         self.overflow_gpu = torch.empty((1,), dtype=torch.int32, device=device)
-        self.overflow_cpu = torch.empty((1,), dtype=torch.int32, pin_memory=True)
-        self.overflow_event = torch.cuda.Event(enable_timing=False)
+        self.overflow_cpu = torch.empty(
+            (1,), dtype=torch.int32, pin_memory=is_cuda_dev
+        )
+        self.overflow_event = (
+            torch.cuda.Event(enable_timing=False) if is_cuda_dev else None
+        )
         self.greedy_idx_gpu = torch.zeros((cap,), dtype=torch.int64, device=device)
         self.greedy_temp_gpu = torch.zeros((1,), dtype=torch.float32, device=device)
         self.greedy_minp_gpu = torch.zeros((1,), dtype=torch.float32, device=device)
+        self.cta_lb_buf = torch.empty((288 * 4,), dtype=torch.float32, device=device)
+        self.cta_arrival_cnt = torch.zeros((1,), dtype=torch.int32, device=device)
         self.ws_m_cap = cap
         self.ws_s_cap = need_s
 
@@ -375,6 +476,8 @@ class Cert2PackedHead:
         device: Any,
         stream_ptr: int = 0,
         swap_tp1_packet_buf: bool = False,
+        idx_mapping: Any = None,
+        idx_mapping_is_i32: int = 0,
     ) -> Any | None:
         """Reset previous slot survivors (`<= 12 KiB`) and scatter current `gathered_pkt` (`0-ULP`)."""
         do_tp1_swap = bool(
@@ -409,74 +512,148 @@ class Cert2PackedHead:
         ):
             cur_stream.wait_event(prev_ev)
 
-        if self.logits_slot_dirty[slot]:
-            prev_pkt = self.logits_slot_prev_pkt[slot]
+        gathered_c = gathered_pkt.contiguous()
+        logits_view = slot_buf[: int(m)]
+
+        # Track 10B-2 fused single-launch reset + scatter (`-4` launches/cycle across uneven `M`):
+        if is_cert2_fused_pipeline_enabled() and hasattr(
+            lib, "cert2_reset_and_scatter_survivors"
+        ):
+            has_prev = bool(
+                self.logits_slot_dirty[slot]
+                and self.logits_slot_prev_pkt[slot] is not None
+            )
+            prev_pkt_obj = self.logits_slot_prev_pkt[slot] if has_prev else None
+            prev_ptr = (
+                ctypes.c_void_p(prev_pkt_obj.data_ptr())
+                if prev_pkt_obj is not None
+                else ctypes.c_void_p(0)
+            )
+            prev_tp = int(self.logits_slot_prev_tp[slot]) if has_prev else 0
+            prev_m = int(self.logits_slot_prev_m[slot]) if has_prev else 0
+            prev_scap = int(self.logits_slot_prev_scap[slot]) if has_prev else 0
+
+            if not is_draft and (
+                self.overflow_gpu is None or self.overflow_gpu.device != device
+            ):
+                self.overflow_gpu = torch.zeros((1,), dtype=torch.int32, device=device)
+            ovf_ptr = (
+                ctypes.c_void_p(0)
+                if is_draft
+                else ctypes.c_void_p(self.overflow_gpu.data_ptr())
+            )
+            idx_c = idx_mapping.contiguous() if idx_mapping is not None else None
+            idx_ptr = (
+                ctypes.c_void_p(idx_c.data_ptr())
+                if idx_c is not None
+                else ctypes.c_void_p(0)
+            )
+
             err = int(
-                lib.cert2_reset_survivors(
-                    ctypes.c_void_p(prev_pkt.data_ptr()),
+                lib.cert2_reset_and_scatter_survivors(
+                    prev_ptr,
+                    prev_tp,
+                    prev_m,
+                    prev_scap,
+                    ctypes.c_void_p(gathered_c.data_ptr()),
                     ctypes.c_void_p(slot_buf.data_ptr()),
-                    int(self.logits_slot_prev_tp[slot]),
-                    int(self.logits_slot_prev_m[slot]),
+                    ovf_ptr,
+                    idx_ptr,
+                    int(idx_mapping_is_i32),
+                    int(tp_size),
+                    int(m),
                     int(org_vocab_size),
-                    int(self.logits_slot_prev_scap[slot]),
+                    int(s_cap),
+                    1 if is_draft else 0,
                     st,
                 )
             )
             if err != 0:
                 raise RuntimeError(
-                    f"cert2_reset_survivors failed with CUDA error {err}"
+                    f"cert2_reset_and_scatter_survivors failed with CUDA error {err}"
                 )
             self.logits_slot_dirty[slot] = False
             self.logits_slot_prev_pkt[slot] = None
 
-        gathered_c = gathered_pkt.contiguous()
-        logits_view = slot_buf[: int(m)]
-
-        if is_draft:
-            err = int(
-                lib.cert2_scatter_survivors(
-                    ctypes.c_void_p(gathered_c.data_ptr()),
-                    ctypes.c_void_p(logits_view.data_ptr()),
-                    int(tp_size),
-                    int(m),
-                    int(org_vocab_size),
-                    int(s_cap),
-                    st,
-                )
-            )
-            if err != 0:
-                raise RuntimeError(
-                    f"cert2_scatter_survivors failed with CUDA error {err}"
-                )
+            if not is_draft:
+                if cur_stream is not None and self.overflow_event is not None:
+                    self.overflow_cpu.copy_(self.overflow_gpu, non_blocking=True)
+                    self.overflow_event.record(cur_stream)
+                    self.overflow_event.synchronize()
+                    ovf = int(self.overflow_cpu[0])
+                else:
+                    ovf = int(self.overflow_gpu[0])
+                if ovf != 0:
+                    # Phase 1 already cleaned `slot_buf` back to 100% `-inf` before returning.
+                    return None
         else:
-            if self.overflow_gpu is None or self.overflow_gpu.device != device:
-                self.overflow_gpu = torch.zeros((1,), dtype=torch.int32, device=device)
-            err = int(
-                lib.cert2_scatter_survivors_checked(
-                    ctypes.c_void_p(gathered_c.data_ptr()),
-                    ctypes.c_void_p(logits_view.data_ptr()),
-                    ctypes.c_void_p(self.overflow_gpu.data_ptr()),
-                    int(tp_size),
-                    int(m),
-                    int(org_vocab_size),
-                    int(s_cap),
-                    st,
+            if self.logits_slot_dirty[slot]:
+                prev_pkt = self.logits_slot_prev_pkt[slot]
+                err = int(
+                    lib.cert2_reset_survivors(
+                        ctypes.c_void_p(prev_pkt.data_ptr()),
+                        ctypes.c_void_p(slot_buf.data_ptr()),
+                        int(self.logits_slot_prev_tp[slot]),
+                        int(self.logits_slot_prev_m[slot]),
+                        int(org_vocab_size),
+                        int(self.logits_slot_prev_scap[slot]),
+                        st,
+                    )
                 )
-            )
-            if err != 0:
-                raise RuntimeError(
-                    f"cert2_scatter_survivors_checked failed with CUDA error {err}"
+                if err != 0:
+                    raise RuntimeError(
+                        f"cert2_reset_survivors failed with CUDA error {err}"
+                    )
+                self.logits_slot_dirty[slot] = False
+                self.logits_slot_prev_pkt[slot] = None
+
+            if is_draft:
+                err = int(
+                    lib.cert2_scatter_survivors(
+                        ctypes.c_void_p(gathered_c.data_ptr()),
+                        ctypes.c_void_p(logits_view.data_ptr()),
+                        int(tp_size),
+                        int(m),
+                        int(org_vocab_size),
+                        int(s_cap),
+                        st,
+                    )
                 )
-            if cur_stream is not None and self.overflow_event is not None:
-                self.overflow_cpu.copy_(self.overflow_gpu, non_blocking=True)
-                self.overflow_event.record(cur_stream)
-                self.overflow_event.synchronize()
-                ovf = int(self.overflow_cpu[0])
+                if err != 0:
+                    raise RuntimeError(
+                        f"cert2_scatter_survivors failed with CUDA error {err}"
+                    )
             else:
-                ovf = int(self.overflow_gpu[0])
-            if ovf != 0:
-                # Every CTA exited before writing any float (`slot_buf` remains 100% `-inf`).
-                return None
+                if self.overflow_gpu is None or self.overflow_gpu.device != device:
+                    self.overflow_gpu = torch.zeros(
+                        (1,), dtype=torch.int32, device=device
+                    )
+                err = int(
+                    lib.cert2_scatter_survivors_checked(
+                        ctypes.c_void_p(gathered_c.data_ptr()),
+                        ctypes.c_void_p(logits_view.data_ptr()),
+                        ctypes.c_void_p(self.overflow_gpu.data_ptr()),
+                        int(tp_size),
+                        int(m),
+                        int(org_vocab_size),
+                        int(s_cap),
+                        st,
+                    )
+                )
+                if err != 0:
+                    raise RuntimeError(
+                        f"cert2_scatter_survivors_checked failed with CUDA error {err}"
+                    )
+                if cur_stream is not None and self.overflow_event is not None:
+                    self.overflow_cpu.copy_(self.overflow_gpu, non_blocking=True)
+                    self.overflow_event.record(cur_stream)
+                    self.overflow_event.synchronize()
+                    ovf = int(self.overflow_cpu[0])
+                else:
+                    ovf = int(self.overflow_gpu[0])
+                if ovf != 0:
+                    # Every CTA exited before writing any float (`slot_buf` remains 100% `-inf`).
+                    return None
 
         if do_tp1_swap:
             kept_pkt = gathered_c
@@ -608,9 +785,12 @@ def try_cert2_screened_get_logits(
     )
     if out_dtype not in (torch.float32, torch.bfloat16):
         return None
-    if hidden_states.dtype != torch.bfloat16 or not hidden_states.is_cuda:
+    allow_cpu_host = bool(getattr(lm_head, "_cert2_allow_cpu_host_lib", False))
+    if hidden_states.dtype != torch.bfloat16 or (
+        not hidden_states.is_cuda and not allow_cpu_host
+    ):
         return None
-    if torch.cuda.is_current_stream_capturing():
+    if hidden_states.is_cuda and torch.cuda.is_current_stream_capturing():
         return None
 
     flat = hidden_states.reshape(-1, hidden_states.shape[-1])
@@ -627,11 +807,12 @@ def try_cert2_screened_get_logits(
         # Non-all_gather rank-0-only gather mode is unused on CUDA V1; fall back cleanly.
         return None
 
-    from vllm.distributed import tensor_model_parallel_all_gather
-
     dev = flat.device
     flat_c = flat.contiguous()
     tp_size = int(getattr(lm_head, "tp_size", 1))
+    all_gather_fn = getattr(lm_head, "_cert2_all_gather_fn", None)
+    if tp_size > 1 and all_gather_fn is None:
+        from vllm.distributed import tensor_model_parallel_all_gather as all_gather_fn
     s_cap = cert2_effective_survivor_cap(m, tp_size)
     cert2_w.ensure_workspace(m, s_cap, dev)
 
@@ -639,7 +820,9 @@ def try_cert2_screened_get_logits(
     shard_indices = getattr(lm_head, "shard_indices", None)
     vocab_start = int(getattr(shard_indices, "org_vocab_start_index", 0))
     n_valid = valid_vocab_rows_on_shard(lm_head, org_vocab_size, cert2_w.n)
-    st = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+    st = ctypes.c_void_p(
+        torch.cuda.current_stream(dev).cuda_stream if hidden_states.is_cuda else 0
+    )
 
     exp_idx = ctx.expanded_idx_mapping
     max_num_reqs = min(
@@ -649,30 +832,38 @@ def try_cert2_screened_get_logits(
     if int(exp_idx.shape[0]) < m or max_num_reqs <= 0:
         return None
     exp_idx = exp_idx[:m]
-    if exp_idx.dtype != torch.int64:
+    use_v3_fused = (
+        is_cert2_fused_pipeline_enabled()
+        and hasattr(lib, "cert2_quant_act_and_screen_v3")
+        and hasattr(lib, "cert2_compact_and_eval_bf12_v3")
+        and exp_idx.dtype in (torch.int32, torch.int64)
+    )
+    if not use_v3_fused and exp_idx.dtype != torch.int64:
         exp_idx = exp_idx.to(torch.int64)
     exp_idx_c = exp_idx.contiguous()
+    idx_is_i32 = int(exp_idx_c.dtype == torch.int32)
 
-    use_coupled_gumbel = (
-        ctx.seeds_gpu is not None
-        and ctx.pos_gpu is not None
-        and hasattr(lib, "cert2_quant_act_and_screen_ex")
-        and hasattr(lib, "cert2_compact_and_eval_bf12_ex")
-    )
-    pos_c = None
-    if use_coupled_gumbel:
-        max_num_reqs = min(max_num_reqs, int(ctx.seeds_gpu.shape[0]))
-        if int(ctx.pos_gpu.shape[0]) < m or max_num_reqs <= 0:
-            return None
-        pos_c = (
-            ctx.pos_gpu[:m].contiguous()
-            if ctx.pos_gpu.dtype == torch.int64
-            else ctx.pos_gpu[:m].to(torch.int64).contiguous()
+    pkt_words = 1 + m + m * s_cap
+    local_pkt = cert2_w.packet_buf[:, :pkt_words]
+    lut0, lut1, lut2, lut3 = bf12_w.lut_u32
+
+    if use_v3_fused:
+        has_gumbel_inputs = (
+            ctx.seeds_gpu is not None and ctx.pos_gpu is not None
         )
+        pos_c = None
+        pos_is_i32 = 0
+        if has_gumbel_inputs:
+            max_num_reqs = min(max_num_reqs, int(ctx.seeds_gpu.shape[0]))
+            if int(ctx.pos_gpu.shape[0]) < m or max_num_reqs <= 0:
+                return None
+            if ctx.pos_gpu.dtype in (torch.int32, torch.int64):
+                pos_c = ctx.pos_gpu[:m].contiguous()
+            else:
+                pos_c = ctx.pos_gpu[:m].to(torch.int64).contiguous()
+            pos_is_i32 = int(pos_c.dtype == torch.int32)
 
-    # Stage A + B: quantize activations & compute outward-rounded (UB, local_LB_max).
-    if use_coupled_gumbel and pos_c is not None:
-        err = lib.cert2_quant_act_and_screen_ex(
+        err = lib.cert2_quant_act_and_screen_v3(
             ctypes.c_void_p(flat_c.data_ptr()),
             ctypes.c_void_p(cert2_w.q_w.data_ptr()),
             ctypes.c_void_p(cert2_w.s_w.data_ptr()),
@@ -684,11 +875,20 @@ def try_cert2_screened_get_logits(
             ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
             ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
             ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
+            ctypes.c_void_p(cert2_w.cta_lb_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.cta_arrival_cnt.data_ptr()),
+            ctypes.c_void_p(local_pkt.data_ptr()),
             ctypes.c_void_p(exp_idx_c.data_ptr()),
+            idx_is_i32,
             ctypes.c_void_p(ctx.temperature_gpu.data_ptr()),
             ctypes.c_void_p(ctx.min_p_gpu.data_ptr()),
-            ctypes.c_void_p(ctx.seeds_gpu.data_ptr()),
-            ctypes.c_void_p(pos_c.data_ptr()),
+            ctypes.c_void_p(ctx.seeds_gpu.data_ptr())
+            if pos_c is not None
+            else ctypes.c_void_p(0),
+            ctypes.c_void_p(pos_c.data_ptr())
+            if pos_c is not None
+            else ctypes.c_void_p(0),
+            pos_is_i32,
             ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
             ctypes.c_void_p(cert2_w.row_temp_buf.data_ptr()),
             ctypes.c_void_p(cert2_w.row_word_seed_buf.data_ptr()),
@@ -698,48 +898,30 @@ def try_cert2_screened_get_logits(
             cert2_w.k,
             vocab_start,
             max_num_reqs,
+            1 if ctx.is_draft else 0,
+            1,
             st,
         )
-    else:
-        err = lib.cert2_quant_act_and_screen(
-            ctypes.c_void_p(flat_c.data_ptr()),
-            ctypes.c_void_p(cert2_w.q_w.data_ptr()),
-            ctypes.c_void_p(cert2_w.s_w.data_ptr()),
-            ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
-            ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
-            ctypes.c_void_p(cert2_w.q_x.data_ptr()),
-            ctypes.c_void_p(cert2_w.s_x.data_ptr()),
-            ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
-            ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
-            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
-            ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
-            m,
-            cert2_w.n,
-            n_valid,
-            cert2_w.k,
-            st,
-        )
-    if err != 0:
-        raise RuntimeError(f"cert2_quant_act_and_screen failed with CUDA error {err}")
+        if err != 0:
+            raise RuntimeError(
+                f"cert2_quant_act_and_screen_v3 failed with CUDA error {err}"
+            )
 
-    local_lb = cert2_w.local_lb_max[:m]
-    if tp_size > 1:
-        gathered_lb = tensor_model_parallel_all_gather(local_lb.unsqueeze(0), dim=0)
-        global_lb_star = gathered_lb.max(dim=0).values
-    else:
-        global_lb_star = local_lb
+        local_lb = cert2_w.local_lb_max[:m]
+        if tp_size > 1:
+            lb_in = all_gather_fn(local_lb.unsqueeze(0), dim=0).contiguous()
+            lb_tp = tp_size
+        else:
+            lb_in = local_lb
+            lb_tp = 1
 
-    # Stage C: compact survivors & evaluate exact BF12+CSR FP32 dot products.
-    pkt_words = 1 + m + m * s_cap
-    local_pkt = cert2_w.packet_buf[:, :pkt_words]
-    lut0, lut1, lut2, lut3 = bf12_w.lut_u32
-
-    if use_coupled_gumbel and pos_c is not None:
-        err = lib.cert2_compact_and_eval_bf12_ex(
+        err = lib.cert2_compact_and_eval_bf12_v3(
             ctypes.c_void_p(flat_c.data_ptr()),
             ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
-            ctypes.c_void_p(global_lb_star.data_ptr()),
+            ctypes.c_void_p(lb_in.data_ptr()),
+            lb_tp,
             ctypes.c_void_p(exp_idx_c.data_ptr()),
+            idx_is_i32,
             ctypes.c_void_p(ctx.temperature_gpu.data_ptr()),
             ctypes.c_void_p(ctx.min_p_gpu.data_ptr()),
             ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
@@ -759,47 +941,154 @@ def try_cert2_screened_get_logits(
             vocab_start,
             s_cap,
             max_num_reqs,
+            1 if ctx.is_draft else 0,
+            1,
             st,
         )
+        if err != 0:
+            raise RuntimeError(
+                f"cert2_compact_and_eval_bf12_v3 failed with CUDA error {err}"
+            )
     else:
-        err = lib.cert2_compact_and_eval_bf12(
-            ctypes.c_void_p(flat_c.data_ptr()),
-            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
-            ctypes.c_void_p(global_lb_star.data_ptr()),
-            ctypes.c_void_p(exp_idx_c.data_ptr()),
-            ctypes.c_void_p(ctx.temperature_gpu.data_ptr()),
-            ctypes.c_void_p(ctx.min_p_gpu.data_ptr()),
-            ctypes.c_void_p(cert2_w.survivor_rows.data_ptr()),
-            ctypes.c_void_p(bf12_w.packed_dense.data_ptr()),
-            ctypes.c_void_p(bf12_w.csr_row_ptr.data_ptr()),
-            ctypes.c_void_p(bf12_w.csr_col_val.data_ptr()),
-            lut0,
-            lut1,
-            lut2,
-            lut3,
-            ctypes.c_void_p(local_pkt.data_ptr()),
-            m,
-            cert2_w.n,
-            n_valid,
-            cert2_w.k,
-            vocab_start,
-            s_cap,
-            max_num_reqs,
-            st,
+        use_coupled_gumbel = (
+            ctx.seeds_gpu is not None
+            and ctx.pos_gpu is not None
+            and hasattr(lib, "cert2_quant_act_and_screen_ex")
+            and hasattr(lib, "cert2_compact_and_eval_bf12_ex")
         )
-    if err != 0:
-        raise RuntimeError(f"cert2_compact_and_eval_bf12 failed with CUDA error {err}")
+        pos_c = None
+        if use_coupled_gumbel:
+            max_num_reqs = min(max_num_reqs, int(ctx.seeds_gpu.shape[0]))
+            if int(ctx.pos_gpu.shape[0]) < m or max_num_reqs <= 0:
+                return None
+            pos_c = (
+                ctx.pos_gpu[:m].contiguous()
+                if ctx.pos_gpu.dtype == torch.int64
+                else ctx.pos_gpu[:m].to(torch.int64).contiguous()
+            )
+
+        # Stage A + B: quantize activations & compute outward-rounded (UB, local_LB_max).
+        if use_coupled_gumbel and pos_c is not None:
+            err = lib.cert2_quant_act_and_screen_ex(
+                ctypes.c_void_p(flat_c.data_ptr()),
+                ctypes.c_void_p(cert2_w.q_w.data_ptr()),
+                ctypes.c_void_p(cert2_w.s_w.data_ptr()),
+                ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
+                ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
+                ctypes.c_void_p(cert2_w.q_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.s_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+                ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
+                ctypes.c_void_p(exp_idx_c.data_ptr()),
+                ctypes.c_void_p(ctx.temperature_gpu.data_ptr()),
+                ctypes.c_void_p(ctx.min_p_gpu.data_ptr()),
+                ctypes.c_void_p(ctx.seeds_gpu.data_ptr()),
+                ctypes.c_void_p(pos_c.data_ptr()),
+                ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
+                ctypes.c_void_p(cert2_w.row_temp_buf.data_ptr()),
+                ctypes.c_void_p(cert2_w.row_word_seed_buf.data_ptr()),
+                m,
+                cert2_w.n,
+                n_valid,
+                cert2_w.k,
+                vocab_start,
+                max_num_reqs,
+                st,
+            )
+        else:
+            err = lib.cert2_quant_act_and_screen(
+                ctypes.c_void_p(flat_c.data_ptr()),
+                ctypes.c_void_p(cert2_w.q_w.data_ptr()),
+                ctypes.c_void_p(cert2_w.s_w.data_ptr()),
+                ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
+                ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
+                ctypes.c_void_p(cert2_w.q_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.s_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+                ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
+                m,
+                cert2_w.n,
+                n_valid,
+                cert2_w.k,
+                st,
+            )
+        if err != 0:
+            raise RuntimeError(
+                f"cert2_quant_act_and_screen failed with CUDA error {err}"
+            )
+
+        local_lb = cert2_w.local_lb_max[:m]
+        if tp_size > 1:
+            gathered_lb = all_gather_fn(local_lb.unsqueeze(0), dim=0)
+            global_lb_star = gathered_lb.max(dim=0).values
+        else:
+            global_lb_star = local_lb
+
+        # Stage C: compact survivors & evaluate exact BF12+CSR FP32 dot products.
+        if use_coupled_gumbel and pos_c is not None:
+            err = lib.cert2_compact_and_eval_bf12_ex(
+                ctypes.c_void_p(flat_c.data_ptr()),
+                ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+                ctypes.c_void_p(global_lb_star.data_ptr()),
+                ctypes.c_void_p(exp_idx_c.data_ptr()),
+                ctypes.c_void_p(ctx.temperature_gpu.data_ptr()),
+                ctypes.c_void_p(ctx.min_p_gpu.data_ptr()),
+                ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
+                ctypes.c_void_p(cert2_w.survivor_rows.data_ptr()),
+                ctypes.c_void_p(bf12_w.packed_dense.data_ptr()),
+                ctypes.c_void_p(bf12_w.csr_row_ptr.data_ptr()),
+                ctypes.c_void_p(bf12_w.csr_col_val.data_ptr()),
+                lut0,
+                lut1,
+                lut2,
+                lut3,
+                ctypes.c_void_p(local_pkt.data_ptr()),
+                m,
+                cert2_w.n,
+                n_valid,
+                cert2_w.k,
+                vocab_start,
+                s_cap,
+                max_num_reqs,
+                st,
+            )
+        else:
+            err = lib.cert2_compact_and_eval_bf12(
+                ctypes.c_void_p(flat_c.data_ptr()),
+                ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+                ctypes.c_void_p(global_lb_star.data_ptr()),
+                ctypes.c_void_p(exp_idx_c.data_ptr()),
+                ctypes.c_void_p(ctx.temperature_gpu.data_ptr()),
+                ctypes.c_void_p(ctx.min_p_gpu.data_ptr()),
+                ctypes.c_void_p(cert2_w.survivor_rows.data_ptr()),
+                ctypes.c_void_p(bf12_w.packed_dense.data_ptr()),
+                ctypes.c_void_p(bf12_w.csr_row_ptr.data_ptr()),
+                ctypes.c_void_p(bf12_w.csr_col_val.data_ptr()),
+                lut0,
+                lut1,
+                lut2,
+                lut3,
+                ctypes.c_void_p(local_pkt.data_ptr()),
+                m,
+                cert2_w.n,
+                n_valid,
+                cert2_w.k,
+                vocab_start,
+                s_cap,
+                max_num_reqs,
+                st,
+            )
+        if err != 0:
+            raise RuntimeError(
+                f"cert2_compact_and_eval_bf12 failed with CUDA error {err}"
+            )
 
     # Stage D: compact SparkNet one-shot RDMA all_gather (<256 KiB) + device-checked scatter.
-    # Enqueue `-inf` fill + `cert2_scatter_survivors_checked` BEFORE reading the 4-byte
-    # pinned overflow flag via event sync: eliminates `aten::ne` + `aten::any` kernels and
-    # keeps the GPU saturated across scatter in the >99.9% zero-overflow case while
-    # deterministically falling back (`return None` -> `bf12_csr_gemv`) if any rank overflowed.
-    gathered_pkt = (
-        tensor_model_parallel_all_gather(local_pkt, dim=0)
-        if tp_size > 1
-        else local_pkt
-    )
+    gathered_pkt = all_gather_fn(local_pkt, dim=0) if tp_size > 1 else local_pkt
     if is_cert2_sparse_reset_enabled() and hasattr(lib, "cert2_reset_survivors"):
         logits_out = cert2_w.scatter_survivors_persistent(
             lib=lib,
@@ -812,6 +1101,8 @@ def try_cert2_screened_get_logits(
             device=dev,
             stream_ptr=int(st.value or 0),
             swap_tp1_packet_buf=(tp_size == 1),
+            idx_mapping=exp_idx_c if ctx.is_draft else None,
+            idx_mapping_is_i32=idx_is_i32,
         )
         if logits_out is None:
             return None
@@ -823,15 +1114,29 @@ def try_cert2_screened_get_logits(
             device=dev,
         )
         if ctx.is_draft:
-            err = lib.cert2_scatter_survivors(
-                ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
-                ctypes.c_void_p(logits_out.data_ptr()),
-                tp_size,
-                m,
-                org_vocab_size,
-                s_cap,
-                st,
-            )
+            if hasattr(lib, "cert2_scatter_survivors_v3"):
+                err = lib.cert2_scatter_survivors_v3(
+                    ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
+                    ctypes.c_void_p(logits_out.data_ptr()),
+                    ctypes.c_void_p(exp_idx_c.data_ptr()),
+                    idx_is_i32,
+                    tp_size,
+                    m,
+                    org_vocab_size,
+                    s_cap,
+                    1,
+                    st,
+                )
+            else:
+                err = lib.cert2_scatter_survivors(
+                    ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
+                    ctypes.c_void_p(logits_out.data_ptr()),
+                    tp_size,
+                    m,
+                    org_vocab_size,
+                    s_cap,
+                    st,
+                )
             if err != 0:
                 raise RuntimeError(
                     f"cert2_scatter_survivors failed with CUDA error {err}"
@@ -851,11 +1156,15 @@ def try_cert2_screened_get_logits(
                 raise RuntimeError(
                     f"cert2_scatter_survivors_checked failed with CUDA error {err}"
                 )
-            cur_stream = torch.cuda.current_stream(dev)
-            cert2_w.overflow_cpu.copy_(cert2_w.overflow_gpu, non_blocking=True)
-            cert2_w.overflow_event.record(cur_stream)
-            cert2_w.overflow_event.synchronize()
-            if int(cert2_w.overflow_cpu[0]) != 0:
+            if hidden_states.is_cuda and cert2_w.overflow_event is not None:
+                cur_stream = torch.cuda.current_stream(dev)
+                cert2_w.overflow_cpu.copy_(cert2_w.overflow_gpu, non_blocking=True)
+                cert2_w.overflow_event.record(cur_stream)
+                cert2_w.overflow_event.synchronize()
+                ovf_flag = int(cert2_w.overflow_cpu[0])
+            else:
+                ovf_flag = int(cert2_w.overflow_gpu[0])
+            if ovf_flag != 0:
                 # Rank-symmetric overflow (> s_cap survivors on at least one shard): fall back cleanly.
                 return None
 
@@ -884,9 +1193,14 @@ def try_cert2_get_top_tokens(
         or float(getattr(logits_processor, "scale", 1.0)) <= 0.0
     ):
         return None
-    if torch is None or hidden_states.dtype != torch.bfloat16 or not hidden_states.is_cuda:
+    allow_cpu_host = bool(getattr(lm_head, "_cert2_allow_cpu_host_lib", False))
+    if (
+        torch is None
+        or hidden_states.dtype != torch.bfloat16
+        or (not hidden_states.is_cuda and not allow_cpu_host)
+    ):
         return None
-    if torch.cuda.is_current_stream_capturing():
+    if hidden_states.is_cuda and torch.cuda.is_current_stream_capturing():
         return None
 
     flat = hidden_states.reshape(-1, hidden_states.shape[-1])
@@ -900,11 +1214,12 @@ def try_cert2_get_top_tokens(
     if bf12_w is None or cert2_w is None or lib is None:
         return None
 
-    from vllm.distributed import tensor_model_parallel_all_gather
-
     dev = flat.device
     flat_c = flat.contiguous()
     tp_size = int(getattr(lm_head, "tp_size", 1))
+    all_gather_fn = getattr(lm_head, "_cert2_all_gather_fn", None)
+    if tp_size > 1 and all_gather_fn is None:
+        from vllm.distributed import tensor_model_parallel_all_gather as all_gather_fn
     s_cap = cert2_effective_survivor_cap(m, tp_size)
     cert2_w.ensure_workspace(m, s_cap, dev)
 
@@ -912,94 +1227,224 @@ def try_cert2_get_top_tokens(
     shard_indices = getattr(lm_head, "shard_indices", None)
     vocab_start = int(getattr(shard_indices, "org_vocab_start_index", 0))
     n_valid = valid_vocab_rows_on_shard(lm_head, org_vocab_size, cert2_w.n)
-    cur_stream = torch.cuda.current_stream(dev)
-    st = ctypes.c_void_p(cur_stream.cuda_stream)
+    cur_stream = torch.cuda.current_stream(dev) if hidden_states.is_cuda else None
+    st = ctypes.c_void_p(cur_stream.cuda_stream if cur_stream is not None else 0)
 
-    err = lib.cert2_quant_act_and_screen(
-        ctypes.c_void_p(flat_c.data_ptr()),
-        ctypes.c_void_p(cert2_w.q_w.data_ptr()),
-        ctypes.c_void_p(cert2_w.s_w.data_ptr()),
-        ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
-        ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
-        ctypes.c_void_p(cert2_w.q_x.data_ptr()),
-        ctypes.c_void_p(cert2_w.s_x.data_ptr()),
-        ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
-        ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
-        ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
-        ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
-        m,
-        cert2_w.n,
-        n_valid,
-        cert2_w.k,
-        st,
-    )
-    if err != 0:
-        raise RuntimeError(f"cert2_quant_act_and_screen failed with CUDA error {err}")
-
-    local_lb = cert2_w.local_lb_max[:m]
-    if tp_size > 1:
-        gathered_lb = tensor_model_parallel_all_gather(local_lb.unsqueeze(0), dim=0)
-        global_lb_star = gathered_lb.max(dim=0).values
-    else:
-        global_lb_star = local_lb
-
+    active_ctx = _ACTIVE_CERT2_CTX.get()
+    is_draft = bool(active_ctx is not None and active_ctx.is_draft)
     pkt_words = 1 + m + m * s_cap
     local_pkt = cert2_w.packet_buf[:, :pkt_words]
     lut0, lut1, lut2, lut3 = bf12_w.lut_u32
 
-    err = lib.cert2_compact_and_eval_bf12(
-        ctypes.c_void_p(flat_c.data_ptr()),
-        ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
-        ctypes.c_void_p(global_lb_star.data_ptr()),
-        ctypes.c_void_p(cert2_w.greedy_idx_gpu.data_ptr()),
-        ctypes.c_void_p(cert2_w.greedy_temp_gpu.data_ptr()),
-        ctypes.c_void_p(cert2_w.greedy_minp_gpu.data_ptr()),
-        ctypes.c_void_p(cert2_w.survivor_rows.data_ptr()),
-        ctypes.c_void_p(bf12_w.packed_dense.data_ptr()),
-        ctypes.c_void_p(bf12_w.csr_row_ptr.data_ptr()),
-        ctypes.c_void_p(bf12_w.csr_col_val.data_ptr()),
-        lut0,
-        lut1,
-        lut2,
-        lut3,
-        ctypes.c_void_p(local_pkt.data_ptr()),
-        m,
-        cert2_w.n,
-        n_valid,
-        cert2_w.k,
-        vocab_start,
-        s_cap,
-        1,
-        st,
+    use_v3_fused = (
+        is_cert2_fused_pipeline_enabled()
+        and hasattr(lib, "cert2_quant_act_and_screen_v3")
+        and hasattr(lib, "cert2_compact_and_eval_bf12_v3")
     )
-    if err != 0:
-        raise RuntimeError(f"cert2_compact_and_eval_bf12 failed with CUDA error {err}")
+    idx_c = None
+    idx_is_i32 = 0
+    if (
+        is_draft
+        and active_ctx is not None
+        and getattr(active_ctx, "expanded_idx_mapping", None) is not None
+        and int(active_ctx.expanded_idx_mapping.shape[0]) >= m
+        and active_ctx.expanded_idx_mapping.dtype in (torch.int32, torch.int64)
+    ):
+        idx_c = active_ctx.expanded_idx_mapping[:m].contiguous()
+        idx_is_i32 = int(idx_c.dtype == torch.int32)
 
-    gathered_pkt = (
-        tensor_model_parallel_all_gather(local_pkt, dim=0)
-        if tp_size > 1
-        else local_pkt
-    )
-    err = lib.cert2_packet_argmax(
-        ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
-        ctypes.c_void_p(cert2_w.argmax_buf.data_ptr()),
-        ctypes.c_void_p(cert2_w.max_logit_buf.data_ptr()),
-        ctypes.c_void_p(cert2_w.overflow_gpu.data_ptr()),
-        tp_size,
-        m,
-        org_vocab_size,
-        s_cap,
-        st,
-    )
+    if use_v3_fused:
+        err = lib.cert2_quant_act_and_screen_v3(
+            ctypes.c_void_p(flat_c.data_ptr()),
+            ctypes.c_void_p(cert2_w.q_w.data_ptr()),
+            ctypes.c_void_p(cert2_w.s_w.data_ptr()),
+            ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
+            ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
+            ctypes.c_void_p(cert2_w.q_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.s_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
+            ctypes.c_void_p(cert2_w.cta_lb_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.cta_arrival_cnt.data_ptr()),
+            ctypes.c_void_p(local_pkt.data_ptr()),
+            ctypes.c_void_p(idx_c.data_ptr()) if idx_c is not None else ctypes.c_void_p(0),
+            idx_is_i32,
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            0,
+            ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.row_temp_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.row_word_seed_buf.data_ptr()),
+            m,
+            cert2_w.n,
+            n_valid,
+            cert2_w.k,
+            vocab_start,
+            1,
+            1 if is_draft else 0,
+            1,
+            st,
+        )
+        if err != 0:
+            raise RuntimeError(
+                f"cert2_quant_act_and_screen_v3 failed with CUDA error {err}"
+            )
+
+        local_lb = cert2_w.local_lb_max[:m]
+        if tp_size > 1:
+            lb_in = all_gather_fn(local_lb.unsqueeze(0), dim=0).contiguous()
+            lb_tp = tp_size
+        else:
+            lb_in = local_lb
+            lb_tp = 1
+
+        err = lib.cert2_compact_and_eval_bf12_v3(
+            ctypes.c_void_p(flat_c.data_ptr()),
+            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+            ctypes.c_void_p(lb_in.data_ptr()),
+            lb_tp,
+            ctypes.c_void_p(cert2_w.greedy_idx_gpu.data_ptr())
+            if idx_c is None
+            else ctypes.c_void_p(idx_c.data_ptr()),
+            0 if idx_c is None else idx_is_i32,
+            ctypes.c_void_p(cert2_w.greedy_temp_gpu.data_ptr())
+            if idx_c is None
+            else ctypes.c_void_p(active_ctx.temperature_gpu.data_ptr()),
+            ctypes.c_void_p(cert2_w.greedy_minp_gpu.data_ptr())
+            if idx_c is None
+            else ctypes.c_void_p(active_ctx.min_p_gpu.data_ptr()),
+            ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.survivor_rows.data_ptr()),
+            ctypes.c_void_p(bf12_w.packed_dense.data_ptr()),
+            ctypes.c_void_p(bf12_w.csr_row_ptr.data_ptr()),
+            ctypes.c_void_p(bf12_w.csr_col_val.data_ptr()),
+            lut0,
+            lut1,
+            lut2,
+            lut3,
+            ctypes.c_void_p(local_pkt.data_ptr()),
+            m,
+            cert2_w.n,
+            n_valid,
+            cert2_w.k,
+            vocab_start,
+            s_cap,
+            1
+            if idx_c is None
+            else int(active_ctx.temperature_gpu.shape[0]),
+            1 if is_draft else 0,
+            1,
+            st,
+        )
+        if err != 0:
+            raise RuntimeError(
+                f"cert2_compact_and_eval_bf12_v3 failed with CUDA error {err}"
+            )
+    else:
+        err = lib.cert2_quant_act_and_screen(
+            ctypes.c_void_p(flat_c.data_ptr()),
+            ctypes.c_void_p(cert2_w.q_w.data_ptr()),
+            ctypes.c_void_p(cert2_w.s_w.data_ptr()),
+            ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
+            ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
+            ctypes.c_void_p(cert2_w.q_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.s_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
+            m,
+            cert2_w.n,
+            n_valid,
+            cert2_w.k,
+            st,
+        )
+        if err != 0:
+            raise RuntimeError(
+                f"cert2_quant_act_and_screen failed with CUDA error {err}"
+            )
+
+        local_lb = cert2_w.local_lb_max[:m]
+        if tp_size > 1:
+            gathered_lb = all_gather_fn(local_lb.unsqueeze(0), dim=0)
+            global_lb_star = gathered_lb.max(dim=0).values
+        else:
+            global_lb_star = local_lb
+
+        err = lib.cert2_compact_and_eval_bf12(
+            ctypes.c_void_p(flat_c.data_ptr()),
+            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+            ctypes.c_void_p(global_lb_star.data_ptr()),
+            ctypes.c_void_p(cert2_w.greedy_idx_gpu.data_ptr()),
+            ctypes.c_void_p(cert2_w.greedy_temp_gpu.data_ptr()),
+            ctypes.c_void_p(cert2_w.greedy_minp_gpu.data_ptr()),
+            ctypes.c_void_p(cert2_w.survivor_rows.data_ptr()),
+            ctypes.c_void_p(bf12_w.packed_dense.data_ptr()),
+            ctypes.c_void_p(bf12_w.csr_row_ptr.data_ptr()),
+            ctypes.c_void_p(bf12_w.csr_col_val.data_ptr()),
+            lut0,
+            lut1,
+            lut2,
+            lut3,
+            ctypes.c_void_p(local_pkt.data_ptr()),
+            m,
+            cert2_w.n,
+            n_valid,
+            cert2_w.k,
+            vocab_start,
+            s_cap,
+            1,
+            st,
+        )
+        if err != 0:
+            raise RuntimeError(
+                f"cert2_compact_and_eval_bf12 failed with CUDA error {err}"
+            )
+
+    gathered_pkt = all_gather_fn(local_pkt, dim=0) if tp_size > 1 else local_pkt
+    if hasattr(lib, "cert2_packet_argmax_v3"):
+        err = lib.cert2_packet_argmax_v3(
+            ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
+            ctypes.c_void_p(idx_c.data_ptr()) if idx_c is not None else ctypes.c_void_p(0),
+            idx_is_i32,
+            ctypes.c_void_p(cert2_w.argmax_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.max_logit_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.overflow_gpu.data_ptr()),
+            tp_size,
+            m,
+            org_vocab_size,
+            s_cap,
+            1 if is_draft else 0,
+            st,
+        )
+    else:
+        err = lib.cert2_packet_argmax(
+            ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
+            ctypes.c_void_p(cert2_w.argmax_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.max_logit_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.overflow_gpu.data_ptr()),
+            tp_size,
+            m,
+            org_vocab_size,
+            s_cap,
+            st,
+        )
     if err != 0:
         raise RuntimeError(f"cert2_packet_argmax failed with CUDA error {err}")
 
-    active_ctx = _ACTIVE_CERT2_CTX.get()
-    if active_ctx is None or not active_ctx.is_draft:
-        cert2_w.overflow_cpu.copy_(cert2_w.overflow_gpu, non_blocking=True)
-        cert2_w.overflow_event.record(cur_stream)
-        cert2_w.overflow_event.synchronize()
-        if int(cert2_w.overflow_cpu[0]) != 0:
+    if not is_draft:
+        if cur_stream is not None and cert2_w.overflow_event is not None:
+            cert2_w.overflow_cpu.copy_(cert2_w.overflow_gpu, non_blocking=True)
+            cert2_w.overflow_event.record(cur_stream)
+            cert2_w.overflow_event.synchronize()
+            ovf_val = int(cert2_w.overflow_cpu[0])
+        else:
+            ovf_val = int(cert2_w.overflow_gpu[0])
+        if ovf_val != 0:
             return None
     return cert2_w.argmax_buf[:m].clone().reshape(*hidden_states.shape[:-1])
 
@@ -1133,8 +1578,1216 @@ def install_cert2_logits_processor_hook() -> bool:
     return True
 
 
+class _HostRecordedGraphExec:
+    """Offline static-address graph replay recorder for CPU host-simulation testing.
+
+    During `with graph.record():`, every captured step appends closures bound strictly
+    to the capture-time `data_ptr()` integers and static buffer views. Calling
+    `graph.replay()` replays ONLY those frozen operations in exact capture order with
+    zero host re-binding, faithfully verifying static-pointer CUDAGraph invariants.
+    """
+
+    def __init__(self) -> None:
+        self._ops: list[Any] = []
+        self.replay_count: int = 0
+
+    def add_op(self, fn: Any) -> None:
+        self._ops.append(fn)
+
+    def replay(self) -> None:
+        self.replay_count += 1
+        for op in self._ops:
+            op()
+
+    def reset(self) -> None:
+        self._ops.clear()
+
+
+_ACTIVE_HOST_GRAPH_RECORDER: contextvars.ContextVar[_HostRecordedGraphExec | None] = (
+    contextvars.ContextVar("spark_nemochonk_host_graph_rec", default=None)
+)
+
+
+def _record_or_run_c_call(fn: Any, *c_args: Any) -> int:
+    """Execute `fn(*c_args)` now; if `_HostRecordedGraphExec` is recording, also freeze the exact C args."""
+    rec = _ACTIVE_HOST_GRAPH_RECORDER.get()
+    frozen = tuple(c_args)
+    rc = int(fn(*frozen))
+    if rec is not None:
+        def _re_exec(f: Any = fn, a: tuple[Any, ...] = frozen) -> None:
+            err = int(f(*a))
+            if err != 0:
+                raise RuntimeError(f"Captured C kernel replay failed with error {err}")
+
+        rec.add_op(_re_exec)
+    return rc
+
+
+def _resolve_spec_lm_head_and_logits_proc(spec: Any) -> tuple[Any, Any]:
+    """Locate `(lm_head, logits_processor)` on `spec.model` carrying packed `BF12+CSR` + `CERT=2` weights."""
+    model = getattr(spec, "model", None)
+    if model is None:
+        return None, None
+    lm_head = getattr(model, "lm_head", None)
+    if lm_head is None:
+        sh = getattr(model, "shared_head", None)
+        lm_head = getattr(sh, "head", None) if sh is not None else None
+    logits_proc = getattr(model, "logits_processor", None)
+    if lm_head is None or logits_proc is None:
+        return None, None
+    if (
+        getattr(lm_head, "_bf12_csr_weight", None) is None
+        or getattr(lm_head, "_cert2_packed_head", None) is None
+    ):
+        return None, None
+    if (
+        getattr(logits_proc, "soft_cap", None) is not None
+        or float(getattr(logits_proc, "scale", 1.0)) != 1.0
+    ):
+        return None, None
+    return lm_head, logits_proc
+
+
+def _resolve_gumbel_sample_fn(spec: Any) -> Any:
+    fn = getattr(spec, "_nemochonk_gumbel_sample_fn", None)
+    if callable(fn):
+        return fn
+    with contextlib.suppress(ImportError):
+        from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+
+        return gumbel_sample
+    return None
+
+
+@dataclass
+class _SpecKvGroupDescriptors:
+    num_kv_groups: int
+    block_table_ptrs: Any  # int64 [G]
+    block_table_strides: Any  # int64 [G]
+    num_blocks_gpu: Any  # int32 [G, max_r]
+    num_blocks_stride0: int
+    kernel_block_sizes: Any  # int32 [G]
+    slot_mapping_enabled: Any  # uint8 [G]
+    slot_mapping_circular: Any  # uint8 [G]
+
+
+def _extract_spec_kv_group_descriptors(
+    spec: Any,
+    device: Any,
+) -> _SpecKvGroupDescriptors | None:
+    """Extract persistent multi-group KV block-table descriptors for `cert2_mtp_advance_step`."""
+    bt_obj = getattr(spec, "block_tables", None)
+    if bt_obj is None:
+        return None
+    if int(getattr(bt_obj, "cp_size", 1) or 1) != 1:
+        return None
+
+    attn_groups_2d = getattr(spec, "attn_groups", None)
+    if not attn_groups_2d:
+        return None
+    flat_groups = [grp for groups in attn_groups_2d for grp in groups]
+    if not flat_groups or not all(
+        bool(getattr(grp, "supports_draft_decode_metadata_update", False))
+        for grp in flat_groups
+    ):
+        return None
+
+    bt_list = getattr(bt_obj, "input_block_tables", None)
+    if not bt_list:
+        return None
+    bt_tensors = list(bt_list)
+    num_groups = len(bt_tensors)
+    max_r = int(getattr(spec, "max_num_reqs", 0) or 0)
+    if num_groups <= 0 or max_r <= 0:
+        return None
+    for t in bt_tensors:
+        if (
+            not isinstance(t, torch.Tensor)
+            or t.dtype != torch.int32
+            or t.ndim != 2
+            or int(t.stride(1)) != 1
+            or int(t.shape[0]) < max_r
+        ):
+            return None
+
+    ptrs = torch.tensor(
+        [int(t.data_ptr()) for t in bt_tensors], dtype=torch.int64, device=device
+    )
+    strides = torch.tensor(
+        [int(t.stride(0)) for t in bt_tensors], dtype=torch.int64, device=device
+    )
+
+    raw_nb = getattr(bt_obj, "num_blocks", None)
+    if (
+        isinstance(raw_nb, torch.Tensor)
+        and raw_nb.dtype == torch.int32
+        and raw_nb.ndim == 2
+        and int(raw_nb.shape[0]) >= num_groups
+        and int(raw_nb.shape[1]) >= max_r
+        and int(raw_nb.stride(1)) == 1
+        and raw_nb.device == device
+    ):
+        num_blocks_gpu = raw_nb
+        nb_stride0 = int(raw_nb.stride(0))
+    else:
+        num_blocks_gpu = torch.empty(
+            (num_groups, max_r), dtype=torch.int32, device=device
+        )
+        for g_idx, t in enumerate(bt_tensors):
+            num_blocks_gpu[g_idx].fill_(int(t.shape[1]))
+        nb_stride0 = int(num_blocks_gpu.stride(0))
+
+    raw_kbs = getattr(bt_obj, "kernel_block_sizes", None)
+    if isinstance(raw_kbs, torch.Tensor):
+        kbs_list = [int(x) for x in raw_kbs.detach().cpu().tolist()[:num_groups]]
+    elif isinstance(raw_kbs, (list, tuple)) and len(raw_kbs) >= num_groups:
+        kbs_list = [int(x) for x in raw_kbs[:num_groups]]
+    else:
+        return None
+    if any(k <= 0 for k in kbs_list):
+        return None
+    kbs_gpu = torch.tensor(kbs_list, dtype=torch.int32, device=device)
+
+    raw_en = getattr(bt_obj, "slot_mapping_enabled", None)
+    if isinstance(raw_en, torch.Tensor):
+        en_list = [1 if bool(x) else 0 for x in raw_en.detach().cpu().tolist()[:num_groups]]
+    elif isinstance(raw_en, (list, tuple)) and len(raw_en) >= num_groups:
+        en_list = [1 if bool(x) else 0 for x in raw_en[:num_groups]]
+    else:
+        en_list = [1] * num_groups
+    en_gpu = torch.tensor(en_list, dtype=torch.uint8, device=device)
+
+    raw_circ = getattr(bt_obj, "slot_mapping_circular", None)
+    if isinstance(raw_circ, torch.Tensor):
+        circ_list = [
+            1 if bool(x) else 0 for x in raw_circ.detach().cpu().tolist()[:num_groups]
+        ]
+    elif isinstance(raw_circ, (list, tuple)) and len(raw_circ) >= num_groups:
+        circ_list = [1 if bool(x) else 0 for x in raw_circ[:num_groups]]
+    else:
+        circ_list = [0] * num_groups
+    circ_gpu = torch.tensor(circ_list, dtype=torch.uint8, device=device)
+
+    return _SpecKvGroupDescriptors(
+        num_kv_groups=num_groups,
+        block_table_ptrs=ptrs,
+        block_table_strides=strides,
+        num_blocks_gpu=num_blocks_gpu,
+        num_blocks_stride0=nb_stride0,
+        kernel_block_sizes=kbs_gpu,
+        slot_mapping_enabled=en_gpu,
+        slot_mapping_circular=circ_gpu,
+    )
+
+
+def _extract_indexer_decode_seq_lens(
+    attn_metadata: Any,
+    b_pad: int,
+) -> tuple[Any | None, int, bool]:
+    """Return `(indexer_decode_seq_lens_tensor, width, ok)` from decode `attn_metadata`."""
+    if not isinstance(attn_metadata, dict):
+        return None, 0, True
+    found_tensor = None
+    found_width = 0
+    for meta in attn_metadata.values():
+        decode = getattr(meta, "decode", None)
+        if decode is None:
+            continue
+        dec_sl = getattr(decode, "seq_lens", None)
+        if dec_sl is None:
+            continue
+        if (
+            not isinstance(dec_sl, torch.Tensor)
+            or dec_sl.dtype != torch.int32
+            or not dec_sl.is_contiguous()
+        ):
+            return None, 0, False
+        if dec_sl.ndim == 1:
+            if int(dec_sl.shape[0]) < b_pad:
+                return None, 0, False
+            width = 1
+        elif dec_sl.ndim == 2:
+            if int(dec_sl.shape[0]) != b_pad or int(dec_sl.shape[1]) <= 0:
+                return None, 0, False
+            width = int(dec_sl.shape[1])
+        else:
+            return None, 0, False
+        if found_tensor is None:
+            found_tensor = dec_sl
+            found_width = width
+        elif (
+            int(found_tensor.data_ptr()) != int(dec_sl.data_ptr())
+            or found_width != width
+        ):
+            return None, 0, False
+    return found_tensor, found_width, True
+
+
+def _build_decode_step1_metadata_on_dedicated_slots(
+    spec: Any,
+    b_pad: int,
+) -> tuple[Any, Any, Any | None, int] | None:
+    """Build step-1 uniform decode `attn_metadata` & `slot_mappings_by_layer` bound to `_nemochonk_decode_slot_mappings`."""
+    bt_obj = getattr(spec, "block_tables", None)
+    dec_slots = getattr(spec, "_nemochonk_decode_slot_mappings", None)
+    if bt_obj is None or dec_slots is None:
+        return None
+
+    cg_mode = None
+    with contextlib.suppress(ImportError):
+        from vllm.config.compilation import CUDAGraphMode
+
+        cg_mode = CUDAGraphMode.FULL
+    if cg_mode is None:
+        cg_mode = type("_CGFull", (), {"name": "FULL"})()
+
+    batch_desc = None
+    with contextlib.suppress(ImportError):
+        from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+        batch_desc = BatchExecutionDescriptor(
+            cg_mode=cg_mode,
+            num_tokens=b_pad,
+            num_reqs=b_pad,
+        )
+    if batch_desc is None:
+        batch_desc = type(
+            "_BatchDesc",
+            (),
+            {"cg_mode": cg_mode, "num_tokens": b_pad, "num_reqs": b_pad},
+        )()
+
+    seq_ub = getattr(spec, "_draft_seq_lens_cpu_upper_bound", None)
+    if not isinstance(seq_ub, torch.Tensor) or int(seq_ub.shape[0]) < b_pad:
+        seq_ub = torch.full(
+            (b_pad,),
+            int(getattr(spec, "max_model_len", 4096)),
+            dtype=torch.int32,
+            device="cpu",
+        )
+    else:
+        seq_ub = seq_ub[:b_pad].clone().fill_(
+            int(getattr(spec, "max_model_len", 4096))
+        )
+
+    had_orig_slots = hasattr(bt_obj, "slot_mappings")
+    orig_slots = getattr(bt_obj, "slot_mappings", None)
+    bt_obj.slot_mappings = dec_slots
+    try:
+        attn_meta = spec._build_uniform_attn_metadata(
+            batch_desc=batch_desc,
+            num_reqs=b_pad,
+            num_query_per_req=1,
+            seq_lens_cpu_upper_bound=seq_ub,
+            step=1,
+        )
+    finally:
+        if had_orig_slots:
+            bt_obj.slot_mappings = orig_slots
+        else:
+            with contextlib.suppress(AttributeError):
+                delattr(bt_obj, "slot_mappings")
+
+    if attn_meta is None:
+        return None
+    idx_sl, idx_w, idx_ok = _extract_indexer_decode_seq_lens(attn_meta, b_pad)
+    if not idx_ok:
+        return None
+
+    slot_mappings_by_layer = None
+    with contextlib.suppress(Exception):
+        from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
+
+        if getattr(spec, "kv_cache_config", None) is not None:
+            slot_mappings_by_layer = build_slot_mappings_by_layer(
+                dec_slots[:, :b_pad],
+                spec.kv_cache_config,
+            )
+    if slot_mappings_by_layer is None:
+        slot_mappings_by_layer = dec_slots[:, :b_pad]
+
+    return attn_meta, slot_mappings_by_layer, idx_sl, idx_w
+
+
+def _emit_captured_cert2_draft_sample_step(
+    *,
+    spec: Any,
+    lib: Any,
+    lm_head: Any,
+    logits_proc: Any,
+    sample_hs: Any,
+    step_s: int,
+    b_pad: int,
+    s_cap: int,
+    greedy_fast: bool,
+    gumbel_sample_fn: Any,
+    all_gather_fn: Any,
+    stream_ptr: int,
+) -> Any:
+    """Emit capture-safe `CERT=2` draft screen + survivor BF12+CSR + self-cleaning sample/argmax for step `step_s`."""
+    bf12_w = lm_head._bf12_csr_weight
+    cert2_w: Cert2PackedHead = lm_head._cert2_packed_head
+    tp_size = int(getattr(lm_head, "tp_size", 1) or 1)
+    org_vocab_size = int(logits_proc.org_vocab_size)
+    shard_indices = getattr(lm_head, "shard_indices", None)
+    vocab_start = int(getattr(shard_indices, "org_vocab_start_index", 0))
+    n_valid = valid_vocab_rows_on_shard(lm_head, org_vocab_size, cert2_w.n)
+    max_num_reqs = min(
+        int(spec.temperature.shape[0]),
+        int(spec._nemochonk_min_p.shape[0]),
+    )
+    st = ctypes.c_void_p(stream_ptr)
+
+    local_lb = spec._nemochonk_step_local_lb[step_s][:b_pad]
+    pkt_words = 1 + b_pad + b_pad * s_cap
+    local_pkt = spec._nemochonk_step_local_pkt[step_s][:, :pkt_words]
+    sampled_out = spec._nemochonk_step_sampled_tok[step_s][:b_pad]
+    lut0, lut1, lut2, lut3 = bf12_w.lut_u32
+
+    use_inline = 1 if (b_pad <= 4 and is_cert2_fused_pipeline_enabled()) else 0
+    rc_a = _record_or_run_c_call(
+        lib.cert2_quant_act_and_screen_v3,
+        ctypes.c_void_p(sample_hs.data_ptr()),
+        ctypes.c_void_p(cert2_w.q_w.data_ptr()),
+        ctypes.c_void_p(cert2_w.s_w.data_ptr()),
+        ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
+        ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
+        ctypes.c_void_p(cert2_w.q_x.data_ptr()),
+        ctypes.c_void_p(cert2_w.s_x.data_ptr()),
+        ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
+        ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
+        ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+        ctypes.c_void_p(local_lb.data_ptr()),
+        ctypes.c_void_p(cert2_w.cta_lb_buf.data_ptr()),
+        ctypes.c_void_p(cert2_w.cta_arrival_cnt.data_ptr()),
+        ctypes.c_void_p(local_pkt.data_ptr()),
+        ctypes.c_void_p(spec.idx_mapping.data_ptr()),
+        1,  # spec.idx_mapping is int32
+        ctypes.c_void_p(0),
+        ctypes.c_void_p(0),
+        ctypes.c_void_p(0),
+        ctypes.c_void_p(0),
+        0,
+        ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
+        ctypes.c_void_p(cert2_w.row_temp_buf.data_ptr()),
+        ctypes.c_void_p(cert2_w.row_word_seed_buf.data_ptr()),
+        b_pad,
+        cert2_w.n,
+        n_valid,
+        cert2_w.k,
+        vocab_start,
+        max_num_reqs,
+        1,  # is_draft
+        use_inline,
+        st,
+    )
+    if rc_a != 0:
+        raise RuntimeError(f"Captured cert2_quant_act_and_screen_v3 failed ({rc_a})")
+
+    rec = _ACTIVE_HOST_GRAPH_RECORDER.get()
+    if tp_size > 1:
+        gathered_lb_buf = spec._nemochonk_step_gathered_lb[step_s][:, :b_pad]
+
+        def _do_lb_gather(
+            src_lb: Any = local_lb,
+            dst_lb: Any = gathered_lb_buf,
+            ag: Any = all_gather_fn,
+        ) -> None:
+            res_lb = ag(src_lb.unsqueeze(0), dim=0)
+            dst_lb.copy_(res_lb)
+
+        _do_lb_gather()
+        if rec is not None:
+            rec.add_op(_do_lb_gather)
+        lb_in = gathered_lb_buf
+        lb_tp = tp_size
+    else:
+        lb_in = local_lb
+        lb_tp = 1
+
+    rc_c = _record_or_run_c_call(
+        lib.cert2_compact_and_eval_bf12_v3,
+        ctypes.c_void_p(sample_hs.data_ptr()),
+        ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+        ctypes.c_void_p(lb_in.data_ptr()),
+        lb_tp,
+        ctypes.c_void_p(spec.idx_mapping.data_ptr()),
+        1,  # int32
+        ctypes.c_void_p(spec.temperature.data_ptr()),
+        ctypes.c_void_p(spec._nemochonk_min_p.data_ptr()),
+        ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
+        ctypes.c_void_p(cert2_w.survivor_rows.data_ptr()),
+        ctypes.c_void_p(bf12_w.packed_dense.data_ptr()),
+        ctypes.c_void_p(bf12_w.csr_row_ptr.data_ptr()),
+        ctypes.c_void_p(bf12_w.csr_col_val.data_ptr()),
+        lut0,
+        lut1,
+        lut2,
+        lut3,
+        ctypes.c_void_p(local_pkt.data_ptr()),
+        b_pad,
+        cert2_w.n,
+        n_valid,
+        cert2_w.k,
+        vocab_start,
+        s_cap,
+        max_num_reqs,
+        1,  # is_draft
+        1,  # skip_packet_init (cleared in Stage A)
+        st,
+    )
+    if rc_c != 0:
+        raise RuntimeError(f"Captured cert2_compact_and_eval_bf12_v3 failed ({rc_c})")
+
+    if tp_size > 1:
+        gathered_pkt_buf = spec._nemochonk_step_gathered_pkt[step_s][:, :pkt_words]
+
+        def _do_pkt_gather(
+            src_p: Any = local_pkt,
+            dst_p: Any = gathered_pkt_buf,
+            ag: Any = all_gather_fn,
+        ) -> None:
+            res_p = ag(src_p, dim=0)
+            dst_p.copy_(res_p)
+
+        _do_pkt_gather()
+        if rec is not None:
+            rec.add_op(_do_pkt_gather)
+        gathered_pkt = gathered_pkt_buf
+    else:
+        gathered_pkt = local_pkt
+
+    if greedy_fast:
+        rc_d = _record_or_run_c_call(
+            lib.cert2_packet_argmax_v3,
+            ctypes.c_void_p(gathered_pkt.data_ptr()),
+            ctypes.c_void_p(spec.idx_mapping.data_ptr()),
+            1,  # int32
+            ctypes.c_void_p(sampled_out.data_ptr()),
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            tp_size,
+            b_pad,
+            org_vocab_size,
+            s_cap,
+            1,  # is_draft -> emits 0 on req_idx < 0
+            st,
+        )
+        if rc_d != 0:
+            raise RuntimeError(f"Captured cert2_packet_argmax_v3 failed ({rc_d})")
+        return sampled_out
+
+    scratch = spec._nemochonk_draft_logits_scratch[:b_pad]
+    rc_sc = _record_or_run_c_call(
+        lib.cert2_scatter_survivors_v3,
+        ctypes.c_void_p(gathered_pkt.data_ptr()),
+        ctypes.c_void_p(scratch.data_ptr()),
+        ctypes.c_void_p(spec.idx_mapping.data_ptr()),
+        1,  # int32
+        tp_size,
+        b_pad,
+        org_vocab_size,
+        s_cap,
+        1,  # is_draft -> clamps s_cap & writes 0.0f at col 0 if 0 survivors
+        st,
+    )
+    if rc_sc != 0:
+        raise RuntimeError(f"Captured cert2_scatter_survivors_v3 failed ({rc_sc})")
+
+    idx_view = spec.idx_mapping[:b_pad]
+    temp_view = spec.temperature
+    seeds_view = spec.seeds
+    pos_view = spec.sample_src_positions[:b_pad]
+    logits_cache = getattr(spec, "draft_logits", None)
+    step_col = spec._nemochonk_step_cols[step_s]
+
+    def _do_gumbel_sample(
+        gs_fn: Any = gumbel_sample_fn,
+        sc_v: Any = scratch,
+        im_v: Any = idx_view,
+        tm_v: Any = temp_view,
+        sd_v: Any = seeds_view,
+        ps_v: Any = pos_view,
+        lc_v: Any = logits_cache,
+        col_v: Any = step_col,
+        out_v: Any = sampled_out,
+    ) -> None:
+        sampled = gs_fn(
+            sc_v,
+            im_v,
+            tm_v,
+            sd_v,
+            ps_v,
+            apply_temperature=True,
+            is_drafting=True,
+            logits_cache=lc_v,
+            logits_cache_col=col_v,
+            use_fp64=False,
+        )
+        out_v.copy_(sampled)
+
+    _do_gumbel_sample()
+    if rec is not None:
+        rec.add_op(_do_gumbel_sample)
+
+    rc_rs = _record_or_run_c_call(
+        lib.cert2_reset_survivors,
+        ctypes.c_void_p(gathered_pkt.data_ptr()),
+        ctypes.c_void_p(scratch.data_ptr()),
+        tp_size,
+        b_pad,
+        org_vocab_size,
+        s_cap,
+        st,
+    )
+    if rc_rs != 0:
+        raise RuntimeError(f"Captured cert2_reset_survivors failed ({rc_rs})")
+    return sampled_out
+
+
+def _emit_mtp_advance_step(
+    *,
+    spec: Any,
+    lib: Any,
+    kv_desc: _SpecKvGroupDescriptors,
+    is_post_prefill: bool,
+    sampled_tokens: Any | None,
+    src_hidden_states: Any | None,
+    src_hs_is_compact: bool,
+    src_positions: Any | None,
+    step_s: int,
+    write_next_step: bool,
+    b_pad: int,
+    indexer_decode_seq_lens: Any | None,
+    indexer_width: int,
+    stream_ptr: int,
+    write_draft_tokens: bool = True,
+    write_next_input_ids: bool = True,
+    advance_positions_override: int | None = None,
+    use_last_token_indices: bool = True,
+) -> None:
+    """Emit `cert2_mtp_advance_step` kernel launch on `stream_ptr`."""
+    dt_tensor = spec.draft_tokens if write_draft_tokens else None
+    dt_stride0 = int(spec.draft_tokens.stride(0)) if dt_tensor is not None else 0
+    dt_is_i32 = int(spec.draft_tokens.dtype == torch.int32) if dt_tensor is not None else 0
+    next_ids = (
+        spec.input_buffers.input_ids
+        if (write_next_step and write_next_input_ids)
+        else None
+    )
+    qsl = getattr(spec.input_buffers, "query_start_loc", None)
+    seq_lens = getattr(spec.input_buffers, "seq_lens", None)
+    step_gpu = getattr(spec, "_nemochonk_current_draft_step_gpu", None)
+    adv_pos = (
+        int(advance_positions_override)
+        if advance_positions_override is not None
+        else (1 if bool(getattr(spec, "advance_draft_positions", True)) else 0)
+    )
+    dec_slots = spec._nemochonk_decode_slot_mappings
+
+    rc = _record_or_run_c_call(
+        lib.cert2_mtp_advance_step,
+        1 if is_post_prefill else 0,
+        ctypes.c_void_p(sampled_tokens.data_ptr())
+        if sampled_tokens is not None
+        else ctypes.c_void_p(0),
+        ctypes.c_void_p(spec.idx_mapping.data_ptr()),
+        ctypes.c_void_p(spec.last_token_indices.data_ptr())
+        if (
+            use_last_token_indices
+            and getattr(spec, "last_token_indices", None) is not None
+        )
+        else ctypes.c_void_p(0),
+        ctypes.c_void_p(src_hidden_states.data_ptr())
+        if src_hidden_states is not None
+        else ctypes.c_void_p(0),
+        1 if src_hs_is_compact else 0,
+        ctypes.c_void_p(src_positions.data_ptr())
+        if src_positions is not None
+        else ctypes.c_void_p(0),
+        ctypes.c_void_p(dt_tensor.data_ptr())
+        if dt_tensor is not None
+        else ctypes.c_void_p(0),
+        dt_stride0,
+        dt_is_i32,
+        int(step_s),
+        1 if write_next_step else 0,
+        ctypes.c_void_p(next_ids.data_ptr())
+        if next_ids is not None
+        else ctypes.c_void_p(0),
+        ctypes.c_void_p(spec.hidden_states.data_ptr())
+        if src_hidden_states is not None
+        else ctypes.c_void_p(0),
+        ctypes.c_void_p(spec.input_buffers.positions.data_ptr()),
+        ctypes.c_void_p(spec.sample_src_positions.data_ptr()),
+        ctypes.c_void_p(seq_lens.data_ptr())
+        if seq_lens is not None
+        else ctypes.c_void_p(0),
+        ctypes.c_void_p(indexer_decode_seq_lens.data_ptr())
+        if indexer_decode_seq_lens is not None
+        else ctypes.c_void_p(0),
+        int(indexer_width),
+        ctypes.c_void_p(qsl.data_ptr()) if qsl is not None else ctypes.c_void_p(0),
+        ctypes.c_void_p(step_gpu.data_ptr())
+        if step_gpu is not None
+        else ctypes.c_void_p(0),
+        ctypes.c_void_p(kv_desc.block_table_ptrs.data_ptr()),
+        ctypes.c_void_p(kv_desc.block_table_strides.data_ptr()),
+        ctypes.c_void_p(kv_desc.num_blocks_gpu.data_ptr()),
+        int(kv_desc.num_blocks_stride0),
+        ctypes.c_void_p(kv_desc.kernel_block_sizes.data_ptr()),
+        ctypes.c_void_p(kv_desc.slot_mapping_enabled.data_ptr()),
+        ctypes.c_void_p(kv_desc.slot_mapping_circular.data_ptr()),
+        ctypes.c_void_p(dec_slots.data_ptr()),
+        int(dec_slots.stride(0)),
+        int(b_pad),
+        int(spec.hidden_size),
+        int(spec.max_model_len),
+        int(kv_desc.num_kv_groups),
+        adv_pos,
+        ctypes.c_void_p(stream_ptr),
+    )
+    if rc != 0:
+        raise RuntimeError(f"cert2_mtp_advance_step failed with error {rc}")
+
+
+def _capture_single_graph_fn(
+    spec: Any,
+    dev: Any,
+    pool: Any,
+    body_fn: Any,
+) -> Any:
+    """Warm up and capture `body_fn()` into a priority `CUDAGraph` (or `_HostRecordedGraphExec` on CPU)."""
+    if getattr(dev, "type", "") != "cuda":
+        # Warmup pass + recorded static-pointer graph pass on CPU host simulation:
+        body_fn()
+        host_g = _HostRecordedGraphExec()
+        tok = _ACTIVE_HOST_GRAPH_RECORDER.set(host_g)
+        try:
+            body_fn()
+        finally:
+            _ACTIVE_HOST_GRAPH_RECORDER.reset(tok)
+        return host_g
+
+    new_cg_fn = None
+    prio_fn = None
+    graph_capture_cm = None
+    with contextlib.suppress(ImportError):
+        from vllm.distributed.parallel_state import graph_capture as _gc
+        from vllm.v1.worker.gpu.cudagraph_utils import (
+            _maybe_instantiate_priority_cudagraph as _prio,
+            _new_cudagraph as _ncg,
+        )
+
+        graph_capture_cm = _gc
+        new_cg_fn = _ncg
+        prio_fn = _prio
+
+    def _create_graph() -> Any:
+        if callable(new_cg_fn):
+            return new_cg_fn()
+        try:
+            return torch.cuda.CUDAGraph(keep_graph=True)
+        except TypeError:
+            return torch.cuda.CUDAGraph()
+
+    if callable(graph_capture_cm):
+        with graph_capture_cm(device=dev) as gc_ctx:
+            cap_stream = getattr(gc_ctx, "stream", None) or torch.cuda.current_stream(dev)
+            with torch.cuda.stream(cap_stream):
+                body_fn()
+            torch.cuda.synchronize(dev)
+            g = _create_graph()
+            with torch.cuda.graph(g, pool=pool, stream=cap_stream):
+                body_fn()
+        torch.cuda.synchronize(dev)
+    else:
+        cap_stream = torch.cuda.Stream(device=dev)
+        with torch.cuda.stream(cap_stream):
+            body_fn()
+        cap_stream.synchronize()
+        g = _create_graph()
+        with torch.cuda.graph(g, pool=pool, stream=cap_stream):
+            body_fn()
+        cap_stream.synchronize()
+
+    if callable(prio_fn):
+        return prio_fn(g, dev)
+    return g
+
+
+def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
+    """Capture Frontier 11A `G_mega[(q_prev, B_pad, K, greedy_fast)]` and `G_dec[(B_pad, K, greedy_fast)]`."""
+    spec._nemochonk_mega_graphs = {}
+    spec._nemochonk_dec_graphs = {}
+    spec._nemochonk_dec_meta_by_bpad = {}
+    spec._nemochonk_fused_multistep_active = False
+
+    if not is_fused_mtp_multistep_graph_enabled() or torch is None:
+        return False
+    max_k = int(getattr(spec, "num_speculative_steps", 0) or 0)
+    max_r = int(getattr(spec, "max_num_reqs", 0) or 0)
+    h_sz = int(getattr(spec, "hidden_size", 0) or 0)
+    dev = getattr(spec, "device", None)
+    if max_k < 2 or max_r <= 0 or h_sz <= 0 or dev is None:
+        return False
+    if (
+        getattr(spec, "pcp_manager", None) is not None
+        or getattr(spec, "acceptance_estimator", None) is not None
+        or getattr(spec, "draft_watermarker", None) is not None
+        or bool(getattr(spec, "use_fp64_gumbel", False))
+    ):
+        return False
+
+    lib = load_cert2_lib()
+    if (
+        lib is None
+        or not hasattr(lib, "cert2_quant_act_and_screen_v3")
+        or not hasattr(lib, "cert2_mtp_advance_step")
+    ):
+        return False
+
+    lm_head, logits_proc = _resolve_spec_lm_head_and_logits_proc(spec)
+    if lm_head is None or logits_proc is None:
+        return False
+    allow_cpu = bool(getattr(lm_head, "_cert2_allow_cpu_host_lib", False))
+    if getattr(dev, "type", "") != "cuda" and not allow_cpu:
+        return False
+
+    kv_desc = _extract_spec_kv_group_descriptors(spec, dev)
+    if kv_desc is None:
+        return False
+
+    pf_templates: dict[tuple[int, int], tuple[Any, Any, Any, Any]] = getattr(
+        spec, "_nemochonk_captured_prefill_templates", {}
+    )
+    dec_templates: dict[int, tuple[Any, Any]] = getattr(
+        spec, "_nemochonk_captured_decode_templates", {}
+    )
+    if not pf_templates and not dec_templates:
+        return False
+
+    all_gather_fn = getattr(lm_head, "_cert2_all_gather_fn", None)
+    if all_gather_fn is None:
+        with contextlib.suppress(ImportError):
+            from vllm.distributed import (
+                tensor_model_parallel_all_gather as all_gather_fn,
+            )
+    tp_size = int(getattr(lm_head, "tp_size", 1) or 1)
+    if tp_size > 1 and not callable(all_gather_fn):
+        return False
+
+    gumbel_sample_fn = _resolve_gumbel_sample_fn(spec)
+    has_draft_logits = getattr(spec, "draft_logits", None) is not None
+    if has_draft_logits and not callable(gumbel_sample_fn):
+        # Greedy-only fallback if gumbel_sample is unavailable in a minimal test environment:
+        can_capture_prob = False
+    else:
+        can_capture_prob = has_draft_logits or callable(gumbel_sample_fn)
+
+    cert2_w: Cert2PackedHead = lm_head._cert2_packed_head
+    org_vocab_size = int(logits_proc.org_vocab_size)
+    all_bpads = sorted(
+        {b for (_, b) in pf_templates} | set(dec_templates.keys())
+    )
+    if not all_bpads or max(all_bpads) > cert2_max_rows():
+        return False
+
+    max_bpad = max(all_bpads)
+    max_scap = max(cert2_effective_survivor_cap(b, tp_size) for b in all_bpads)
+    cert2_w.ensure_workspace(max_bpad, max_scap, dev)
+    max_pkt_words = max(
+        1 + b + b * cert2_effective_survivor_cap(b, tp_size) for b in all_bpads
+    )
+
+    spec._nemochonk_min_p = torch.zeros((max_r,), dtype=torch.float32, device=dev)
+    spec._nemochonk_step_cols = [
+        torch.tensor(s, dtype=torch.int32, device=dev) for s in range(max_k)
+    ]
+    cur_step_attr = getattr(spec, "current_draft_step", None)
+    if (
+        isinstance(cur_step_attr, torch.Tensor)
+        and cur_step_attr.device == dev
+        and cur_step_attr.dtype == torch.int64
+        and cur_step_attr.numel() >= 1
+    ):
+        spec._nemochonk_current_draft_step_gpu = cur_step_attr.view(-1)[:1]
+    else:
+        spec._nemochonk_current_draft_step_gpu = torch.zeros(
+            (1,), dtype=torch.int64, device=dev
+        )
+    spec._nemochonk_decode_slot_mappings = torch.full(
+        (kv_desc.num_kv_groups, max_r), -1, dtype=torch.int64, device=dev
+    )
+    spec._nemochonk_saved_base_pos = torch.zeros(
+        (max_r,), dtype=torch.int64, device=dev
+    )
+    if can_capture_prob:
+        spec._nemochonk_draft_logits_scratch = torch.full(
+            (max_bpad, org_vocab_size),
+            -float("inf"),
+            dtype=torch.float32,
+            device=dev,
+        )
+    else:
+        spec._nemochonk_draft_logits_scratch = None
+
+    spec._nemochonk_step_local_lb = [
+        torch.empty((max_bpad,), dtype=torch.float32, device=dev)
+        for _ in range(max_k)
+    ]
+    spec._nemochonk_step_gathered_lb = [
+        torch.empty((tp_size, max_bpad), dtype=torch.float32, device=dev)
+        for _ in range(max_k)
+    ]
+    spec._nemochonk_step_local_pkt = [
+        torch.empty((1, max_pkt_words), dtype=torch.int64, device=dev)
+        for _ in range(max_k)
+    ]
+    spec._nemochonk_step_gathered_pkt = [
+        torch.empty((tp_size, max_pkt_words), dtype=torch.int64, device=dev)
+        for _ in range(max_k)
+    ]
+    spec._nemochonk_step_sampled_tok = [
+        torch.zeros((max_bpad,), dtype=torch.int64, device=dev)
+        for _ in range(max_k)
+    ]
+    spec._nemochonk_kv_group_desc = kv_desc
+
+    # Build step-1 decode metadata per `b_pad` bound to `_nemochonk_decode_slot_mappings`:
+    for b_pad in all_bpads:
+        built = _build_decode_step1_metadata_on_dedicated_slots(spec, b_pad)
+        if built is None:
+            return False
+        spec._nemochonk_dec_meta_by_bpad[b_pad] = built
+
+    pool = getattr(getattr(spec, "decode_cudagraph_manager", None), "pool", None)
+    if pool is None and getattr(dev, "type", "") == "cuda":
+        with contextlib.suppress(Exception):
+            from vllm.platforms import current_platform
+
+            pool = current_platform.get_global_graph_pool()
+
+    def _k_values_for_bpad(b_pad: int) -> tuple[int, ...]:
+        # Low-concurrency (`b_pad <= 4`) supports full dynamic `2 .. max_k` (`DraftDepth` `2 -> 3`);
+        # high-concurrency (`b_pad > 4`) under `[[1, 2, 3], [3, 64, 2]]` runs `K = 2` (or `max_k` if `max_k == 2`).
+        if b_pad <= 4:
+            return tuple(range(2, max_k + 1))
+        return (2,) if max_k >= 2 else ()
+
+    def _greedy_modes_for_bpad(b_pad: int) -> tuple[bool, ...]:
+        modes: list[bool] = []
+        if can_capture_prob and has_draft_logits:
+            modes.append(False)
+            if b_pad <= 4:
+                modes.append(True)
+        else:
+            modes.append(True)
+        return tuple(modes)
+
+    def _prime_dummy_state(b_pad: int, q_prev: int) -> None:
+        spec.idx_mapping.fill_(-1)
+        spec.idx_mapping[:b_pad].zero_()
+        if getattr(spec, "last_token_indices", None) is not None:
+            spec.last_token_indices[:b_pad].copy_(
+                torch.arange(1, b_pad + 1, dtype=torch.int64, device=dev) * q_prev - 1
+            )
+        spec.input_buffers.positions[: b_pad * q_prev].zero_()
+        if getattr(spec.input_buffers, "seq_lens", None) is not None:
+            spec.input_buffers.seq_lens[:b_pad].fill_(max(1, q_prev))
+        if getattr(spec.input_buffers, "input_ids", None) is not None:
+            spec.input_buffers.input_ids[: b_pad * q_prev].zero_()
+        if getattr(spec.input_buffers, "query_start_loc", None) is not None:
+            spec.input_buffers.query_start_loc[: b_pad + 1].copy_(
+                torch.arange(
+                    0,
+                    (b_pad + 1) * q_prev,
+                    q_prev,
+                    dtype=torch.int32,
+                    device=dev,
+                )
+            )
+        spec.sample_src_positions[:b_pad].fill_(1)
+        spec.temperature.fill_(1.0)
+        spec._nemochonk_min_p.fill_(0.1)
+        spec._nemochonk_decode_slot_mappings.fill_(-1)
+
+    spec._nemochonk_in_fused_multistep_capture = True
+    try:
+        # 1. Capture `G_mega[(q_prev, b_pad, k_steps, greedy_fast)]`:
+        for (q_prev, b_pad), (attn_meta_0, slots_0, dp_0, cg_mode_0) in sorted(
+            pf_templates.items()
+        ):
+            if b_pad not in spec._nemochonk_dec_meta_by_bpad:
+                continue
+            attn_meta_dec, slots_dec, idx_sl_dec, idx_w_dec = (
+                spec._nemochonk_dec_meta_by_bpad[b_pad]
+            )
+            dp_dec, cg_mode_dec = dec_templates.get(b_pad, (None, cg_mode_0))
+            s_cap = cert2_effective_survivor_cap(b_pad, tp_size)
+
+            for k_steps in _k_values_for_bpad(b_pad):
+                for greedy_fast in _greedy_modes_for_bpad(b_pad):
+                    _prime_dummy_state(b_pad, q_prev)
+
+                    def _mega_body(
+                        _qp: int = q_prev,
+                        _bp: int = b_pad,
+                        _ks: int = k_steps,
+                        _gf: bool = greedy_fast,
+                        _sc: int = s_cap,
+                        _am0: Any = attn_meta_0,
+                        _sl0: Any = slots_0,
+                        _dp0: Any = dp_0,
+                        _cm0: Any = cg_mode_0,
+                        _amd: Any = attn_meta_dec,
+                        _sld: Any = slots_dec,
+                        _dpd: Any = dp_dec,
+                        _cmd: Any = cg_mode_dec,
+                        _isl: Any = idx_sl_dec,
+                        _iw: int = idx_w_dec,
+                    ) -> None:
+                        st_id = (
+                            int(torch.cuda.current_stream(dev).cuda_stream)
+                            if getattr(dev, "type", "") == "cuda"
+                            else 0
+                        )
+                        n_tok0 = _bp * _qp
+                        if _cm0 is None:
+                            last_hs0, hs0 = spec._run_model(
+                                n_tok0, _am0, _sl0, num_tokens_across_dp=_dp0
+                            )
+                        else:
+                            last_hs0, hs0 = spec._run_model(
+                                n_tok0,
+                                _am0,
+                                _sl0,
+                                num_tokens_across_dp=_dp0,
+                                cudagraph_runtime_mode=_cm0,
+                            )
+                        sample_hs0 = spec._nemochonk_sample_hs[:_bp]
+                        rc_ex = _record_or_run_c_call(
+                            lib.cert2_extract_step0_sample_inputs,
+                            ctypes.c_void_p(last_hs0.data_ptr()),
+                            ctypes.c_void_p(spec.idx_mapping.data_ptr()),
+                            ctypes.c_void_p(spec.last_token_indices.data_ptr()),
+                            ctypes.c_void_p(spec.input_buffers.positions.data_ptr()),
+                            ctypes.c_void_p(sample_hs0.data_ptr()),
+                            ctypes.c_void_p(spec.sample_src_positions.data_ptr()),
+                            ctypes.c_void_p(spec._nemochonk_saved_base_pos.data_ptr()),
+                            _bp,
+                            h_sz,
+                            ctypes.c_void_p(st_id),
+                        )
+                        if rc_ex != 0:
+                            raise RuntimeError(
+                                f"cert2_extract_step0_sample_inputs failed ({rc_ex})"
+                            )
+                        tok0 = _emit_captured_cert2_draft_sample_step(
+                            spec=spec,
+                            lib=lib,
+                            lm_head=lm_head,
+                            logits_proc=logits_proc,
+                            sample_hs=sample_hs0,
+                            step_s=0,
+                            b_pad=_bp,
+                            s_cap=_sc,
+                            greedy_fast=_gf,
+                            gumbel_sample_fn=gumbel_sample_fn,
+                            all_gather_fn=all_gather_fn,
+                            stream_ptr=st_id,
+                        )
+                        same_hs0 = last_hs0 is hs0
+                        _emit_mtp_advance_step(
+                            spec=spec,
+                            lib=lib,
+                            kv_desc=kv_desc,
+                            is_post_prefill=True,
+                            sampled_tokens=tok0,
+                            src_hidden_states=sample_hs0 if same_hs0 else hs0,
+                            src_hs_is_compact=same_hs0,
+                            src_positions=spec._nemochonk_saved_base_pos,
+                            step_s=0,
+                            write_next_step=(_ks > 1),
+                            b_pad=_bp,
+                            indexer_decode_seq_lens=_isl,
+                            indexer_width=_iw,
+                            stream_ptr=st_id,
+                        )
+
+                        for s_idx in range(1, _ks):
+                            spec._prepare_eplb_forward(_bp)
+                            if _cmd is None:
+                                last_hs_s, hs_s = spec._run_model(
+                                    _bp, _amd, _sld, _dpd
+                                )
+                            else:
+                                last_hs_s, hs_s = spec._run_model(
+                                    _bp, _amd, _sld, _dpd, _cmd
+                                )
+                            tok_s = _emit_captured_cert2_draft_sample_step(
+                                spec=spec,
+                                lib=lib,
+                                lm_head=lm_head,
+                                logits_proc=logits_proc,
+                                sample_hs=last_hs_s[:_bp],
+                                step_s=s_idx,
+                                b_pad=_bp,
+                                s_cap=_sc,
+                                greedy_fast=_gf,
+                                gumbel_sample_fn=gumbel_sample_fn,
+                                all_gather_fn=all_gather_fn,
+                                stream_ptr=st_id,
+                            )
+                            _emit_mtp_advance_step(
+                                spec=spec,
+                                lib=lib,
+                                kv_desc=kv_desc,
+                                is_post_prefill=False,
+                                sampled_tokens=tok_s,
+                                src_hidden_states=hs_s,
+                                src_hs_is_compact=True,
+                                src_positions=None,
+                                step_s=s_idx,
+                                write_next_step=((s_idx + 1) < _ks),
+                                b_pad=_bp,
+                                indexer_decode_seq_lens=_isl,
+                                indexer_width=_iw,
+                                stream_ptr=st_id,
+                            )
+
+                    spec._nemochonk_mega_graphs[(q_prev, b_pad, k_steps, greedy_fast)] = (
+                        _capture_single_graph_fn(spec, dev, pool, _mega_body)
+                    )
+
+        # 2. Capture Ragged-Prefill Tail Graphs `G_dec[(b_pad, k_steps, greedy_fast)]`:
+        for b_pad, (dp_dec, cg_mode_dec) in sorted(dec_templates.items()):
+            if b_pad not in spec._nemochonk_dec_meta_by_bpad:
+                continue
+            attn_meta_dec, slots_dec, idx_sl_dec, idx_w_dec = (
+                spec._nemochonk_dec_meta_by_bpad[b_pad]
+            )
+            s_cap = cert2_effective_survivor_cap(b_pad, tp_size)
+
+            for k_steps in _k_values_for_bpad(b_pad):
+                for greedy_fast in _greedy_modes_for_bpad(b_pad):
+                    _prime_dummy_state(b_pad, 1)
+
+                    def _dec_body(
+                        _bp: int = b_pad,
+                        _ks: int = k_steps,
+                        _gf: bool = greedy_fast,
+                        _sc: int = s_cap,
+                        _amd: Any = attn_meta_dec,
+                        _sld: Any = slots_dec,
+                        _dpd: Any = dp_dec,
+                        _cmd: Any = cg_mode_dec,
+                        _isl: Any = idx_sl_dec,
+                        _iw: int = idx_w_dec,
+                    ) -> None:
+                        st_id = (
+                            int(torch.cuda.current_stream(dev).cuda_stream)
+                            if getattr(dev, "type", "") == "cuda"
+                            else 0
+                        )
+                        for s_idx in range(1, _ks):
+                            spec._prepare_eplb_forward(_bp)
+                            if _cmd is None:
+                                last_hs_s, hs_s = spec._run_model(
+                                    _bp, _amd, _sld, _dpd
+                                )
+                            else:
+                                last_hs_s, hs_s = spec._run_model(
+                                    _bp, _amd, _sld, _dpd, _cmd
+                                )
+                            tok_s = _emit_captured_cert2_draft_sample_step(
+                                spec=spec,
+                                lib=lib,
+                                lm_head=lm_head,
+                                logits_proc=logits_proc,
+                                sample_hs=last_hs_s[:_bp],
+                                step_s=s_idx,
+                                b_pad=_bp,
+                                s_cap=_sc,
+                                greedy_fast=_gf,
+                                gumbel_sample_fn=gumbel_sample_fn,
+                                all_gather_fn=all_gather_fn,
+                                stream_ptr=st_id,
+                            )
+                            _emit_mtp_advance_step(
+                                spec=spec,
+                                lib=lib,
+                                kv_desc=kv_desc,
+                                is_post_prefill=False,
+                                sampled_tokens=tok_s,
+                                src_hidden_states=hs_s,
+                                src_hs_is_compact=True,
+                                src_positions=None,
+                                step_s=s_idx,
+                                write_next_step=((s_idx + 1) < _ks),
+                                b_pad=_bp,
+                                indexer_decode_seq_lens=_isl,
+                                indexer_width=_iw,
+                                stream_ptr=st_id,
+                            )
+
+                    spec._nemochonk_dec_graphs[(b_pad, k_steps, greedy_fast)] = (
+                        _capture_single_graph_fn(spec, dev, pool, _dec_body)
+                    )
+    finally:
+        spec._nemochonk_in_fused_multistep_capture = False
+        spec.draft_tokens.zero_()
+        spec.idx_mapping.fill_(-1)
+        if getattr(spec, "last_token_indices", None) is not None:
+            spec.last_token_indices.zero_()
+        spec.temperature.zero_()
+        spec._nemochonk_min_p.zero_()
+        if spec._nemochonk_draft_logits_scratch is not None:
+            spec._nemochonk_draft_logits_scratch.fill_(-float("inf"))
+        if getattr(spec, "draft_logits", None) is not None:
+            spec.draft_logits.zero_()
+
+    spec._nemochonk_fused_multistep_active = bool(
+        spec._nemochonk_mega_graphs or spec._nemochonk_dec_graphs
+    )
+    return spec._nemochonk_fused_multistep_active
+
+
+def _lookup_mega_graph(
+    spec: Any,
+    q_prev: int,
+    b_pad: int,
+    target_k: int,
+    all_greedy: bool,
+) -> Any | None:
+    mega_map = getattr(spec, "_nemochonk_mega_graphs", None)
+    if not mega_map:
+        return None
+    if all_greedy:
+        g = mega_map.get((q_prev, b_pad, target_k, True))
+        if g is not None:
+            return g
+    return mega_map.get((q_prev, b_pad, target_k, False))
+
+
+def _lookup_dec_graph(
+    spec: Any,
+    b_pad: int,
+    target_k: int,
+    all_greedy: bool,
+) -> Any | None:
+    dec_map = getattr(spec, "_nemochonk_dec_graphs", None)
+    if not dec_map:
+        return None
+    if all_greedy:
+        g = dec_map.get((b_pad, target_k, True))
+        if g is not None:
+            return g
+    return dec_map.get((b_pad, target_k, False))
+
+
 def _install_speculator_cg_replay_wrappers(spec: Any, ar_mod: Any) -> None:
-    """Attach eager post-replay `CERT=2` `sample_draft` hooks to `SpeculatorCudaGraphManager`."""
+    """Attach Frontier 11A `G_mega` replay + eager fallback `CERT=2` `sample_draft` hooks to `SpeculatorCudaGraphManager`."""
     pf_mgr = getattr(spec, "prefill_cudagraph_manager", None)
     if pf_mgr is not None and hasattr(pf_mgr, "run_fullgraph") and not getattr(
         pf_mgr.run_fullgraph, "_spark_nemochonk_shared_cert2_cg", False
@@ -1142,6 +2795,41 @@ def _install_speculator_cg_replay_wrappers(spec: Any, ar_mod: Any) -> None:
         orig_pf_run = pf_mgr.run_fullgraph
 
         def wrapped_pf_run_fullgraph(desc: Any, *a: Any, **kw: Any) -> Any:
+            if (
+                not a
+                and not kw
+                and not getattr(spec, "_nemochonk_in_cg_capture", False)
+                and not getattr(spec, "_nemochonk_in_fused_multistep_capture", False)
+                and bool(getattr(spec, "_nemochonk_active_cert2_eligible", False))
+                and is_fused_mtp_multistep_graph_enabled()
+            ):
+                b_pad = int(getattr(desc, "num_reqs", 0) or 0)
+                n_tok = int(getattr(desc, "num_tokens", 0) or 0)
+                target_k = int(getattr(spec, "_nemochonk_active_target_k", 0) or 0)
+                if b_pad > 0 and n_tok > 0 and (n_tok % b_pad) == 0 and target_k >= 2:
+                    q_prev = n_tok // b_pad
+                    mega_g = _lookup_mega_graph(
+                        spec,
+                        q_prev,
+                        b_pad,
+                        target_k,
+                        bool(getattr(spec, "_nemochonk_draft_all_greedy", False)),
+                    )
+                    if mega_g is not None:
+                        try:
+                            mega_g.replay()
+                            raise _FusedMegaGraphDone
+                        except _FusedMegaGraphDone:
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "[cert2_lmhead] G_mega[(%d,%d,%d)] replay failed (%s); falling back to 1-step graph.",
+                                q_prev,
+                                b_pad,
+                                target_k,
+                                exc,
+                            )
+
             out = orig_pf_run(desc, *a, **kw)
             if getattr(spec, "_nemochonk_backbone_only_cg", False) and not getattr(
                 spec, "_nemochonk_in_cg_capture", False
@@ -1267,7 +2955,27 @@ def _hook_speculator_propose(spec_cls: Any) -> None:
 
     def wrapped_spec_propose(self: Any, *args: Any, **kwargs: Any) -> Any:
         input_batch = args[0] if args else kwargs.get("input_batch")
-        self._nemochonk_active_num_reqs = int(getattr(input_batch, "num_reqs", 0) or 0)
+        num_reqs = int(getattr(input_batch, "num_reqs", 0) or 0)
+        self._nemochonk_active_num_reqs = num_reqs
+
+        raw_k = kwargs.get("num_speculative_tokens")
+        if raw_k is None:
+            for k_idx in (12, 11):
+                if (
+                    len(args) > k_idx
+                    and isinstance(args[k_idx], int)
+                    and not isinstance(args[k_idx], bool)
+                ):
+                    raw_k = args[k_idx]
+                    break
+        target_k = int(
+            raw_k
+            if raw_k is not None
+            else (getattr(self, "num_speculative_steps", 0) or 0)
+        )
+        self._nemochonk_active_target_k = target_k
+        self._nemochonk_active_cert2_eligible = False
+
         draft_ctx = getattr(self, "_nemochonk_draft_cert2_ctx", None)
         if draft_ctx is None and _ACTIVE_CERT2_CTX.get() is not None:
             return _call_base_propose(self, *args, **kwargs)
@@ -1277,14 +2985,25 @@ def _hook_speculator_propose(spec_cls: Any) -> None:
         dummy_run = bool(kwargs.get("dummy_run", False)) or bool(
             kwargs.get("is_profile", False)
         )
-        if len(args) >= 13:
-            dummy_run = dummy_run or bool(args[12])
-        if len(args) >= 16:
-            dummy_run = dummy_run or bool(args[15])
+        for d_idx in (12, 13, 15, 16):
+            if len(args) > d_idx and isinstance(args[d_idx], bool):
+                dummy_run = dummy_run or args[d_idx]
         if draft_ctx is None or dummy_run or not is_mtp_shared_cert2_enabled():
             self._nemochonk_draft_all_greedy = False
             return _call_base_propose(self, *args, **kwargs)
         self._nemochonk_draft_all_greedy = all_greedy
+        self._nemochonk_active_cert2_eligible = True
+        min_p_src = getattr(draft_ctx, "min_p_gpu", None)
+        min_p_dst = getattr(self, "_nemochonk_min_p", None)
+        if (
+            torch is not None
+            and isinstance(min_p_src, torch.Tensor)
+            and isinstance(min_p_dst, torch.Tensor)
+        ):
+            n_mp = min(int(min_p_dst.shape[0]), int(min_p_src.shape[0]))
+            if n_mp > 0:
+                min_p_dst[:n_mp].copy_(min_p_src[:n_mp])
+
         if isinstance(draft_ctx, Cert2SamplingContext):
             if not draft_ctx.is_draft:
                 draft_ctx = Cert2SamplingContext(
@@ -1304,8 +3023,11 @@ def _hook_speculator_propose(spec_cls: Any) -> None:
         tok = _ACTIVE_CERT2_CTX.set(draft_ctx)
         try:
             return _call_base_propose(self, *args, **kwargs)
+        except _FusedMegaGraphDone:
+            return self.draft_tokens[:num_reqs, :target_k]
         finally:
             self._nemochonk_draft_all_greedy = False
+            self._nemochonk_active_cert2_eligible = False
             _ACTIVE_CERT2_CTX.reset(tok)
 
     wrapped_spec_propose._spark_nemochonk_shared_cert2_propose = True  # type: ignore[attr-defined]
@@ -1358,6 +3080,13 @@ def install_mtp_shared_cert2_hook() -> bool:
 
     if ar_cls is None and eagle_cls is None and mtp_cls is None and draft_base_cls is None:
         return False
+
+    # Ensure `sm121_dsa` in-place draft metadata builders & inner `_multi_step_decode`
+    # hook are installed FIRST so our outer `G_dec` wrapper composes around them cleanly:
+    with contextlib.suppress(Exception):
+        from spark_nemochonk.sm121_dsa import install_inplace_draft_metadata_hooks
+
+        install_inplace_draft_metadata_hooks()
 
     # 1. Greedy (`T=0`) fast path in `sample_draft`: dispatch directly to `model.get_top_tokens`
     # (`cert2_packet_argmax`), bypassing `[M, 262144]` `-inf` scatter & `draft_logits` write!
@@ -1447,6 +3176,26 @@ def install_mtp_shared_cert2_hook() -> bool:
                         mm_inputs=mm_inputs,
                     )
 
+                if (
+                    num_reqs > 0
+                    and num_tokens > 0
+                    and (num_tokens % num_reqs) == 0
+                    and mm_inputs is None
+                    and hasattr(self, "_nemochonk_captured_prefill_templates")
+                ):
+                    q_prev = num_tokens // num_reqs
+                    meta_copy = (
+                        dict(attn_metadata)
+                        if isinstance(attn_metadata, dict)
+                        else attn_metadata
+                    )
+                    self._nemochonk_captured_prefill_templates[(q_prev, num_reqs)] = (
+                        meta_copy,
+                        slot_mappings,
+                        num_tokens_across_dp,
+                        cudagraph_runtime_mode,
+                    )
+
                 last_token_indices = self.last_token_indices[:num_reqs]
                 positions = self.input_buffers.positions[last_token_indices]
                 sample_src_positions = positions + 1
@@ -1513,6 +3262,16 @@ def install_mtp_shared_cert2_hook() -> bool:
                         cudagraph_runtime_mode,
                     )
 
+                if (
+                    num_tokens_padded > 0
+                    and num_reqs == num_tokens_padded
+                    and hasattr(self, "_nemochonk_captured_decode_templates")
+                ):
+                    self._nemochonk_captured_decode_templates[num_tokens_padded] = (
+                        num_tokens_across_dp,
+                        cudagraph_runtime_mode,
+                    )
+
                 self._prepare_eplb_forward(num_reqs)
                 last_hidden_states, hidden_states = self._run_model(
                     num_tokens_padded,
@@ -1559,6 +3318,11 @@ def install_mtp_shared_cert2_hook() -> bool:
                 self._nemochonk_feedback_hs = torch.zeros(
                     (max_r, h_sz), dtype=dt, device=dev
                 )
+                self._nemochonk_captured_prefill_templates = {}
+                self._nemochonk_captured_decode_templates = {}
+                self._nemochonk_mega_graphs = {}
+                self._nemochonk_dec_graphs = {}
+                self._nemochonk_fused_multistep_active = False
                 self._nemochonk_feedback_aliases_sample = True
                 self._nemochonk_backbone_only_cg = True
                 self._nemochonk_in_cg_capture = True
@@ -1567,10 +3331,155 @@ def install_mtp_shared_cert2_hook() -> bool:
                 finally:
                     self._nemochonk_in_cg_capture = False
                 _install_speculator_cg_replay_wrappers(self, ar_mod)
+                if is_fused_mtp_multistep_graph_enabled():
+                    try:
+                        _capture_fused_mtp_multistep_graphs(self)
+                    except Exception as exc:
+                        logger.warning(
+                            "[cert2_lmhead] Frontier 11A fused multi-step MTP capture skipped (%s); "
+                            "falling back to 1-step graph + eager CERT=2.",
+                            exc,
+                        )
+                        self._nemochonk_mega_graphs = {}
+                        self._nemochonk_dec_graphs = {}
+                        self._nemochonk_fused_multistep_active = False
                 return res
 
             wrapped_capture._spark_nemochonk_shared_cert2_cg = True  # type: ignore[attr-defined]
             ar_cls.capture = wrapped_capture
+
+        orig_multi_step = getattr(ar_cls, "_multi_step_decode", None)
+        if orig_multi_step is not None and not getattr(
+            orig_multi_step, "_spark_nemochonk_fused_dec_graph_hook", False
+        ):
+            import inspect as _inspect
+
+            sig_target = getattr(orig_multi_step, "_spark_nemochonk_orig", orig_multi_step)
+            try:
+                _ms_sig = _inspect.signature(sig_target)
+            except (TypeError, ValueError):
+                _ms_sig = None
+
+            def wrapped_multi_step_decode(
+                self: Any, *args: Any, **kwargs: Any
+            ) -> Any:
+                if (
+                    _ms_sig is not None
+                    and not getattr(self, "_nemochonk_in_cg_capture", False)
+                    and not getattr(
+                        self, "_nemochonk_in_fused_multistep_capture", False
+                    )
+                    and bool(getattr(self, "_nemochonk_active_cert2_eligible", False))
+                    and is_fused_mtp_multistep_graph_enabled()
+                    and bool(getattr(self, "_nemochonk_dec_graphs", None))
+                ):
+                    try:
+                        bound = _ms_sig.bind(self, *args, **kwargs)
+                        bound.apply_defaults()
+                        bargs = bound.arguments
+                        n_reqs = int(bargs["num_reqs"])
+                        skip_attn = bool(bargs["skip_attn"])
+                        b_desc = bargs["batch_desc"]
+                        n_spec_raw = bargs.get("num_speculative_tokens")
+                        target_k = int(
+                            n_spec_raw
+                            if n_spec_raw is not None
+                            else (
+                                getattr(self, "_nemochonk_active_target_k", 0)
+                                or getattr(self, "num_speculative_steps", 0)
+                            )
+                        )
+                        cg_mode = getattr(b_desc, "cg_mode", None)
+                        is_full = getattr(cg_mode, "name", None) == "FULL"
+                        b_pad = int(getattr(b_desc, "num_tokens", 0) or 0)
+                        dec_g = (
+                            _lookup_dec_graph(
+                                self,
+                                b_pad,
+                                target_k,
+                                bool(getattr(self, "_nemochonk_draft_all_greedy", False)),
+                            )
+                            if (not skip_attn and is_full and b_pad >= n_reqs and target_k >= 2)
+                            else None
+                        )
+                        if dec_g is not None:
+                            lib = load_cert2_lib()
+                            kv_desc = getattr(self, "_nemochonk_kv_group_desc", None)
+                            meta_entry = getattr(
+                                self, "_nemochonk_dec_meta_by_bpad", {}
+                            ).get(b_pad)
+                            if lib is not None and kv_desc is not None and meta_entry is not None:
+                                _, _, idx_sl, idx_w = meta_entry
+                                dev = self.device
+                                st_id = (
+                                    int(torch.cuda.current_stream(dev).cuda_stream)
+                                    if getattr(dev, "type", "") == "cuda"
+                                    else 0
+                                )
+                                if n_reqs < b_pad:
+                                    self.idx_mapping[n_reqs:b_pad].fill_(-1)
+                                    if getattr(self.input_buffers, "input_ids", None) is not None:
+                                        self.input_buffers.input_ids[n_reqs:b_pad].zero_()
+                                    self.hidden_states[n_reqs:b_pad].zero_()
+                                _emit_mtp_advance_step(
+                                    spec=self,
+                                    lib=lib,
+                                    kv_desc=kv_desc,
+                                    is_post_prefill=True,
+                                    sampled_tokens=None,
+                                    src_hidden_states=None,
+                                    src_hs_is_compact=True,
+                                    src_positions=self.input_buffers.positions,
+                                    step_s=0,
+                                    write_next_step=True,
+                                    b_pad=b_pad,
+                                    indexer_decode_seq_lens=idx_sl,
+                                    indexer_width=idx_w,
+                                    stream_ptr=st_id,
+                                    write_draft_tokens=False,
+                                    write_next_input_ids=False,
+                                    advance_positions_override=0,
+                                    use_last_token_indices=False,
+                                )
+                                dec_g.replay()
+                                return None
+                    except Exception as exc:
+                        logger.warning(
+                            "[cert2_lmhead] G_dec replay failed (%s); falling back to per-step decode.",
+                            exc,
+                        )
+                return orig_multi_step(self, *args, **kwargs)
+
+            wrapped_multi_step_decode._spark_nemochonk_fused_dec_graph_hook = True  # type: ignore[attr-defined]
+            wrapped_multi_step_decode._spark_nemochonk_inplace_multi_step_wrapped = True  # type: ignore[attr-defined]
+            wrapped_multi_step_decode._spark_nemochonk_orig = sig_target  # type: ignore[attr-defined]
+            ar_cls._multi_step_decode = wrapped_multi_step_decode
+
+    reset_target_cls = draft_base_cls or ar_cls
+    orig_reset_attn = (
+        getattr(reset_target_cls, "reset_attn", None)
+        if reset_target_cls is not None
+        else None
+    )
+    if orig_reset_attn is not None and not getattr(
+        orig_reset_attn, "_spark_nemochonk_shared_cert2_reset", False
+    ):
+
+        def wrapped_reset_attn(self: Any, *args: Any, **kwargs: Any) -> Any:
+            for attr in (
+                "_nemochonk_mega_graphs",
+                "_nemochonk_dec_graphs",
+                "_nemochonk_dec_meta_by_bpad",
+                "_nemochonk_captured_prefill_templates",
+                "_nemochonk_captured_decode_templates",
+            ):
+                if hasattr(self, attr):
+                    setattr(self, attr, {})
+            self._nemochonk_fused_multistep_active = False
+            return orig_reset_attn(self, *args, **kwargs)
+
+        wrapped_reset_attn._spark_nemochonk_shared_cert2_reset = True  # type: ignore[attr-defined]
+        reset_target_cls.reset_attn = wrapped_reset_attn
 
     # 3. Also hook `DraftModelSpeculator` (`load_model`) and `EagleSpeculator` / `MTPSpeculator`
     # whenever subclasses override `load_model` or `propose` (or are mocked as standalone classes):
@@ -1806,6 +3715,18 @@ def install_cert2_runner_sample_hook() -> bool:
                 if spec is not None:
                     spec._nemochonk_draft_cert2_ctx = draft_ctx
                     spec._nemochonk_draft_all_greedy_pending = draft_all_greedy
+                    min_p_dst = getattr(spec, "_nemochonk_min_p", None)
+                    if (
+                        torch is not None
+                        and isinstance(min_p_dst, torch.Tensor)
+                        and isinstance(states.min_p.gpu, torch.Tensor)
+                    ):
+                        n_mp = min(
+                            int(min_p_dst.shape[0]),
+                            int(states.min_p.gpu.shape[0]),
+                        )
+                        if n_mp > 0:
+                            min_p_dst[:n_mp].copy_(states.min_p.gpu[:n_mp])
             else:
                 self._nemochonk_draft_cert2_ctx = None
                 if spec is not None:
