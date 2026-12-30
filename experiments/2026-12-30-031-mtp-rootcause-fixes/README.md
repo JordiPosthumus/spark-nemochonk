@@ -222,3 +222,88 @@ No promotion/freeze/deploy from this offline arm. A candidate needs, at minimum:
 - No TMA MoE fix is claimed until the M=2048 warmup boot passes.
 - No change was made to Ring 1, Spark nodes, `workers.sh`, the 0.1.2 reference, or the separate 0.3.2 worktree.
 - No freeze, promotion, or deployment of 0.3.1 was performed.
+
+---
+
+## 9. Round 2 offline follow-up — reachable-only `G_mega` capture and replay host path (2026-12-30)
+
+This addendum is also **offline-only**; Ring 1 remained on `0.1.2` and was not
+touched. It reduces candidate startup/capture work and per-proposal host
+overhead without changing sampling math or production config.
+
+### 9.1 Exact Ring 1 capture census
+
+Ring 1's candidate shape has `max_num_seqs=24`, `drafts=3`, dynamic schedule
+`[[1,2,3],[3,64,2]]`, `EARNED_DRAFT_DEPTH=0`, and legacy capture grid
+`[1,2,3,4,6,8,12,16,20,24,28,32,40,48,56,64,72,80,88,96]`.
+
+Pinned `VllmConfig.get_decode_cudagraph_query_lens` collapses the schedule to
+`{4: 2, 3: 24}`, and pinned `_split_cudagraph_capture_sizes` derives 19
+decode request sizes. Running the pinned `decode_cudagraph_capture_shapes`
+logic gives 20 FULL prefill-manager decode shapes:
+
+- `q_prev=3`: `b_pad = 1,2,3,4,5,6,7,8,10,11,12,14,16,18,19,20,22,24`
+- `q_prev=4`: `b_pad = 1,2`
+
+The previous hardcoded policy captured two K values (`2,3`) for every shape
+with `b_pad<=4`, including `q=3` at `b=1,2` (never dispatched: those batches
+run `K=3`, `q=4`) and `q=4` with `K=2` (never dispatched: `b=1,2` run `K=3`,
+`q=4`). Counting probability/greedy modes, that was **38 G_mega captures**.
+
+**Fix (`cert2_lmhead.py`):**
+
+- `_plan_mega_capture_templates` intersects captured FULL prefill templates
+  with the pinned prefill manager's `_decode_descs` dispatch tables and the
+  dense dynamic K schedule.
+- On Ring 1 with `EARNED_DRAFT_DEPTH=0`, the plan keeps exactly 18 reachable
+  `(q_prev, b_pad, K)` pairs, producing **22 G_mega captures** (16 fewer,
+  −42%). With default earned draft depth enabled, `q=3` at `b=1,2` becomes
+  reachable through the K=3→K=2 shortening path, and the plan keeps 20 pairs
+  (**26 captures**), still 12 fewer than the old policy.
+- If the pinned dispatch tables are absent (older API/mocks), the helper
+  returns `None` and the legacy capture policy is retained.
+- Token-keyed prefill descriptors (`uniform_token_count is None`) are never
+  intercepted by `G_mega`, and decode-template discovery now accepts only
+  uniform one-token (`q=1`) graphs.
+- Startup logs one census line:
+  `[cert2_lmhead] G_mega capture plan: 18/20 FULL prefill shapes, 18 ... pairs reachable ...`.
+  A boot log should show 18/20 (earned depth off) or 20/20 (default earned depth),
+  with 22/26 captured graph entries before greedy expansion.
+
+The `num_rejected`/`seq_lens` and dense-K derivations were re-checked against
+the pinned scheduler and speculator: scheduler indexes `dynamic_sd_lookup` by
+runtime request count; draft `q_prev=K+1` for uniform decode; draft prefill
+deliberately keeps raw target `seq_lens`; first decode step subtracts
+`num_rejected`. No additional change was needed there.
+
+### 9.2 Replay host path
+
+The per-proposal wrapper previously allocated temporary tensors on every
+decode step (aranges for `token_to_req`/indices, int64→int32 cast buffer, and
+an intermediate for `target_seq_lens - num_rejected`). Changes:
+
+- cast in place with `copy_` for the persistent int32 `idx_mapping` mirror;
+- write `target - rejected` directly into `input_buffers.seq_lens` with
+  `torch.sub(..., out=...)` when devices match (fallback retained otherwise);
+- reuse persistent per-device/dtype aranges for metadata refresh, and avoid
+  redundant `.to()` temporaries when block-table source/destination already
+  match device and dtype.
+
+These remove several tiny allocations/launches from c1's decode loop; no
+change to attention, sampling, or KV data.
+
+### 9.3 Offline validation
+
+- `tests/test_031_mtp_graph_root_fixes.py`: **9 passed**; covers the exact
+  Ring 1 shape grid, earned-depth on/off, token-keyed prefill rejection,
+  q=1-only decode-template discovery, arange cache reuse, int64 mirror,
+  rejected-`seq_lens`, sparse-MQA in-place metadata, and pinned fallback
+  double-sample suppression.
+- `tests/test_lane_1graph_mtp3_cert2.py`, `test_027_wave8_gdp_cert2_draftmeta_dma.py`:
+  all passed.
+- Full host suite: **876 collected, all passed** (`pytest -q --disable-warnings`).
+- `git diff --check` clean; `bin/spark doctor` → `doctor OK (0 warning(s))`.
+
+Not validated: actual GPU capture time/memory savings, log census on the real
+image, and run-time throughput. These require a future approved ring window
+with the existing Phase 1 plan and the new `G_mega capture plan` log check.

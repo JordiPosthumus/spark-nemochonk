@@ -113,6 +113,148 @@ def test_gmega_int64_idx_mirror_and_rejected_seq_lens(monkeypatch: pytest.Monkey
     assert spec._seen["decode_indices"] == [0, 1]
 
 
+@pytest.mark.parametrize(
+    ("earned", "extra"),
+    [
+        ("0", {}),
+        # Default earned draft depth can lower K=3 -> K=2 for batch 1..2.
+        ("1", {(3, 1): (2,), (3, 2): (2,)}),
+    ],
+)
+def test_gmega_plan_prunes_unreachable_shapes_and_k(
+    monkeypatch: pytest.MonkeyPatch,
+    earned: str,
+    extra: dict[tuple[int, int], tuple[int, ...]],
+) -> None:
+    monkeypatch.setenv("VLLM_NEMOCHONK_EARNED_DRAFT_DEPTH", earned)
+
+    def _desc(q: int, b: int) -> SimpleNamespace:
+        return SimpleNamespace(uniform_token_count=q, num_reqs=b)
+
+    def _table(q: int, captured: list[int]) -> list[SimpleNamespace]:
+        # Pinned `_decode_descs` maps each request count to the smallest
+        # captured graph that holds it.
+        table: list[SimpleNamespace] = []
+        for b in captured:
+            table.extend([_desc(q, b)] * (b + 1 - len(table)))
+        return table
+
+    q3_shapes = [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 16, 18, 19, 20, 22, 24]
+    decode_tables = {
+        3: _table(3, q3_shapes),
+        4: _table(4, [1, 2]),
+    }
+    dense_schedule = [0, 3, 3] + [2] * 22
+    spec = SimpleNamespace(
+        prefill_cudagraph_manager=SimpleNamespace(_decode_descs=decode_tables),
+        max_num_reqs=24,
+        num_speculative_steps=3,
+        _nemochonk_dense_sd_schedule=dense_schedule,
+    )
+    # Includes every decode shape in the manager, plus token-keyed prefill
+    # shapes that must never become G_mega captures.
+    full_pf_keys = [
+        *[(4, b) for b in (1, 2)],
+        *[(3, b) for b in q3_shapes],
+        (1, 1),
+        (2, 24),
+    ]
+    plan = cert2_mod._plan_mega_capture_templates(
+        spec, {key: None for key in full_pf_keys}, max_k=3
+    )
+    assert plan == {
+        (4, 1): (3,),
+        (4, 2): (3,),
+        (3, 3): (2,),
+        (3, 4): (2,),
+        **{(3, b): (2,) for b in q3_shapes if b >= 3},
+        **extra,
+    }
+
+
+def test_gmega_skips_token_keyed_prefill_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "1")
+    monkeypatch.setenv("VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH", "1")
+    spec = _mega_spec()
+    orig_calls: list[object] = []
+    spec.prefill_cudagraph_manager = SimpleNamespace(
+        run_fullgraph=lambda desc: orig_calls.append(desc)
+    )
+    cert2_mod._install_speculator_cg_replay_wrappers(spec, ar_mod=None)
+
+    # Real pinned prefill descriptors carry `uniform_token_count=None`, even
+    # when the token count happens to be divisible by the request count.
+    token_keyed = SimpleNamespace(
+        num_reqs=2,
+        num_tokens=8,
+        uniform_token_count=None,
+        cg_mode=_full_mode(),
+    )
+    spec.prefill_cudagraph_manager.run_fullgraph(token_keyed)
+    assert orig_calls == [token_keyed]
+    assert spec._replay_count["n"] == 0
+
+    uniform = SimpleNamespace(
+        num_reqs=2,
+        num_tokens=8,
+        uniform_token_count=4,
+        cg_mode=_full_mode(),
+    )
+    with pytest.raises(cert2_mod._FusedMegaGraphDone):
+        spec.prefill_cudagraph_manager.run_fullgraph(uniform)
+    assert spec._replay_count["n"] == 1
+    assert orig_calls == [token_keyed]
+
+
+def test_discover_decode_templates_accepts_only_uniform_q1() -> None:
+    full = _full_mode()
+    descs = [
+        # Target-style uniform q=3 is not a one-token draft decode.
+        SimpleNamespace(
+            num_tokens=3,
+            num_reqs=3,
+            uniform_token_count=3,
+            cg_mode=full,
+        ),
+        # Token-keyed prefill / varlen graph: no uniform query length.
+        SimpleNamespace(
+            num_tokens=3,
+            num_reqs=3,
+            uniform_token_count=None,
+            cg_mode=full,
+        ),
+        SimpleNamespace(
+            num_tokens=3,
+            num_reqs=3,
+            uniform_token_count=1,
+            cg_mode=full,
+        ),
+    ]
+    spec = SimpleNamespace(
+        max_num_reqs=4,
+        decode_cudagraph_manager=SimpleNamespace(_capture_descs={"FULL": descs}),
+    )
+    templates = cert2_mod._discover_full_decode_templates(spec)
+    assert templates == {3: (None, full)}
+
+
+def test_replay_arange_cache_is_reused_across_steps() -> None:
+    spec = SimpleNamespace(max_num_reqs=8)
+    template = torch.empty(1, dtype=torch.int32)
+    first = cert2_mod._replay_arange_like(spec, template, 3)
+    second = cert2_mod._replay_arange_like(spec, template, 4)
+    assert first.data_ptr() == second.data_ptr()
+    assert second.tolist() == [0, 1, 2, 3]
+
+    int64 = cert2_mod._replay_arange_like(
+        spec, torch.empty(1, dtype=torch.int64), 2
+    )
+    assert int64.dtype == torch.int64
+    assert int64.tolist() == [0, 1]
+
+
 def test_pinned_decode_graph_fallback_does_not_double_sample(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

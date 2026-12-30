@@ -170,7 +170,11 @@ def _sync_spec_idx_mapping_i32(spec: Any, src: Any = None) -> Any:
     src_flat = src_t.reshape(-1)
     n = min(int(buf.numel()), int(src_flat.numel()))
     if n > 0:
-        buf[:n].copy_(src_flat[:n].to(dtype=torch.int32, device=buf.device))
+        # `copy_` casts int64 -> int32 in place, avoiding a per-step temporary.
+        src_n = src_flat[:n]
+        if src_n.device != buf.device:
+            src_n = src_n.to(device=buf.device)
+        buf[:n].copy_(src_n)
     if n < int(buf.numel()):
         buf[n:].fill_(-1)
     return buf
@@ -2396,6 +2400,154 @@ def _capture_single_graph_fn(
     return g
 
 
+def _collect_decode_capture_shapes(spec: Any) -> set[tuple[int, int]]:
+    """Return `(q_prev, b_pad)` FULL uniform-decode shapes from the pinned prefill manager."""
+    mgr = getattr(spec, "prefill_cudagraph_manager", None)
+    tables = getattr(mgr, "_decode_descs", None)
+    if not isinstance(tables, dict):
+        return set()
+    shapes: set[tuple[int, int]] = set()
+    for key, table in tables.items():
+        if isinstance(key, tuple) and key:
+            q_key = key[0]
+        else:
+            q_key = key
+        if not isinstance(table, (list, tuple)):
+            continue
+        for desc in table:
+            q = getattr(desc, "uniform_token_count", None)
+            if q is None:
+                q = q_key
+            b = getattr(desc, "num_reqs", None)
+            if q is None or b is None:
+                continue
+            try:
+                qi, bi = int(q), int(b)
+            except (TypeError, ValueError):
+                continue
+            if qi >= 2 and bi > 0:
+                shapes.add((qi, bi))
+    return shapes
+
+
+def _dense_dynamic_sd_schedule(spec: Any) -> list[int] | None:
+    """Return the dense batch-size -> K table for dynamic speculative decoding."""
+    explicit = getattr(spec, "_nemochonk_dense_sd_schedule", None)
+    if isinstance(explicit, (list, tuple)) and explicit:
+        return [int(x) for x in explicit]
+    vcfg = getattr(spec, "vllm_config", None)
+    scfg = getattr(vcfg, "speculative_config", None)
+    raw = getattr(scfg, "num_speculative_tokens_per_batch_size", None)
+    if not raw:
+        return None
+    max_r = int(getattr(spec, "max_num_reqs", 0) or 0)
+    max_k = int(getattr(spec, "num_speculative_steps", 0) or 0)
+    if max_r <= 0 or max_k <= 0:
+        return None
+    try:
+        from vllm.v1.spec_decode.dynamic.utils import (
+            build_dynamic_sd_schedule_lookup,
+        )
+
+        return [
+            int(x)
+            for x in build_dynamic_sd_schedule_lookup(raw, max_r, max_k)
+        ]
+    except Exception:
+        return None
+
+
+def _earned_draft_depth_capture_bounds(max_k: int) -> tuple[int, int] | None:
+    """Return `(short, most)` when earned draft depth can lower runtime K."""
+    try:
+        from .draft_depth import (
+            earned_draft_long,
+            is_earned_draft_depth_enabled,
+            short_block,
+        )
+    except Exception:
+        return None
+    if not is_earned_draft_depth_enabled():
+        return None
+    most = min(max_k, earned_draft_long())
+    short = short_block(most)
+    if not (0 < short < most):
+        return None
+    return short, most
+
+
+def _plan_mega_capture_templates(
+    spec: Any,
+    full_pf_templates: dict[tuple[int, int], Any],
+    max_k: int,
+) -> dict[tuple[int, int], tuple[int, ...]] | None:
+    """Plan only runtime-reachable `G_mega[(q_prev, b_pad, K)]` captures.
+
+    Pinned `SpeculatorCudaGraphManager` captures uniform decode shapes for every
+    query length in the dynamic schedule, even when a query length only applies
+    to larger batch sizes.  For a uniform decode batch `q_prev == K + 1`, so
+    each reachable shape needs exactly one `K`.  Token-keyed prefill graphs are
+    PIECEWISE under `FULL_AND_PIECEWISE`; if a manager ever exposes them as FULL,
+    they are excluded here because `G_mega` fuses uniform decode only.
+
+    Returns `None` when the runtime predates the pinned dispatch tables so the
+    caller keeps the legacy capture policy.
+    """
+    shapes = _collect_decode_capture_shapes(spec)
+    if not shapes:
+        return None
+    dense = _dense_dynamic_sd_schedule(spec)
+    earned_bounds = _earned_draft_depth_capture_bounds(max_k)
+    mgr = getattr(spec, "prefill_cudagraph_manager", None)
+    tables = getattr(mgr, "_decode_descs", None)
+    plan: dict[tuple[int, int], tuple[int, ...]] = {}
+    for key in full_pf_templates:
+        q_prev, b_pad = key
+        if key not in shapes:
+            continue
+        k_steps = q_prev - 1
+        if k_steps < 2 or k_steps > max_k:
+            continue
+        if dense is not None and isinstance(tables, dict):
+            reachable = False
+            earned_reachable = False
+            for table_key, table in tables.items():
+                if isinstance(table_key, tuple) and table_key:
+                    table_q = int(table_key[0])
+                else:
+                    try:
+                        table_q = int(table_key)
+                    except (TypeError, ValueError):
+                        continue
+                if table_q != q_prev:
+                    continue
+                if not isinstance(table, (list, tuple)):
+                    continue
+                upper = min(len(table) - 1, len(dense) - 1)
+                for n in range(1, upper + 1):
+                    desc = table[n]
+                    if int(getattr(desc, "num_reqs", 0) or 0) != b_pad:
+                        continue
+                    dense_k = int(dense[n])
+                    if dense_k == k_steps:
+                        reachable = True
+                        break
+                    if (
+                        earned_bounds is not None
+                        and k_steps in earned_bounds
+                        and dense_k >= k_steps
+                    ):
+                        # Earned draft depth may choose the shorter/longer
+                        # depth for this batch before the dynamic cap.
+                        earned_reachable = True
+                if reachable:
+                    break
+            if not reachable and not earned_reachable:
+                continue
+        plan[key] = (k_steps,)
+    return plan
+
+
 def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
     """Capture Frontier 11A `G_mega[(q_prev, B_pad, K, greedy_fast)]` and `G_dec[(B_pad, K, greedy_fast)]`."""
     spec._nemochonk_mega_graphs = {}
@@ -2452,6 +2604,13 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
     dec_templates = _discover_full_decode_templates(spec)
     if not pf_templates and not dec_templates:
         return False
+    mega_plan = _plan_mega_capture_templates(spec, full_pf_templates, max_k)
+    if mega_plan is None:
+        mega_pf_templates = full_pf_templates
+    else:
+        mega_pf_templates = {
+            key: full_pf_templates[key] for key in mega_plan if key in full_pf_templates
+        }
 
     all_gather_fn = getattr(lm_head, "_cert2_all_gather_fn", None)
     if all_gather_fn is None:
@@ -2477,11 +2636,26 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
         getattr(spec, "_nemochonk_cg_decode_captures_sample", False)
     )
     all_bpads = sorted(
-        {b for (_, b) in full_pf_templates}
+        {b for (_, b) in mega_pf_templates}
         | (set(dec_templates.keys()) if capture_g_dec else set())
     )
     if not all_bpads or max(all_bpads) > cert2_max_rows():
         return False
+    if mega_plan is not None:
+        pairs = sorted(
+            (q, b, k)
+            for (q, b), ks in mega_plan.items()
+            for k in ks
+            if (q, b) in full_pf_templates
+        )
+        logger.info(
+            "[cert2_lmhead] G_mega capture plan: %d/%d FULL prefill shapes, "
+            "%d (q_prev,b_pad,K) pairs reachable on this schedule: %s",
+            len({(q, b) for q, b, _ in pairs}),
+            len(full_pf_templates),
+            len(pairs),
+            pairs,
+        )
 
     max_bpad = max(all_bpads)
     max_scap = max(cert2_effective_survivor_cap(b, tp_size) for b in all_bpads)
@@ -2577,6 +2751,11 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
             modes.append(True)
         return tuple(modes)
 
+    def _mega_k_values(q_prev: int, b_pad: int) -> tuple[int, ...]:
+        if mega_plan is not None:
+            return mega_plan.get((q_prev, b_pad), ())
+        return _k_values_for_bpad(b_pad)
+
     def _prime_dummy_state(b_pad: int, q_prev: int) -> None:
         spec.idx_mapping.fill_(-1)
         spec.idx_mapping[:b_pad].zero_()
@@ -2609,7 +2788,7 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
     try:
         # 1. Capture `G_mega[(q_prev, b_pad, k_steps, greedy_fast)]`:
         for (q_prev, b_pad), (attn_meta_0, slots_0, dp_0, cg_mode_0) in sorted(
-            full_pf_templates.items()
+            mega_pf_templates.items()
         ):
             if b_pad not in spec._nemochonk_dec_meta_by_bpad:
                 continue
@@ -2619,7 +2798,7 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
             dp_dec, cg_mode_dec = dec_templates.get(b_pad, (None, cg_mode_0))
             s_cap = cert2_effective_survivor_cap(b_pad, tp_size)
 
-            for k_steps in _k_values_for_bpad(b_pad):
+            for k_steps in _mega_k_values(q_prev, b_pad):
                 for greedy_fast in _greedy_modes_for_bpad(b_pad):
                     _prime_dummy_state(b_pad, q_prev)
 
@@ -2937,6 +3116,9 @@ def _discover_full_decode_templates(spec: Any) -> dict[int, tuple[Any, Any]]:
             # `num_tokens == padded request count`; skip any non-uniform shape.
             if b_pad <= 0 or b_pad > max_r or n_tok != b_pad:
                 continue
+            uniform_q = getattr(desc, "uniform_token_count", "absent")
+            if uniform_q is not None and int(uniform_q) != 1:
+                continue
             templates.setdefault(b_pad, (None, cg_mode))
     return templates
 
@@ -2968,11 +3150,38 @@ def _adjust_spec_draft_seq_lens_for_mega(spec: Any, b_pad: int) -> None:
     n = min(b_pad, int(seq_dst.shape[0]), int(target_flat.shape[0]), int(rejected_flat.shape[0]))
     if n <= 0:
         return
-    seq_dst[:n].copy_(
-        (target_flat[:n] - rejected_flat[:n]).to(dtype=seq_dst.dtype, device=seq_dst.device)
-    )
+    if target_flat.device == rejected_flat.device == seq_dst.device:
+        # Write the subtraction directly into the persistent destination; no
+        # per-step temporary allocation or second copy kernel.
+        torch.sub(target_flat[:n], rejected_flat[:n], out=seq_dst[:n])
+    else:
+        seq_dst[:n].copy_(
+            (target_flat[:n] - rejected_flat[:n]).to(
+                dtype=seq_dst.dtype, device=seq_dst.device
+            )
+        )
     if n < min(b_pad, int(seq_dst.shape[0])):
         seq_dst[n:b_pad].zero_()
+
+
+def _replay_arange_like(spec: Any, template: Any, rows: int) -> Any:
+    """Persistent `0..rows-1` helper matching `template`'s device/dtype.
+
+    The replay wrapper restores builder-owned metadata before every proposal.
+    Allocating a fresh arange per field per step costs host time and allocator
+    churn at c1, where a proposal is only a few milliseconds.
+    """
+    cache = getattr(spec, "_nemochonk_replay_aranges", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        spec._nemochonk_replay_aranges = cache
+    key = (template.device, template.dtype)
+    buf = cache.get(key)
+    if buf is None or int(buf.numel()) < rows:
+        size = max(rows, int(getattr(spec, "max_num_reqs", 0) or 0))
+        buf = torch.arange(size, dtype=template.dtype, device=template.device)
+        cache[key] = buf
+    return buf[:rows]
 
 
 def _refresh_spec_draft_metadata_for_replay(spec: Any, b_pad: int) -> None:
@@ -2993,15 +3202,9 @@ def _refresh_spec_draft_metadata_for_replay(spec: Any, b_pad: int) -> None:
     attn_meta = entry[0]
     if not isinstance(attn_meta, dict):
         return
-    arange_cache: dict[tuple[Any, Any], Any] = {}
 
     def _arange_like(tensor: Any, rows: int) -> Any:
-        key = (tensor.device, tensor.dtype)
-        cached = arange_cache.get(key)
-        if cached is None or int(cached.numel()) < rows:
-            cached = torch.arange(rows, dtype=tensor.dtype, device=tensor.device)
-            arange_cache[key] = cached
-        return cached[:rows]
+        return _replay_arange_like(spec, tensor, rows)
 
     for meta in attn_meta.values():
         ttr = getattr(meta, "token_to_req", None)
@@ -3016,9 +3219,13 @@ def _refresh_spec_draft_metadata_for_replay(spec: Any, b_pad: int) -> None:
             if int(meta_bt.data_ptr()) != int(dec_bt.data_ptr()):
                 rows_bt = min(b_pad, int(meta_bt.shape[0]), int(dec_bt.shape[0]))
                 if rows_bt > 0:
-                    dec_bt[:rows_bt].copy_(
-                        meta_bt[:rows_bt].to(device=dec_bt.device, dtype=dec_bt.dtype)
-                    )
+                    src_bt = meta_bt[:rows_bt]
+                    if (
+                        src_bt.device != dec_bt.device
+                        or src_bt.dtype != dec_bt.dtype
+                    ):
+                        src_bt = src_bt.to(device=dec_bt.device, dtype=dec_bt.dtype)
+                    dec_bt[:rows_bt].copy_(src_bt)
         indices = getattr(decode, "indices", None)
         if isinstance(indices, torch.Tensor) and int(indices.numel()) >= b_pad:
             indices[:b_pad].copy_(_arange_like(indices, b_pad))
@@ -3047,6 +3254,15 @@ def _install_speculator_cg_replay_wrappers(spec: Any, ar_mod: Any) -> None:
                 and bool(getattr(spec, "_nemochonk_active_cert2_eligible", False))
                 and is_fused_mtp_multistep_graph_enabled()
             ):
+                # Pinned token-keyed prefill descriptors leave `uniform_token_count`
+                # unset.  Such batches can have `num_tokens % num_reqs == 0` by
+                # coincidence while carrying unequal per-request queries, which the
+                # uniform `G_mega` kernel cannot represent.
+                if (
+                    hasattr(desc, "uniform_token_count")
+                    and getattr(desc, "uniform_token_count") is None
+                ):
+                    return orig_pf_run(desc, *a, **kw)
                 b_pad = int(getattr(desc, "num_reqs", 0) or 0)
                 n_tok = int(getattr(desc, "num_tokens", 0) or 0)
                 target_k = int(getattr(spec, "_nemochonk_active_target_k", 0) or 0)
