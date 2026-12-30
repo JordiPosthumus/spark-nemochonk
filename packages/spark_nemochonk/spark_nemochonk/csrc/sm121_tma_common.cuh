@@ -21,6 +21,12 @@
 //    so `nvcc -arch=sm_121a` emits real hardware 1D TMA + `mbarrier` + `bar.sync`,
 //    while `-arch=sm_121` fallback or `clang++ -D__CUDACC__=1 -D__CUDA_ARCH__=1210`
 //    offline M3 builds exercise an exact 64-bit `mbarrier` C++17 state-machine model.
+// 5. `mbarrier.init` executes in the generic proxy.  Every initialized mbarrier
+//    that will be completed by async-proxy TMA MUST be followed by
+//    `fence.mbarrier_init.release.cluster;` before the CTA publishes it with a
+//    barrier and any thread issues TMA.  Omitting it allows TMA to complete
+//    against stale barrier state and can manifest as an indefinite MMA/TMA hang
+//    (the zero-skip TMA MoE M=2048 BM=64 warmup hang on SM121).
 
 #ifndef SPARK_NEMOCHONK_SM121_TMA_COMMON_CUH_
 #define SPARK_NEMOCHONK_SM121_TMA_COMMON_CUH_
@@ -104,6 +110,11 @@ SM121_TMA_HD void mbarrier_init_u64(uint64_t* mbar_smem, uint32_t arrive_count) 
         :: "r"(mbar_u32), "r"(arrive_count)
         : "memory"
     );
+    // TMA is an async-proxy client of the mbarrier.  Without the proxy-init
+    // fence, a TMA issued immediately after __syncthreads() can observe a
+    // not-yet-initialized barrier and never complete (observed as an M=2048
+    // MoE warmup hang on SM121).
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
 #else
     assert(mbar_smem != nullptr && arrive_count > 0u && arrive_count <= 0xFFFFu);
     *mbar_smem = host_mbar_pack(arrive_count, arrive_count, 0u, 0u);

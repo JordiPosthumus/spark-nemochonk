@@ -121,6 +121,84 @@ class _FusedMegaGraphDone(Exception):
     """Internal control-flow fast-exit after `G_mega` replays all `0..K-1` MTP draft steps."""
 
 
+def _ensure_spec_idx_mapping_i32(spec: Any, *, rows: int | None = None) -> Any:
+    """Return an int32 view/copy of `spec.idx_mapping` suitable for `CERT=2` C kernels.
+
+    Pinned upstream `DraftModelSpeculator` allocates `idx_mapping` as int64.  The
+    `cert2_*` screen/packet/advance kernels (and the two captured MTP helpers)
+    consume int32 request-state indices.  Older offline mocks used int32, which
+    hid this mismatch; on the real runner rows `m >= 1` therefore read the high
+    zero half of the int64 element and mapped to req 0.  Keep a persistent
+    int32 mirror so CUDA-graph capture sees a stable device pointer.
+    """
+    if torch is None:
+        return None
+    im = getattr(spec, "idx_mapping", None)
+    if not isinstance(im, torch.Tensor):
+        return None
+    if im.dtype == torch.int32:
+        return im
+    need = max(int(rows or 0), int(im.shape[0]))
+    buf = getattr(spec, "_nemochonk_idx_mapping_i32", None)
+    if (
+        not isinstance(buf, torch.Tensor)
+        or buf.dtype != torch.int32
+        or buf.device != im.device
+        or int(buf.numel()) < need
+    ):
+        buf = torch.empty((need,), dtype=torch.int32, device=im.device)
+        spec._nemochonk_idx_mapping_i32 = buf
+    return buf
+
+
+def _sync_spec_idx_mapping_i32(spec: Any, src: Any = None) -> Any:
+    """Mirror request-state indices into the persistent int32 buffer.
+
+    `src` defaults to `spec.idx_mapping`.  `propose` passes the target
+    `input_batch.idx_mapping` before upstream `_copy_request_inputs` runs so the
+    mirror is ready before any captured replay inside the base `propose`.
+    """
+    if torch is None:
+        return None
+    im = getattr(spec, "idx_mapping", None)
+    buf = _ensure_spec_idx_mapping_i32(spec)
+    if buf is None or buf is im:
+        return buf
+    src_t = src if src is not None else im
+    if not isinstance(src_t, torch.Tensor):
+        src_t = torch.as_tensor(src_t)
+    src_flat = src_t.reshape(-1)
+    n = min(int(buf.numel()), int(src_flat.numel()))
+    if n > 0:
+        buf[:n].copy_(src_flat[:n].to(dtype=torch.int32, device=buf.device))
+    if n < int(buf.numel()):
+        buf[n:].fill_(-1)
+    return buf
+
+
+def _spec_idx_mapping_c_ptr(spec: Any) -> tuple[Any, int]:
+    """Return `(void* idx_mapping, idx_mapping_is_i32)` for a `CERT=2` C kernel."""
+    im = getattr(spec, "idx_mapping", None)
+    if torch is not None and isinstance(im, torch.Tensor) and im.dtype != torch.int32:
+        buf = _ensure_spec_idx_mapping_i32(spec)
+        if buf is not None:
+            return ctypes.c_void_p(buf.data_ptr()), 1
+        return ctypes.c_void_p(im.data_ptr()), 0
+    return ctypes.c_void_p(im.data_ptr()), 1
+
+
+def _prime_spec_idx_mapping_i32(spec: Any) -> None:
+    """Copy capture-time dummy `idx_mapping` values into the int32 mirror."""
+    if torch is None:
+        return
+    im = getattr(spec, "idx_mapping", None)
+    if not isinstance(im, torch.Tensor) or im.dtype == torch.int32:
+        return
+    buf = _ensure_spec_idx_mapping_i32(spec)
+    if buf is not None:
+        buf.copy_(im.to(dtype=torch.int32))
+
+
 def cert2_allgather_max_bytes() -> int:
     return int(os.environ.get("SPARKNET_ROCE_ALLGATHER_MAX_BYTES", str(2 << 20)))
 
@@ -1943,6 +2021,7 @@ def _emit_captured_cert2_draft_sample_step(
     local_pkt = spec._nemochonk_step_local_pkt[step_s][:, :pkt_words]
     sampled_out = spec._nemochonk_step_sampled_tok[step_s][:b_pad]
     lut0, lut1, lut2, lut3 = bf12_w.lut_u32
+    idx_ptr, idx_is_i32 = _spec_idx_mapping_c_ptr(spec)
 
     use_inline = 1 if (b_pad <= 4 and is_cert2_fused_pipeline_enabled()) else 0
     rc_a = _record_or_run_c_call(
@@ -1961,8 +2040,8 @@ def _emit_captured_cert2_draft_sample_step(
         ctypes.c_void_p(cert2_w.cta_lb_buf.data_ptr()),
         ctypes.c_void_p(cert2_w.cta_arrival_cnt.data_ptr()),
         ctypes.c_void_p(local_pkt.data_ptr()),
-        ctypes.c_void_p(spec.idx_mapping.data_ptr()),
-        1,  # spec.idx_mapping is int32
+        idx_ptr,
+        idx_is_i32,
         ctypes.c_void_p(0),
         ctypes.c_void_p(0),
         ctypes.c_void_p(0),
@@ -2011,8 +2090,8 @@ def _emit_captured_cert2_draft_sample_step(
         ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
         ctypes.c_void_p(lb_in.data_ptr()),
         lb_tp,
-        ctypes.c_void_p(spec.idx_mapping.data_ptr()),
-        1,  # int32
+        idx_ptr,
+        idx_is_i32,
         ctypes.c_void_p(spec.temperature.data_ptr()),
         ctypes.c_void_p(spec._nemochonk_min_p.data_ptr()),
         ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
@@ -2061,8 +2140,8 @@ def _emit_captured_cert2_draft_sample_step(
         rc_d = _record_or_run_c_call(
             lib.cert2_packet_argmax_v3,
             ctypes.c_void_p(gathered_pkt.data_ptr()),
-            ctypes.c_void_p(spec.idx_mapping.data_ptr()),
-            1,  # int32
+            idx_ptr,
+            idx_is_i32,
             ctypes.c_void_p(sampled_out.data_ptr()),
             ctypes.c_void_p(0),
             ctypes.c_void_p(0),
@@ -2082,8 +2161,8 @@ def _emit_captured_cert2_draft_sample_step(
         lib.cert2_scatter_survivors_v3,
         ctypes.c_void_p(gathered_pkt.data_ptr()),
         ctypes.c_void_p(scratch.data_ptr()),
-        ctypes.c_void_p(spec.idx_mapping.data_ptr()),
-        1,  # int32
+        idx_ptr,
+        idx_is_i32,
         tp_size,
         b_pad,
         org_vocab_size,
@@ -2184,6 +2263,7 @@ def _emit_mtp_advance_step(
         else (1 if bool(getattr(spec, "advance_draft_positions", True)) else 0)
     )
     dec_slots = spec._nemochonk_decode_slot_mappings
+    idx_ptr, _idx_is_i32 = _spec_idx_mapping_c_ptr(spec)
 
     rc = _record_or_run_c_call(
         lib.cert2_mtp_advance_step,
@@ -2191,7 +2271,7 @@ def _emit_mtp_advance_step(
         ctypes.c_void_p(sampled_tokens.data_ptr())
         if sampled_tokens is not None
         else ctypes.c_void_p(0),
-        ctypes.c_void_p(spec.idx_mapping.data_ptr()),
+        idx_ptr,
         ctypes.c_void_p(spec.last_token_indices.data_ptr())
         if (
             use_last_token_indices
@@ -2364,6 +2444,12 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
     dec_templates: dict[int, tuple[Any, Any]] = getattr(
         spec, "_nemochonk_captured_decode_templates", {}
     )
+    # `G_mega` is only replayed from a FULL prefill descriptor; ignore PIECEWISE
+    # prefill captures (and the old `_generate_draft` hook is gone in pinned vLLM).
+    full_pf_templates = {
+        key: value for key, value in pf_templates.items() if _prefill_template_is_full(value)
+    }
+    dec_templates = _discover_full_decode_templates(spec)
     if not pf_templates and not dec_templates:
         return False
 
@@ -2387,8 +2473,12 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
 
     cert2_w: Cert2PackedHead = lm_head._cert2_packed_head
     org_vocab_size = int(logits_proc.org_vocab_size)
+    capture_g_dec = not bool(
+        getattr(spec, "_nemochonk_cg_decode_captures_sample", False)
+    )
     all_bpads = sorted(
-        {b for (_, b) in pf_templates} | set(dec_templates.keys())
+        {b for (_, b) in full_pf_templates}
+        | (set(dec_templates.keys()) if capture_g_dec else set())
     )
     if not all_bpads or max(all_bpads) > cert2_max_rows():
         return False
@@ -2422,6 +2512,8 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
     spec._nemochonk_saved_base_pos = torch.zeros(
         (max_r,), dtype=torch.int64, device=dev
     )
+    # Persistent int32 mirror for the CERT=2 kernels: real vLLM `idx_mapping` is int64.
+    _ensure_spec_idx_mapping_i32(spec, rows=max_r)
     if can_capture_prob:
         spec._nemochonk_draft_logits_scratch = torch.full(
             (max_bpad, org_vocab_size),
@@ -2488,6 +2580,7 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
     def _prime_dummy_state(b_pad: int, q_prev: int) -> None:
         spec.idx_mapping.fill_(-1)
         spec.idx_mapping[:b_pad].zero_()
+        _prime_spec_idx_mapping_i32(spec)
         if getattr(spec, "last_token_indices", None) is not None:
             spec.last_token_indices[:b_pad].copy_(
                 torch.arange(1, b_pad + 1, dtype=torch.int64, device=dev) * q_prev - 1
@@ -2516,7 +2609,7 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
     try:
         # 1. Capture `G_mega[(q_prev, b_pad, k_steps, greedy_fast)]`:
         for (q_prev, b_pad), (attn_meta_0, slots_0, dp_0, cg_mode_0) in sorted(
-            pf_templates.items()
+            full_pf_templates.items()
         ):
             if b_pad not in spec._nemochonk_dec_meta_by_bpad:
                 continue
@@ -2566,10 +2659,11 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
                                 cudagraph_runtime_mode=_cm0,
                             )
                         sample_hs0 = spec._nemochonk_sample_hs[:_bp]
+                        idx_ptr_ex, _idx_i32_ex = _spec_idx_mapping_c_ptr(spec)
                         rc_ex = _record_or_run_c_call(
                             lib.cert2_extract_step0_sample_inputs,
                             ctypes.c_void_p(last_hs0.data_ptr()),
-                            ctypes.c_void_p(spec.idx_mapping.data_ptr()),
+                            idx_ptr_ex,
                             ctypes.c_void_p(spec.last_token_indices.data_ptr()),
                             ctypes.c_void_p(spec.input_buffers.positions.data_ptr()),
                             ctypes.c_void_p(sample_hs0.data_ptr()),
@@ -2661,7 +2755,12 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
                     )
 
         # 2. Capture Ragged-Prefill Tail Graphs `G_dec[(b_pad, k_steps, greedy_fast)]`:
-        for b_pad, (dp_dec, cg_mode_dec) in sorted(dec_templates.items()):
+        # Pinned vLLM captures `_fused_multi_step_decode`/`_decode` (sample + update
+        # included) in its decode graphs, so reusing those is already correct and
+        # G_dec is only needed for the older backbone-only `_generate_draft` path.
+        for b_pad, (dp_dec, cg_mode_dec) in sorted(
+            dec_templates.items() if capture_g_dec else ()
+        ):
             if b_pad not in spec._nemochonk_dec_meta_by_bpad:
                 continue
             attn_meta_dec, slots_dec, idx_sl_dec, idx_w_dec = (
@@ -2738,6 +2837,7 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
         spec._nemochonk_in_fused_multistep_capture = False
         spec.draft_tokens.zero_()
         spec.idx_mapping.fill_(-1)
+        _prime_spec_idx_mapping_i32(spec)
         if getattr(spec, "last_token_indices", None) is not None:
             spec.last_token_indices.zero_()
         spec.temperature.zero_()
@@ -2786,6 +2886,150 @@ def _lookup_dec_graph(
     return dec_map.get((b_pad, target_k, False))
 
 
+def _cg_mode_is_full(mode: Any) -> bool:
+    if mode is None:
+        return True
+    if getattr(mode, "name", None) == "FULL":
+        return True
+    return "FULL" in str(mode)
+
+
+def _prefill_template_is_full(template: Any) -> bool:
+    try:
+        return _cg_mode_is_full(template[3])
+    except Exception:
+        return True
+
+
+def _discover_full_decode_templates(spec: Any) -> dict[int, tuple[Any, Any]]:
+    """Record FULL decode `(b_pad -> (dp_tokens, cg_mode))` shapes from the real graph manager.
+
+    Pinned vLLM removed the older `_generate_draft` capture hook, so the candidate's
+    original `wrapped_generate_draft` never populated `_nemochonk_captured_decode_templates`.
+    `CudaGraphManager._capture_descs` still exposes the captured descriptors after
+    `capture()`; derive the exact FULL request-count set used by runtime dispatch.
+    """
+    templates = getattr(spec, "_nemochonk_captured_decode_templates", None)
+    if not isinstance(templates, dict):
+        templates = {}
+        spec._nemochonk_captured_decode_templates = templates
+    max_r = int(getattr(spec, "max_num_reqs", 0) or 0)
+    mgr = getattr(spec, "decode_cudagraph_manager", None)
+    descs_by_mode = getattr(mgr, "_capture_descs", None)
+    if not isinstance(descs_by_mode, dict):
+        return templates
+    for mode, descs in descs_by_mode.items():
+        if not _cg_mode_is_full(mode):
+            continue
+        for desc in descs or []:
+            cg_mode = getattr(desc, "cg_mode", mode)
+            if not _cg_mode_is_full(cg_mode):
+                continue
+            n_tok = int(getattr(desc, "num_tokens", 0) or 0)
+            try:
+                b_pad = int(desc.dummy_num_reqs(max_r))
+            except Exception:
+                b_pad = int(
+                    getattr(desc, "num_reqs", 0)
+                    or (min(n_tok, max_r) if max_r > 0 else n_tok)
+                )
+            # Uniform draft decode dispatches one query token per request, so
+            # `num_tokens == padded request count`; skip any non-uniform shape.
+            if b_pad <= 0 or b_pad > max_r or n_tok != b_pad:
+                continue
+            templates.setdefault(b_pad, (None, cg_mode))
+    return templates
+
+
+def _adjust_spec_draft_seq_lens_for_mega(spec: Any, b_pad: int) -> None:
+    """Mirror upstream `_prepare_decode_inputs`: `seq_lens = target_seq_len - num_rejected`.
+
+    `G_mega` starts from the draft-prefill state captured inside the prefill graph
+    and then advances step 0 itself.  Pinned `prepare_prefill_inputs` copies raw
+    target `seq_lens`, while upstream `_prepare_decode_inputs_kernel` subtracts the
+    rejected draft tokens before the first decode step.  Without this correction the
+    draft KV length is too long by cumulative rejections and later draft steps read
+    rejected/stale KV positions (even on row 0).
+    """
+    if torch is None or b_pad <= 0:
+        return
+    buffers = getattr(spec, "input_buffers", None)
+    seq_dst = getattr(buffers, "seq_lens", None)
+    if not isinstance(seq_dst, torch.Tensor):
+        return
+    target_seq = getattr(spec, "_nemochonk_active_target_seq_lens", None)
+    num_rejected = getattr(spec, "_nemochonk_active_num_rejected", None)
+    if target_seq is None or num_rejected is None:
+        return
+    target_t = target_seq if isinstance(target_seq, torch.Tensor) else torch.as_tensor(target_seq)
+    rejected_t = num_rejected if isinstance(num_rejected, torch.Tensor) else torch.as_tensor(num_rejected)
+    target_flat = target_t.reshape(-1)
+    rejected_flat = rejected_t.reshape(-1)
+    n = min(b_pad, int(seq_dst.shape[0]), int(target_flat.shape[0]), int(rejected_flat.shape[0]))
+    if n <= 0:
+        return
+    seq_dst[:n].copy_(
+        (target_flat[:n] - rejected_flat[:n]).to(dtype=seq_dst.dtype, device=seq_dst.device)
+    )
+    if n < min(b_pad, int(seq_dst.shape[0])):
+        seq_dst[n:b_pad].zero_()
+
+
+def _refresh_spec_draft_metadata_for_replay(spec: Any, b_pad: int) -> None:
+    """Refresh builder-owned draft metadata fields before replaying a prebuilt graph.
+
+    `_nemochonk_dec_meta_by_bpad` builds draft metadata once per padded batch size.
+    Several fields (`token_to_req`, `decode.block_table`, `zero-copy indices`) are
+    views into builder scratch buffers shared by every eager build, including the
+    target model's builds that run between draft proposals.  Upstream PR #77292
+    refreshes these in `update_draft_decode_metadata` on every draft step; the
+    fused graph bypasses that hook, so restore them here before each replay.
+    """
+    if torch is None or b_pad <= 0:
+        return
+    entry = getattr(spec, "_nemochonk_dec_meta_by_bpad", {}).get(b_pad)
+    if not entry:
+        return
+    attn_meta = entry[0]
+    if not isinstance(attn_meta, dict):
+        return
+    arange_cache: dict[tuple[Any, Any], Any] = {}
+
+    def _arange_like(tensor: Any, rows: int) -> Any:
+        key = (tensor.device, tensor.dtype)
+        cached = arange_cache.get(key)
+        if cached is None or int(cached.numel()) < rows:
+            cached = torch.arange(rows, dtype=tensor.dtype, device=tensor.device)
+            arange_cache[key] = cached
+        return cached[:rows]
+
+    for meta in attn_meta.values():
+        ttr = getattr(meta, "token_to_req", None)
+        if isinstance(ttr, torch.Tensor) and int(ttr.numel()) >= b_pad:
+            ttr[:b_pad].copy_(_arange_like(ttr, b_pad))
+        decode = getattr(meta, "decode", None)
+        if decode is None:
+            continue
+        meta_bt = getattr(meta, "block_table", None)
+        dec_bt = getattr(decode, "block_table", None)
+        if isinstance(meta_bt, torch.Tensor) and isinstance(dec_bt, torch.Tensor):
+            if int(meta_bt.data_ptr()) != int(dec_bt.data_ptr()):
+                rows_bt = min(b_pad, int(meta_bt.shape[0]), int(dec_bt.shape[0]))
+                if rows_bt > 0:
+                    dec_bt[:rows_bt].copy_(
+                        meta_bt[:rows_bt].to(device=dec_bt.device, dtype=dec_bt.dtype)
+                    )
+        indices = getattr(decode, "indices", None)
+        if isinstance(indices, torch.Tensor) and int(indices.numel()) >= b_pad:
+            indices[:b_pad].copy_(_arange_like(indices, b_pad))
+        per_req = getattr(decode, "per_req_decode_lens", None)
+        if isinstance(per_req, torch.Tensor):
+            per_req.fill_(1)
+        decode_lens = getattr(decode, "decode_lens", None)
+        if isinstance(decode_lens, torch.Tensor):
+            decode_lens.fill_(1)
+
+
 def _install_speculator_cg_replay_wrappers(spec: Any, ar_mod: Any) -> None:
     """Attach Frontier 11A `G_mega` replay + eager fallback `CERT=2` `sample_draft` hooks to `SpeculatorCudaGraphManager`."""
     pf_mgr = getattr(spec, "prefill_cudagraph_manager", None)
@@ -2817,6 +3061,9 @@ def _install_speculator_cg_replay_wrappers(spec: Any, ar_mod: Any) -> None:
                     )
                     if mega_g is not None:
                         try:
+                            _sync_spec_idx_mapping_i32(spec)
+                            _adjust_spec_draft_seq_lens_for_mega(spec, b_pad)
+                            _refresh_spec_draft_metadata_for_replay(spec, b_pad)
                             mega_g.replay()
                             raise _FusedMegaGraphDone
                         except _FusedMegaGraphDone:
@@ -2862,9 +3109,48 @@ def _install_speculator_cg_replay_wrappers(spec: Any, ar_mod: Any) -> None:
         orig_dec_run = dec_mgr.run_fullgraph
 
         def wrapped_dec_run_fullgraph(desc: Any, *a: Any, **kw: Any) -> Any:
+            if (
+                not a
+                and not kw
+                and not getattr(spec, "_nemochonk_in_cg_capture", False)
+                and not getattr(spec, "_nemochonk_in_fused_multistep_capture", False)
+                and bool(getattr(spec, "_nemochonk_active_cert2_eligible", False))
+                and is_fused_mtp_multistep_graph_enabled()
+                and _cg_mode_is_full(getattr(desc, "cg_mode", None))
+                and not getattr(spec, "_nemochonk_cg_decode_captures_sample", False)
+            ):
+                b_pad = int(getattr(desc, "num_tokens", 0) or 0)
+                target_k = int(getattr(spec, "_nemochonk_active_target_k", 0) or 0)
+                if b_pad > 0 and target_k >= 2:
+                    dec_g = _lookup_dec_graph(
+                        spec,
+                        b_pad,
+                        target_k,
+                        bool(getattr(spec, "_nemochonk_draft_all_greedy", False)),
+                    )
+                    if dec_g is not None:
+                        try:
+                            _sync_spec_idx_mapping_i32(spec)
+                            _refresh_spec_draft_metadata_for_replay(spec, b_pad)
+                            dec_g.replay()
+                            return None
+                        except Exception as exc:
+                            logger.warning(
+                                "[cert2_lmhead] G_dec[(%d,%d)] replay failed (%s); falling back to captured decode graph.",
+                                b_pad,
+                                target_k,
+                                exc,
+                            )
             out = orig_dec_run(desc, *a, **kw)
-            if getattr(spec, "_nemochonk_backbone_only_cg", False) and not getattr(
-                spec, "_nemochonk_in_cg_capture", False
+            # Exact pinned vLLM captures `_fused_multi_step_decode`/`_decode` inside
+            # the decode graph; those already sample AND advance draft inputs.  The
+            # old mock/API capture was backbone-only and requires the eager tail.
+            # Post-sampling a full upstream graph double-samples/double-advances and
+            # collapses MTP acceptance.
+            if (
+                getattr(spec, "_nemochonk_backbone_only_cg", False)
+                and not getattr(spec, "_nemochonk_in_cg_capture", False)
+                and not getattr(spec, "_nemochonk_cg_decode_captures_sample", False)
             ):
                 n_r = int(
                     getattr(spec, "_nemochonk_active_num_reqs", 0)
@@ -2957,10 +3243,15 @@ def _hook_speculator_propose(spec_cls: Any) -> None:
         input_batch = args[0] if args else kwargs.get("input_batch")
         num_reqs = int(getattr(input_batch, "num_reqs", 0) or 0)
         self._nemochonk_active_num_reqs = num_reqs
+        num_rejected = args[6] if len(args) > 6 else kwargs.get("num_rejected")
+        self._nemochonk_active_num_rejected = num_rejected
+        self._nemochonk_active_target_seq_lens = getattr(input_batch, "seq_lens", None)
 
         raw_k = kwargs.get("num_speculative_tokens")
         if raw_k is None:
-            for k_idx in (12, 11):
+            # Exact pinned vLLM passes `num_speculative_tokens` as the 17th
+            # positional parameter; older mocks used indices 11/12.
+            for k_idx in (16, 17, 12, 11):
                 if (
                     len(args) > k_idx
                     and isinstance(args[k_idx], int)
@@ -3020,6 +3311,10 @@ def _hook_speculator_propose(spec_cls: Any) -> None:
                 draft_ctx.is_draft = True
             except AttributeError:
                 pass
+        if bool(getattr(self, "_nemochonk_active_cert2_eligible", False)):
+            _sync_spec_idx_mapping_i32(
+                self, getattr(input_batch, "idx_mapping", None)
+            )
         tok = _ACTIVE_CERT2_CTX.set(draft_ctx)
         try:
             return _call_base_propose(self, *args, **kwargs)
@@ -3143,6 +3438,14 @@ def install_mtp_shared_cert2_hook() -> bool:
         if orig_prefill is not None and not getattr(
             orig_prefill, "_spark_nemochonk_shared_cert2_cg", False
         ):
+            import inspect as _prefill_inspect
+
+            try:
+                _prefill_accepts_skip_sample = (
+                    "skip_sample" in _prefill_inspect.signature(orig_prefill).parameters
+                )
+            except (TypeError, ValueError):
+                _prefill_accepts_skip_sample = False
 
             def wrapped_prefill(
                 self: Any,
@@ -3153,8 +3456,12 @@ def install_mtp_shared_cert2_hook() -> bool:
                 num_tokens_across_dp: Any = None,
                 cudagraph_runtime_mode: Any = None,
                 mm_inputs: Any = None,
+                skip_sample: bool = False,
             ) -> Any:
                 if not getattr(self, "_nemochonk_in_cg_capture", False):
+                    extra_kw: dict[str, Any] = {}
+                    if _prefill_accepts_skip_sample:
+                        extra_kw["skip_sample"] = skip_sample
                     if cudagraph_runtime_mode is None:
                         return orig_prefill(
                             self,
@@ -3164,6 +3471,7 @@ def install_mtp_shared_cert2_hook() -> bool:
                             slot_mappings,
                             num_tokens_across_dp=num_tokens_across_dp,
                             mm_inputs=mm_inputs,
+                            **extra_kw,
                         )
                     return orig_prefill(
                         self,
@@ -3174,6 +3482,7 @@ def install_mtp_shared_cert2_hook() -> bool:
                         num_tokens_across_dp=num_tokens_across_dp,
                         cudagraph_runtime_mode=cudagraph_runtime_mode,
                         mm_inputs=mm_inputs,
+                        **extra_kw,
                     )
 
                 if (
@@ -3301,6 +3610,17 @@ def install_mtp_shared_cert2_hook() -> bool:
         ):
 
             def wrapped_capture(self: Any, *args: Any, **kwargs: Any) -> Any:
+                # Pinned vLLM has no `_generate_draft`: its decode graphs capture
+                # `_fused_multi_step_decode`/`_decode`, which already sample and
+                # advance draft inputs inside the graph.  Older mocks use
+                # `_generate_draft` and need the eager post-sample tail.
+                _has_generate_draft = callable(getattr(ar_cls, "_generate_draft", None))
+                _has_pinned_decode = callable(getattr(ar_cls, "_decode", None)) or callable(
+                    getattr(ar_cls, "_fused_multi_step_decode", None)
+                )
+                _pinned_decode = bool(_has_pinned_decode and not _has_generate_draft)
+                self._nemochonk_cg_decode_captures_sample = _pinned_decode
+                self._nemochonk_exact_upstream_decode = _pinned_decode
                 if not is_mtp_shared_cert2_enabled() or torch is None:
                     self._nemochonk_backbone_only_cg = False
                     return orig_capture(self, *args, **kwargs)
@@ -3318,6 +3638,7 @@ def install_mtp_shared_cert2_hook() -> bool:
                 self._nemochonk_feedback_hs = torch.zeros(
                     (max_r, h_sz), dtype=dt, device=dev
                 )
+                _ensure_spec_idx_mapping_i32(self, rows=max_r)
                 self._nemochonk_captured_prefill_templates = {}
                 self._nemochonk_captured_decode_templates = {}
                 self._nemochonk_mega_graphs = {}
@@ -3369,6 +3690,7 @@ def install_mtp_shared_cert2_hook() -> bool:
                     and not getattr(
                         self, "_nemochonk_in_fused_multistep_capture", False
                     )
+                    and not getattr(self, "_nemochonk_exact_upstream_decode", False)
                     and bool(getattr(self, "_nemochonk_active_cert2_eligible", False))
                     and is_fused_mtp_multistep_graph_enabled()
                     and bool(getattr(self, "_nemochonk_dec_graphs", None))
@@ -3421,6 +3743,7 @@ def install_mtp_shared_cert2_hook() -> bool:
                                     if getattr(self.input_buffers, "input_ids", None) is not None:
                                         self.input_buffers.input_ids[n_reqs:b_pad].zero_()
                                     self.hidden_states[n_reqs:b_pad].zero_()
+                                _sync_spec_idx_mapping_i32(self)
                                 _emit_mtp_advance_step(
                                     spec=self,
                                     lib=lib,
@@ -3441,6 +3764,7 @@ def install_mtp_shared_cert2_hook() -> bool:
                                     advance_positions_override=0,
                                     use_last_token_indices=False,
                                 )
+                                _refresh_spec_draft_metadata_for_replay(self, b_pad)
                                 dec_g.replay()
                                 return None
                     except Exception as exc:

@@ -1,0 +1,308 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Regression tests for the 0.3.1 captured-MTP root causes found offline on M3.
+
+Covers:
+* real vLLM `idx_mapping` is int64 while the CERT=2 kernels consume int32;
+* pinned decode graphs already sample/update, so a fallback wrapper must not
+  sample/update a second time;
+* `G_mega` must mirror `_prepare_decode_inputs`' `seq_lens = target - rejected`;
+* in-place draft metadata must restore `token_to_req` and refresh indexer/Kimi
+  packed decode fields (upstream PR #77292 semantics).
+"""
+
+from __future__ import annotations
+
+import sys
+import types
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+import spark_nemochonk.cert2_lmhead as cert2_mod
+import spark_nemochonk.sm121_dsa as dsa_mod
+
+
+def _full_mode() -> SimpleNamespace:
+    return SimpleNamespace(name="FULL")
+
+
+def _mega_spec() -> SimpleNamespace:
+    spec = SimpleNamespace()
+    spec.idx_mapping = torch.tensor([1, 0, -1, -1], dtype=torch.int64)
+    spec.input_buffers = SimpleNamespace(
+        seq_lens=torch.tensor([99, 99, 99, 99], dtype=torch.int32),
+    )
+    spec.max_num_reqs = 4
+    spec._nemochonk_active_cert2_eligible = True
+    spec._nemochonk_in_cg_capture = False
+    spec._nemochonk_in_fused_multistep_capture = False
+    spec._nemochonk_active_target_k = 3
+    spec._nemochonk_draft_all_greedy = False
+    spec._nemochonk_active_target_seq_lens = torch.tensor(
+        [10, 20, 30, 0], dtype=torch.int32
+    )
+    spec._nemochonk_active_num_rejected = torch.tensor(
+        [1, 3, 5, 0], dtype=torch.int32
+    )
+    spec._nemochonk_cg_decode_captures_sample = True
+    seen: dict[str, list[int]] = {}
+    replay_count = {"n": 0}
+    meta_block_table = torch.tensor([[5, 6], [7, 8]], dtype=torch.int32)
+    draft_token_to_req = torch.full((2,), 9, dtype=torch.int32)
+    draft_decode = SimpleNamespace(
+        block_table=torch.full((2, 2), -1, dtype=torch.int32),
+        indices=torch.full((2,), -1, dtype=torch.int64),
+        per_req_decode_lens=torch.zeros(2, dtype=torch.int32),
+        decode_lens=torch.zeros(2, dtype=torch.int32),
+        seq_lens=torch.zeros((2, 1), dtype=torch.int32),
+    )
+    spec._nemochonk_dec_meta_by_bpad = {
+        2: (
+            {
+                "layer": SimpleNamespace(
+                    token_to_req=draft_token_to_req,
+                    block_table=meta_block_table,
+                    decode=draft_decode,
+                )
+            },
+            None,
+            None,
+            0,
+        )
+    }
+
+    def _replay() -> None:
+        replay_count["n"] += 1
+        seen["seq_lens"] = spec.input_buffers.seq_lens[:2].tolist()
+        seen["idx_mirror"] = spec._nemochonk_idx_mapping_i32[:2].tolist()
+        seen["token_to_req"] = draft_token_to_req[:2].tolist()
+        seen["decode_block_table"] = draft_decode.block_table[:2].flatten().tolist()
+        seen["decode_indices"] = draft_decode.indices[:2].tolist()
+
+    spec._nemochonk_mega_graphs = {(4, 2, 3, False): SimpleNamespace(replay=_replay)}
+    spec.prefill_cudagraph_manager = SimpleNamespace(
+        run_fullgraph=lambda desc: (_ for _ in ()).throw(
+            AssertionError("G_mega hit must not replay the captured prefill graph")
+        )
+    )
+    spec._seen = seen
+    spec._replay_count = replay_count
+    return spec
+
+
+def test_gmega_int64_idx_mirror_and_rejected_seq_lens(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "1")
+    monkeypatch.setenv("VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH", "1")
+    spec = _mega_spec()
+    cert2_mod._install_speculator_cg_replay_wrappers(spec, ar_mod=None)
+    desc = SimpleNamespace(num_reqs=2, num_tokens=8, cg_mode=_full_mode())
+
+    with pytest.raises(cert2_mod._FusedMegaGraphDone):
+        spec.prefill_cudagraph_manager.run_fullgraph(desc)
+
+    assert spec._replay_count["n"] == 1
+    # `G_mega` step 0 adds +1 itself, so the wrapper must seed target - rejected.
+    assert spec._seen["seq_lens"] == [9, 17]
+    # Rows 1.. use the int32 mirror, never the int64 high-zero half.
+    assert spec._seen["idx_mirror"] == [1, 0]
+    assert spec._nemochonk_idx_mapping_i32.dtype == torch.int32
+    # Builder scratch fields must be restored before the captured graph reads them.
+    assert spec._seen["token_to_req"] == [0, 1]
+    assert spec._seen["decode_block_table"] == [5, 6, 7, 8]
+    assert spec._seen["decode_indices"] == [0, 1]
+
+
+def test_pinned_decode_graph_fallback_does_not_double_sample(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "1")
+    monkeypatch.setenv("VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH", "1")
+
+    specs: list[SimpleNamespace] = []
+    events: list[str] = []
+
+    def _make_spec(*, captures_sample: bool) -> SimpleNamespace:
+        spec = SimpleNamespace()
+        spec._nemochonk_active_cert2_eligible = False
+        spec._nemochonk_in_cg_capture = False
+        spec._nemochonk_backbone_only_cg = True
+        spec._nemochonk_cg_decode_captures_sample = captures_sample
+        spec._nemochonk_active_num_reqs = 1
+        spec._nemochonk_feedback_aliases_sample = True
+        spec._nemochonk_sample_hs = torch.zeros((1, 4), dtype=torch.bfloat16)
+        spec.sample_src_positions = torch.zeros((1,), dtype=torch.int64)
+        spec.idx_mapping = torch.zeros((1,), dtype=torch.int64)
+        spec.temperature = torch.ones((1,), dtype=torch.float32)
+        spec.seeds = torch.zeros((1,), dtype=torch.int64)
+        spec.current_draft_step = torch.zeros((1,), dtype=torch.int64)
+        spec.draft_logits = None
+        spec.draft_tokens = torch.zeros((1, 3), dtype=torch.int64)
+        spec.hidden_states = torch.zeros((1, 4), dtype=torch.bfloat16)
+        spec.input_buffers = SimpleNamespace()
+        spec.max_model_len = 128
+        spec.num_speculative_steps = 3
+        spec.advance_draft_positions = True
+
+        def _sample(*args: object, **kwargs: object) -> torch.Tensor:
+            del args, kwargs
+            events.append("sample")
+            return torch.zeros((1,), dtype=torch.int64)
+
+        spec.sample_draft = _sample
+        spec.decode_cudagraph_manager = SimpleNamespace(
+            run_fullgraph=lambda desc: events.append("graph")
+        )
+        specs.append(spec)
+        return spec
+
+    ar_mod = SimpleNamespace(
+        update_draft_inputs=lambda *a, **k: events.append("update")
+    )
+
+    pinned = _make_spec(captures_sample=True)
+    cert2_mod._install_speculator_cg_replay_wrappers(pinned, ar_mod=ar_mod)
+    pinned.decode_cudagraph_manager.run_fullgraph(SimpleNamespace(cg_mode=_full_mode()))
+    assert events == ["graph"]
+
+    events.clear()
+    legacy = _make_spec(captures_sample=False)
+    cert2_mod._install_speculator_cg_replay_wrappers(legacy, ar_mod=ar_mod)
+    legacy.decode_cudagraph_manager.run_fullgraph(SimpleNamespace(cg_mode=_full_mode()))
+    assert events == ["graph", "sample", "update"]
+
+
+def _make_builder_cls(*, kimi: bool) -> type:
+    class FakeSparseMQABuilder:
+        dcp_size = 1
+
+        def __init__(self) -> None:
+            self.token_to_req_buffer = torch.zeros(8, dtype=torch.int32)
+
+    if not kimi:
+        return FakeSparseMQABuilder
+
+    class FakeKimiBuilder:
+        dcp_world_size = 1
+        pcp_world_size = 1
+        use_pcp = False
+        compress_ratio = 1
+        cp_kv_cache_interleave_size = 1
+
+        def __init__(self) -> None:
+            self.arange_buffer = torch.arange(8, dtype=torch.int32)
+            self.kv_cache_spec = SimpleNamespace(block_size=64)
+            self.slot_mapping_buffer = torch.zeros(8, dtype=torch.int64)
+            self._build_calls: list[object] = []
+
+        def build(
+            self,
+            common_prefix_len: int,
+            common_attn_metadata: object,
+            fast_build: bool = False,
+        ) -> SimpleNamespace:
+            del common_prefix_len, fast_build
+            self._build_calls.append(common_attn_metadata)
+            return SimpleNamespace(ok=True)
+
+    return FakeKimiBuilder
+
+
+def test_sparse_mqa_inplace_update_restores_token_to_req(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_NEMOCHONK_INPLACE_DRAFT_META", "1")
+    builder_cls = _make_builder_cls(kimi=False)
+    assert dsa_mod._patch_sparse_mqa_metadata_builder_cls(builder_cls) is True
+    builder = builder_cls()
+    assert builder.arange_buffer.tolist() == list(range(8))
+
+    token_to_req = torch.tensor([7, 7, 7, 7], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_actual_tokens=3,
+        token_to_req=token_to_req,
+        slot_mapping=torch.zeros(3, dtype=torch.int64),
+        prefill=None,
+    )
+    builder.update_draft_decode_metadata(metadata)
+    assert token_to_req.tolist() == [0, 1, 2, 7]
+
+
+def test_indexer_inplace_refresh_and_kimi_slot_recompute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_NEMOCHONK_INPLACE_DRAFT_META", "1")
+    monkeypatch.setattr(dsa_mod, "_has_deep_gemm_runtime", lambda: False)
+
+    calls: list[dict[str, object]] = []
+
+    def _fake_compressed_slot_mapping(*args: object, **kwargs: object) -> torch.Tensor:
+        calls.append({"args": args, "kwargs": kwargs})
+        out = kwargs["out"]
+        assert isinstance(out, torch.Tensor)
+        out.fill_(123)
+        return out
+
+    # Fake the vLLM module chain on this vLLM-less M3 host.
+    for name in (
+        "vllm",
+        "vllm.v1",
+        "vllm.v1.attention",
+        "vllm.v1.attention.backends",
+        "vllm.v1.attention.backends.mla",
+        "vllm.v1.attention.backends.mla.compressor_utils",
+    ):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    compressor_mod = sys.modules["vllm.v1.attention.backends.mla.compressor_utils"]
+    compressor_mod.get_compressed_slot_mapping = _fake_compressed_slot_mapping  # type: ignore[attr-defined]
+
+    builder_cls = _make_builder_cls(kimi=True)
+    assert dsa_mod._patch_indexer_metadata_builder_cls(builder_cls) is True
+    builder = builder_cls()
+    assert builder.supports_draft_decode_metadata_update is True
+
+    input_slot_mapping = torch.tensor([11, 12, 13, 14], dtype=torch.int64)
+    cam = SimpleNamespace(slot_mapping=input_slot_mapping)
+    assert builder.build(0, cam).ok is True
+    assert builder.input_slot_mapping is input_slot_mapping
+
+    block_table = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=torch.int32)
+    seq_lens = torch.tensor([10, 20, 30], dtype=torch.int32)
+    decode = SimpleNamespace(
+        seq_lens=torch.zeros((3, 1), dtype=torch.int32),
+        block_table=torch.full((3, 2), -1, dtype=torch.int32),
+        indices=torch.full((3,), -1, dtype=torch.int64),
+        per_req_decode_lens=torch.zeros(3, dtype=torch.int32),
+        decode_lens=torch.zeros(3, dtype=torch.int32),
+        global_seq_lens=None,
+    )
+    slot_mapping = torch.full((3,), -7, dtype=torch.int64)
+    metadata = SimpleNamespace(
+        num_decode_tokens=3,
+        num_decodes=3,
+        seq_lens=seq_lens,
+        block_table=block_table,
+        slot_mapping=slot_mapping,
+        decode=decode,
+    )
+    builder.update_draft_decode_metadata(metadata)
+
+    assert decode.seq_lens[:, 0].tolist() == [10, 20, 30]
+    assert decode.block_table.tolist() == block_table.tolist()
+    assert decode.indices.tolist() == [0, 1, 2]
+    assert decode.per_req_decode_lens.tolist() == [1, 1, 1]
+    assert decode.decode_lens.tolist() == [1, 1, 1]
+    assert slot_mapping.tolist() == [123, 123, 123]
+    assert len(calls) == 1
+    call = calls[0]
+    args = call["args"]
+    kwargs = call["kwargs"]
+    assert args[0] == 3
+    assert torch.equal(args[1], input_slot_mapping[:3])
+    assert args[2].tolist() == [0, 1, 2, 3]
+    assert torch.equal(args[3], seq_lens)
+    assert torch.equal(args[4], block_table)
+    assert args[5] == 64
+    assert kwargs["compress_ratio"] == 1
+    assert kwargs["out"].data_ptr() == slot_mapping.data_ptr()
+    assert kwargs["dcp_world_size"] == 1

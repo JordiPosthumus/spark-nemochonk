@@ -1153,8 +1153,12 @@ class Lane1GraphMtp3Cert2Tests(unittest.TestCase):
         )
 
 
+@pytest.mark.parametrize(
+    "idx_dtype", [torch.int32, torch.int64], ids=["idx32", "idx64"]
+)
 def test_05_end_to_end_3step_gmega_and_gdec_capture_and_multireplay(
     monkeypatch: pytest.MonkeyPatch,
+    idx_dtype: torch.dtype,
 ) -> None:
     """End-to-end 3-step `G_mega` & ragged-tail `G_dec` capture + multi-replay `0-ULP` proof."""
     monkeypatch.setenv("VLLM_NEMOCHONK_LM_HEAD_CERT2", "1")
@@ -1191,7 +1195,7 @@ def test_05_end_to_end_3step_gmega_and_gdec_capture_and_multireplay(
         lib = ctypes.CDLL(str(so_path))
         prev_lib = set_cert2_lib_for_testing(lib)
         try:
-            _run_end_to_end_gmega_suite(monkeypatch, lib)
+            _run_end_to_end_gmega_suite(monkeypatch, lib, idx_dtype=idx_dtype)
         finally:
             set_cert2_lib_for_testing(prev_lib)
 
@@ -1199,6 +1203,8 @@ def test_05_end_to_end_3step_gmega_and_gdec_capture_and_multireplay(
 def _run_end_to_end_gmega_suite(
     monkeypatch: pytest.MonkeyPatch,
     lib: ctypes.CDLL,
+    *,
+    idx_dtype: torch.dtype = torch.int32,
 ) -> None:
     g = torch.Generator().manual_seed(20261231)
     max_num_reqs = 4
@@ -1348,7 +1354,7 @@ def _run_end_to_end_gmega_suite(
                 query_start_loc=torch.zeros((max_num_reqs + 1,), dtype=torch.int32),
             )
             self.hidden_states = torch.zeros((self.max_num_tokens, h_dim), dtype=torch.bfloat16)
-            self.idx_mapping = torch.full((max_num_reqs,), -1, dtype=torch.int32)
+            self.idx_mapping = torch.full((max_num_reqs,), -1, dtype=idx_dtype)
             self.last_token_indices = torch.zeros((max_num_reqs,), dtype=torch.int64)
             self.sample_src_positions = torch.zeros((max_num_reqs,), dtype=torch.int64)
             self.temperature = torch.zeros((max_num_reqs,), dtype=torch.float32)
@@ -1846,7 +1852,7 @@ def _run_end_to_end_gmega_suite(
     ) -> SimpleNamespace:
         n_r = len(idx_map)
         sp.idx_mapping.fill_(-1)
-        sp.idx_mapping[:n_r] = torch.tensor(idx_map, dtype=torch.int32)
+        sp.idx_mapping[:n_r] = torch.tensor(idx_map, dtype=idx_dtype)
         sp.last_token_indices.zero_()
         sp.last_token_indices[:n_r] = torch.tensor(lti_list, dtype=torch.int64)
         sp.temperature.copy_(torch.tensor(temps, dtype=torch.float32))
@@ -2269,7 +2275,9 @@ def _run_end_to_end_gmega_suite(
                 return
             peer_state["b_pad"] = max_num_reqs
             peer_state["s_cap"] = cert2_mod.cert2_effective_survivor_cap(max_num_reqs, tp3)
-            peer_state["idx_ptr"] = spec_tp3_r1.idx_mapping.data_ptr()
+            peer_state["idx_ptr"] = cert2_mod._ensure_spec_idx_mapping_i32(
+                spec_tp3_r1, rows=max_num_reqs
+            ).data_ptr()
             peer_state["temp_ptr"] = spec_tp3_r1.temperature.data_ptr()
             peer_state["minp_ptr"] = minp_buf.data_ptr()
             peer_state["last_hs"] = (
