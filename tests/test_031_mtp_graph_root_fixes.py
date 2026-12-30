@@ -15,6 +15,7 @@ from __future__ import annotations
 import sys
 import types
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -111,6 +112,25 @@ def test_gmega_int64_idx_mirror_and_rejected_seq_lens(monkeypatch: pytest.Monkey
     assert spec._seen["token_to_req"] == [0, 1]
     assert spec._seen["decode_block_table"] == [5, 6, 7, 8]
     assert spec._seen["decode_indices"] == [0, 1]
+
+
+def test_gmega_reuses_presynced_idx_mirror(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "1")
+    monkeypatch.setenv("VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH", "1")
+    spec = _mega_spec()
+    # `wrapped_spec_propose` already mirrored the live input batch before the
+    # draft replays; a stale int64 `spec.idx_mapping` must not overwrite it.
+    spec._nemochonk_idx_mapping_i32 = torch.tensor(
+        [7, 3, -1, -1], dtype=torch.int32
+    )
+    spec._nemochonk_idx_mirror_presynced = True
+    cert2_mod._install_speculator_cg_replay_wrappers(spec, ar_mod=None)
+    desc = SimpleNamespace(num_reqs=2, num_tokens=8, cg_mode=_full_mode())
+
+    with pytest.raises(cert2_mod._FusedMegaGraphDone):
+        spec.prefill_cudagraph_manager.run_fullgraph(desc)
+
+    assert spec._seen["idx_mirror"] == [7, 3]
 
 
 @pytest.mark.parametrize(
@@ -253,6 +273,56 @@ def test_replay_arange_cache_is_reused_across_steps() -> None:
     )
     assert int64.dtype == torch.int64
     assert int64.tolist() == [0, 1]
+
+
+def test_refresh_metadata_dedups_shared_layer_metadata() -> None:
+    class CountingTensor(torch.Tensor):
+        calls: list[str] = []
+
+        @staticmethod
+        def __new__(cls, data: torch.Tensor) -> "CountingTensor":
+            return torch.Tensor._make_subclass(cls, data, False)
+
+        def copy_(self, src: torch.Tensor, non_blocking: bool = False) -> Any:
+            CountingTensor.calls.append("copy")
+            return super().copy_(src, non_blocking)
+
+        def fill_(self, value: Any) -> Any:
+            CountingTensor.calls.append("fill")
+            return super().fill_(value)
+
+    meta = SimpleNamespace(
+        token_to_req=CountingTensor(torch.zeros(4, dtype=torch.int32)),
+        block_table=CountingTensor(
+            torch.tensor([[5, 6], [7, 8]], dtype=torch.int32)
+        ),
+        decode=SimpleNamespace(
+            block_table=CountingTensor(
+                torch.full((2, 2), -1, dtype=torch.int32)
+            ),
+            indices=CountingTensor(torch.full((4,), -1, dtype=torch.int64)),
+            per_req_decode_lens=CountingTensor(
+                torch.zeros(2, dtype=torch.int32)
+            ),
+            decode_lens=CountingTensor(torch.zeros(2, dtype=torch.int32)),
+        ),
+    )
+    # 92 layers share one object per attention group; all must collapse to
+    # one refresh.
+    attn_meta = {f"layer_{i}": meta for i in range(92)}
+    spec = SimpleNamespace(
+        max_num_reqs=4,
+        _nemochonk_dec_meta_by_bpad={3: (attn_meta, None, None, 0)},
+    )
+    CountingTensor.calls.clear()
+    cert2_mod._refresh_spec_draft_metadata_for_replay(spec, 3)
+
+    assert CountingTensor.calls == ["copy", "copy", "copy", "fill", "fill"]
+    assert meta.token_to_req[:3].tolist() == [0, 1, 2]
+    assert meta.decode.indices[:3].tolist() == [0, 1, 2]
+    assert meta.decode.block_table.tolist() == [[5, 6], [7, 8]]
+    assert meta.decode.per_req_decode_lens.tolist() == [1, 1]
+    assert meta.decode.decode_lens.tolist() == [1, 1]
 
 
 def test_pinned_decode_graph_fallback_does_not_double_sample(

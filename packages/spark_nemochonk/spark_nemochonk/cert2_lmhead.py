@@ -3206,7 +3206,16 @@ def _refresh_spec_draft_metadata_for_replay(spec: Any, b_pad: int) -> None:
     def _arange_like(tensor: Any, rows: int) -> Any:
         return _replay_arange_like(spec, tensor, rows)
 
+    # `build_attn_metadata` maps every layer name in an attention group to the
+    # same shared metadata object.  NemoChonk has 92 layers but only a few
+    # attention groups; refreshing once per object avoids dozens of duplicate
+    # copies/fills on every c1 decode step.
+    seen_metadata: set[int] = set()
     for meta in attn_meta.values():
+        meta_id = id(meta)
+        if meta_id in seen_metadata:
+            continue
+        seen_metadata.add(meta_id)
         ttr = getattr(meta, "token_to_req", None)
         if isinstance(ttr, torch.Tensor) and int(ttr.numel()) >= b_pad:
             ttr[:b_pad].copy_(_arange_like(ttr, b_pad))
@@ -3277,7 +3286,12 @@ def _install_speculator_cg_replay_wrappers(spec: Any, ar_mod: Any) -> None:
                     )
                     if mega_g is not None:
                         try:
-                            _sync_spec_idx_mapping_i32(spec)
+                            # `wrapped_spec_propose` pre-syncs the mirror from the
+                            # live input batch; direct calls still need this sync.
+                            if not getattr(
+                                spec, "_nemochonk_idx_mirror_presynced", False
+                            ):
+                                _sync_spec_idx_mapping_i32(spec)
                             _adjust_spec_draft_seq_lens_for_mega(spec, b_pad)
                             _refresh_spec_draft_metadata_for_replay(spec, b_pad)
                             mega_g.replay()
@@ -3531,12 +3545,14 @@ def _hook_speculator_propose(spec_cls: Any) -> None:
             _sync_spec_idx_mapping_i32(
                 self, getattr(input_batch, "idx_mapping", None)
             )
+            self._nemochonk_idx_mirror_presynced = True
         tok = _ACTIVE_CERT2_CTX.set(draft_ctx)
         try:
             return _call_base_propose(self, *args, **kwargs)
         except _FusedMegaGraphDone:
             return self.draft_tokens[:num_reqs, :target_k]
         finally:
+            self._nemochonk_idx_mirror_presynced = False
             self._nemochonk_draft_all_greedy = False
             self._nemochonk_active_cert2_eligible = False
             _ACTIVE_CERT2_CTX.reset(tok)

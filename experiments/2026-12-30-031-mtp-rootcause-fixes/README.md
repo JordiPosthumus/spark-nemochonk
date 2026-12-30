@@ -283,25 +283,34 @@ decode step (aranges for `token_to_req`/indices, int64→int32 cast buffer, and
 an intermediate for `target_seq_lens - num_rejected`). Changes:
 
 - cast in place with `copy_` for the persistent int32 `idx_mapping` mirror;
+- `wrapped_spec_propose` already mirrors the live input batch before entering
+  upstream `propose`; the replay wrapper now skips the duplicate mirror copy
+  when that pre-sync is in effect (direct manager calls still sync);
 - write `target - rejected` directly into `input_buffers.seq_lens` with
   `torch.sub(..., out=...)` when devices match (fallback retained otherwise);
 - reuse persistent per-device/dtype aranges for metadata refresh, and avoid
   redundant `.to()` temporaries when block-table source/destination already
-  match device and dtype.
+  match device and dtype;
+- deduplicate metadata refresh by object identity. Pinned
+  `build_attn_metadata` maps every layer name in an attention group to the
+  same metadata object; NemoChonk Flash has **92 layers**, so the previous
+  loop repeated the same copies/fills once per layer. A spy test over 92
+  shared layer entries now observes **5 tensor ops total** (three copies +
+  two fills) instead of 92× that.
 
 These remove several tiny allocations/launches from c1's decode loop; no
 change to attention, sampling, or KV data.
 
 ### 9.3 Offline validation
 
-- `tests/test_031_mtp_graph_root_fixes.py`: **9 passed**; covers the exact
+- `tests/test_031_mtp_graph_root_fixes.py`: **11 passed**; covers the exact
   Ring 1 shape grid, earned-depth on/off, token-keyed prefill rejection,
   q=1-only decode-template discovery, arange cache reuse, int64 mirror,
-  rejected-`seq_lens`, sparse-MQA in-place metadata, and pinned fallback
-  double-sample suppression.
+  pre-synced mirror reuse, shared-layer refresh dedup, rejected-`seq_lens`,
+  sparse-MQA in-place metadata, and pinned fallback double-sample suppression.
 - `tests/test_lane_1graph_mtp3_cert2.py`, `test_027_wave8_gdp_cert2_draftmeta_dma.py`:
   all passed.
-- Full host suite: **876 collected, all passed** (`pytest -q --disable-warnings`).
+- Full host suite: **879 collected, all passed** (`pytest -q --disable-warnings`).
 - `git diff --check` clean; `bin/spark doctor` → `doctor OK (0 warning(s))`.
 
 Not validated: actual GPU capture time/memory savings, log census on the real
