@@ -141,6 +141,7 @@ Candidate (`031-indexerfix-tmamoeoff-boot1`, image tag `spark-nemochonk:0.3.1`, 
 - `README.md` — this report.
 - `summary.json` — machine-readable arm results, deltas, conditions, limitations, and restore state.
 - `ring1_resume_receipt_1802.txt` — StarGate resume proof and health check.
+- `ring1_post_check_1805.txt` — post-resume health recheck (18:05:58Z; all three containers running `0.1.2`).
 - `raw/` — complete logs and manifests for every candidate attempt, including failed boots, hangs, build logs, reproducer, drain proofs, needle results, same-session reference manifest/log, and restore logs. Key files listed in the timeline above.
 - Worktree commit: `e7261bf` on `feat/0.3.1-consolidated` (pushed to `origin`).
 - Reference commit: `fe74a61` (`0.1.2`, `ref-012` worktree).

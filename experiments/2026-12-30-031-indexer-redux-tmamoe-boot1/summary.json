@@ -572,7 +572,16 @@
       "mistral-5-flash",
       "mistralai/NemoChonk-Flash-422B-A24B-Preview"
     ],
-    "receipt": "ring1_resume_receipt_1802.txt"
+    "receipt": "ring1_resume_receipt_1802.txt",
+    "post_resume_check": {
+      "checked_at_utc": "2026-12-30T18:05:58Z",
+      "healthy": true,
+      "drained": false,
+      "gateway_drained": false,
+      "operator_paused": false,
+      "containers": "spark-nemochonk:0.1.2 running on all three nodes",
+      "receipt": "ring1_post_check_1805.txt"
+    }
   },
   "artifacts": {
     "readme": "README.md",
