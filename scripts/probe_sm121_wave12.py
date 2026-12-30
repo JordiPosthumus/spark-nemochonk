@@ -24,7 +24,7 @@ Wave-12 `0-ULP` Frontiers Enforced (`0.3.1`):
    - `4 + 1` warp-specialized (`160`-thread) 1D TMA `L2::evict_first` `sm121_indexer_v4_launch`
      (`VLLM_NEMOCHONK_SM121_TMA_INDEXER="1"`), lifted `65,535`-row `sm121_indexer_q_quant_scale_clear`,
      and `3x` TP-sharded prefill `q_input_norm + q_quant_scale_clear`.
-3. Frontier 12C (`frwr_abi_version() == 4`, `VLLM_NEMOCHONK_BF12_FUSED_ROCE_DOORBELL_MAX_M="128"`):
+3. Frontier 12C (`frwr_abi_version() == 5`, `VLLM_NEMOCHONK_BF12_FUSED_ROCE_DOORBELL_MAX_M="128"`):
    - AoT `0-ULP` `DirectMesh` `sparknet_direct_reduce_scatter_0ulp_launch` (`VLLM_NEMOCHONK_SP_DIRECT_RS="1"`,
      `VLLM_NEMOCHONK_SP_RS_DOUBLE_SLOT="1"`), `S_roce` MoE overlap + `1/TP`
      `sparknet_direct_column_alltoall_0ulp_launch` (`VLLM_NEMOCHONK_SP_MOE_OVERLAP="1"`), and
@@ -103,7 +103,7 @@ def audit_wave12_all_8_cu_launch_bounds(csrc_dir: Path) -> dict[str, Any]:
 
 
 def check_cuobjdump_zero_spills_and_wave12_abis(lib_dir: Path, cuobjdump_bin: str) -> dict[str, Any]:
-    """Verify 0 register spills across all 8 CUDA `.so` libs AND Wave-12 ABIs `v6/v4/v4/v1` + TMA codegen flags."""
+    """Verify 0 register spills across all 8 CUDA `.so` libs AND current ABIs `v6/v4/v5/v1` + TMA codegen flags."""
     summary = wave11.check_cuobjdump_zero_spills_and_sm121a_tma(lib_dir, cuobjdump_bin)
     router_so = lib_dir / "libsm121_moe_router.so"
     if not router_so.is_file():
@@ -134,8 +134,8 @@ def check_cuobjdump_zero_spills_and_wave12_abis(lib_dir: Path, cuobjdump_bin: st
     frwr = ctypes.CDLL(str(lib_dir / "libfused_roce_wideresidual.so"))
     frwr.frwr_abi_version.argtypes, frwr.frwr_abi_version.restype = [], ctypes.c_int
     frwr_abi = int(frwr.frwr_abi_version())
-    if frwr_abi != 4:
-        raise RuntimeError(f"Expected libfused_roce_wideresidual.so ABI v4, got {frwr_abi}")
+    if frwr_abi != 5:
+        raise RuntimeError(f"Expected libfused_roce_wideresidual.so ABI v5, got {frwr_abi}")
 
     router = ctypes.CDLL(str(router_so))
     router.sm121_router_abi_version.argtypes, router.sm121_router_abi_version.restype = [], ctypes.c_int
@@ -454,13 +454,13 @@ def _verify_wave12b_tma_indexer_and_qquant_0ulp(
 
 
 def _verify_wave12c_direct_sp_collectives_host_0ulp(frwr_lib: ctypes.CDLL) -> dict[str, Any]:
-    """Verify `frwr_abi_version() == 4` `sparknet_direct_reduce_scatter_0ulp` & `column_alltoall_0ulp` via `frwr_sim_proxy`."""
+    """Verify `frwr_abi_version() == 5` `sparknet_direct_reduce_scatter_0ulp` & `column_alltoall_0ulp` via `frwr_sim_proxy`."""
     import torch
 
     from spark_nemochonk import fused_roce_wideresidual as frwr_mod
 
     if not hasattr(frwr_lib, "frwr_sim_proxy_create"):
-        # Live `-arch=sm_121a` CUDA `.so` omits host-only `frwr_sim_proxy_*`; verify ABI v4 entrypoints exist!
+        # Live `-arch=sm_121a` CUDA `.so` omits host-only `frwr_sim_proxy_*`; verify ABI v5 entrypoints exist!
         for sym in (
             "sparknet_direct_reduce_scatter_0ulp_launch",
             "sparknet_direct_column_alltoall_0ulp_launch",
@@ -574,7 +574,11 @@ def _verify_wave12c_direct_sp_collectives_host_0ulp(frwr_lib: ctypes.CDLL) -> di
     finally:
         frwr_lib.frwr_sim_proxy_destroy(ctx)
 
-    return {"ok": True, "frwr_abi": 4, "direct_reduce_scatter_tp3_m513_0ulp": True}
+    return {
+        "ok": True,
+        "frwr_abi": int(frwr_lib.frwr_abi_version()),
+        "direct_reduce_scatter_tp3_m513_0ulp": True,
+    }
 
 
 def _verify_wave12d_moe_router_and_plugin_0ulp(
@@ -787,7 +791,7 @@ def run_offline_self_test() -> dict[str, Any]:
         "abis": {
             "bf12ug": 6,
             "sdsa": 4,
-            "frwr": 4,
+            "frwr": 5,
             "sm121_router": 1,
         },
         "tma_codegen": {
@@ -842,7 +846,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         print(
             f"[probe_sm121_wave12] offline 0.3.1 Wave-12 self-test OK in {report['elapsed_seconds']:.2f}s "
-            f"(8 .cu >=64 regs/thread, ABIs v6/v4/v4/v1, 12A->12C M=65 TMA TC doorbell->WideResidual 0-ULP, "
+            f"(8 .cu >=64 regs/thread, ABIs v6/v4/v5/v1, 12A->12C M=65 TMA TC doorbell->WideResidual 0-ULP, "
             f"12A ClampedReLU2 w1 0-ULP, 12B 160t TMA Indexer v4 0-ULP, 12C DirectMesh SP RS 0-ULP, "
             f"12D AoT SM121 MoE Router 0-ULP)"
         )

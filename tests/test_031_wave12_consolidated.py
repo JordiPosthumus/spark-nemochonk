@@ -30,7 +30,7 @@ Exercises cross-module glue across all 4 consolidated Wave 12 branches:
    `q_input_norm + q_quant_scale_clear` (`M = 301` ragged 2-chunk prefill `0-ULP` vs unsharded `TP=1`).
 5. `0.3.1` Version, Strictly Alphabetical `config/cluster.json` Wave-12 Environment, `upstreams.lock.json`
    Immutability (`nccl`/`tilelang`/`sparknet`/`b12x` untouched), `docker/Dockerfile` (`-arch=sm_121a` x 8,
-   Stage 5 ABIs `v6/v4/v4/v1`), and `scripts/probe_sm121_wave12.py --self-test`.
+   Stage 5 ABIs `v6/v4/v5/v1`), and `scripts/probe_sm121_wave12.py --self-test`.
 
 Attribution:
 - Modeled on Christopher Owen's Candidate Process, `0-ULP` verification gates, and `SparknetDirectHandle`
@@ -1019,7 +1019,7 @@ def test_031_recipe_dockerfile_upstreams_immutability_and_wave12_probe_selftest(
     assert upstreams["sources"]["tilelang"]["revision"] == "640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1"
     assert upstreams["sources"]["b12x"]["revision"] == "84fa0d61"
 
-    # 3. `docker/Dockerfile` `-arch=sm_121a` x 8 (including `libsm121_moe_router.so`), Stage 5 ABIs `v6/v4/v4/v1`, & Waves 1..12 probes:
+    # 3. `docker/Dockerfile` `-arch=sm_121a` x 8 (including `libsm121_moe_router.so`), Stage 5 ABIs `v6/v4/v5/v1`, & Waves 1..12 probes:
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
     assert "ARG SPARK_NEMOCHONK_VERSION=0.3.1" in dockerfile
     assert dockerfile.count("-arch=sm_121a") == 8, (
@@ -1056,6 +1056,6 @@ def test_031_recipe_dockerfile_upstreams_immutability_and_wave12_probe_selftest(
     doc = json.loads(j_out.read_text(encoding="utf-8"))
     assert doc["ok"] is True
     assert doc["version"] == "0.3.1"
-    assert doc["abis"] == {"bf12ug": 6, "sdsa": 4, "frwr": 4, "sm121_router": 1}
+    assert doc["abis"] == {"bf12ug": 6, "sdsa": 4, "frwr": 5, "sm121_router": 1}
     assert doc["tma_codegen"] == {"bf12ug_has_sm121_tma": 1, "sdsa_has_sm121_tma": 1}
     assert doc["launch_bounds_8_cu_audit"]["cu_file_count"] == 8
