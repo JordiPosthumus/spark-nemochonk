@@ -53,13 +53,13 @@ def test_all_recipe_shapes_resolve_with_zero_offline_problems() -> None:
         idx = args.index("--limit-mm-per-prompt")
         assert args[idx + 1] == "{}"
 
-        # Enforce spark_nemochonk 0.2.7 Wave-8 image, plugin activation & lossless env invariants.
-        assert cluster["container"]["image"] == "spark-nemochonk:0.2.7"
+        # Enforce spark_nemochonk 0.2.8 Wave-9 image, plugin activation & lossless env invariants.
+        assert cluster["container"]["image"] == "spark-nemochonk:0.2.8"
         assert (
             cluster["container"]["expected_labels"][
                 "local.spark-nemochonk.spark_nemochonk.version"
             ]
-            == "0.2.7"
+            == "0.2.8"
         )
         assert (
             cluster["container"]["expected_labels"][
@@ -93,6 +93,14 @@ def test_all_recipe_shapes_resolve_with_zero_offline_problems() -> None:
         assert env0["VLLM_NEMOCHONK_DEEP_PROMPT_PACING"] == "1"
         assert env0["VLLM_NEMOCHONK_TRIM_PADDED_MOE"] == "1"
         assert env0["VLLM_NEMOCHONK_DIRECT_SHARD_LOAD"] == "1"
+        assert env0["VLLM_NEMOCHONK_BF12_VIT"] == "1"
+        assert env0["VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB"] == "18"
+        assert env0["VLLM_NEMOCHONK_L2_PIN_STREAMS"] == "1"
+        assert env0["VLLM_NEMOCHONK_L2_PIN_STREAMS_MAX_M"] == "48"
+        assert env0["VLLM_NEMOCHONK_MOE_DOORBELL_FIRST"] == "1"
+        assert env0["VLLM_NEMOCHONK_SP_RESIDUAL_MIN_TOKENS"] == "512"
+        assert env0["VLLM_NEMOCHONK_SP_RESIDUAL_PREFILL"] == "1"
+        assert env0["VLLM_NEMOCHONK_SP_RS_MODE"] == "sparknet_0ulp"
         assert "VLLM_ML5_TRUNK" not in env0  # Never enable lossy MXFP8 trunk!
         assert "VLLM_ML5_DENSE_DECODE_BITS" not in env0  # Never enable lossy 6-bit shadow trunk!
 

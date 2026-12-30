@@ -135,6 +135,11 @@ def is_bf12_trunk_enabled() -> bool:
     return os.environ.get("VLLM_NEMOCHONK_BF12_TRUNK", "1") == "1"
 
 
+def is_bf12_vit_enabled() -> bool:
+    raw = os.environ.get("VLLM_NEMOCHONK_BF12_VIT", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
 def bf12_max_gemv_rows() -> int:
     return int(os.environ.get("VLLM_NEMOCHONK_BF12_MAX_M", "128"))
 
@@ -319,7 +324,24 @@ def is_eligible_bf12_colskip_shape(
     )
 
 
+def is_vision_bf12_layer_name(layer_name: str) -> bool:
+    """Return True when `layer_name` belongs to Pixtral ViT, PatchMerger, or VisionLanguageAdapter."""
+    return (
+        "vision_encoder" in layer_name
+        or "vision_tower" in layer_name
+        or "patch_merger" in layer_name
+        or "vision_language" in layer_name
+    )
+
+
+def is_eligible_bf12_vision_shape(n: int, k: int) -> bool:
+    """Return True if a 2-D `(N, K)` Pixtral ViT / Merger / Adapter weight meets BF12+CSR geometry."""
+    return is_eligible_bf12_shape(n, k, min_n=256, min_k=512)
+
+
 def is_w2_colskip_layer_name(layer_name: str) -> bool:
+    if is_vision_bf12_layer_name(layer_name):
+        return False
     return layer_name.endswith(("shared_experts.w2", "mlp.w2"))
 
 
@@ -1462,10 +1484,33 @@ def apply_registered_clamped_relu2_w2(
     return out
 
 
+def _bind_bf12_nn_linear_forward(layer: torch.nn.Module) -> None:
+    """Bind `BF12+CSR` forward dispatch onto a packed `torch.nn.Linear` module (`patch_merger` / `vision_language_adapter`)."""
+    if getattr(layer, "_spark_nemochonk_bf12_nn_linear_bound", False):
+        return
+    orig_fwd = getattr(layer, "forward", None)
+    if not callable(orig_fwd):
+        return
+
+    def _bf12_nn_linear_forward(x: torch.Tensor) -> torch.Tensor:
+        bias = getattr(layer, "bias", None)
+        packed_out = apply_bf12_linear_if_packed(layer, x, bias=bias)
+        if packed_out is not None:
+            return packed_out
+        return orig_fwd(x)
+
+    _bf12_nn_linear_forward._spark_nemochonk_orig = orig_fwd  # type: ignore[attr-defined]
+    layer.forward = _bf12_nn_linear_forward  # type: ignore[method-assign]
+    layer._spark_nemochonk_bf12_nn_linear_bound = True  # type: ignore[attr-defined]
+
+
 def pack_linear_layer_bf12_inplace(
-    layer: torch.nn.Module, *, layer_name: str = ""
+    layer: torch.nn.Module,
+    *,
+    layer_name: str = "",
+    allow_vision: bool = False,
 ) -> bool:
-    """Pack an unquantized BF16 `LinearBase` weight in place to `BF12CSRWeight` or `BF12ColSkipWeight`."""
+    """Pack an unquantized BF16 `LinearBase` (or vision `nn.Linear`) weight in place to `BF12CSRWeight` or `BF12ColSkipWeight`."""
     if not is_bf12_trunk_enabled():
         return False
     if (
@@ -1473,9 +1518,10 @@ def pack_linear_layer_bf12_inplace(
         or getattr(layer, "_bf12_colskip_weight", None) is not None
     ):
         return True
-    # Skip vision tower & router gates / tiny decay-beta projections.
-    if "vision_encoder" in layer_name or "vision_language" in layer_name or "patch_merger" in layer_name:
-        return False
+    is_vision = is_vision_bf12_layer_name(layer_name)
+    if is_vision:
+        if not (allow_vision and is_bf12_vit_enabled()):
+            return False
     if _is_excluded_bf12_trunk_layer(layer_name):
         return False
 
@@ -1488,8 +1534,10 @@ def pack_linear_layer_bf12_inplace(
     n, k = int(weight.shape[0]), int(weight.shape[1])
 
     # Target 2: `ClampedReLU2FeedForward.w2` (`shared_experts.w2` & `mlp.w2`) per-column zero-skip layout.
+    # (`is_w2_colskip_layer_name` strictly excludes Pixtral SwiGLU `w2` projections.)
     if (
-        is_bf12_w2_zeroskip_enabled()
+        not is_vision
+        and is_bf12_w2_zeroskip_enabled()
         and is_w2_colskip_layer_name(layer_name)
         and is_eligible_bf12_colskip_shape(n, k)
     ):
@@ -1516,7 +1564,10 @@ def pack_linear_layer_bf12_inplace(
             weight.data = torch.empty((0,), dtype=torch.bfloat16, device=weight.device)
             return True
 
-    if not is_eligible_bf12_shape(n, k):
+    if is_vision:
+        if not is_eligible_bf12_vision_shape(n, k):
+            return False
+    elif not is_eligible_bf12_shape(n, k):
         return False
 
     try:
@@ -1550,33 +1601,38 @@ def pack_linear_layer_bf12_inplace(
     ug_lib = load_bf12_unpack_gemm_lib()
 
     # Defer M-bucket compilation into the parallel offline CompilePool batch
-    # (flushed before profile_run) only for M-ranges not covered by AoT `libbf12_unpack_gemm.so`.
-    need_gemv_b12x = (ug_lib is None) or (not is_bf12_aot_gemv_enabled())
-    need_tc_b12x = (ug_lib is None) or (not is_bf12_tc_gemm_enabled())
-    defer_compile = os.environ.get("VLLM_NEMOCHONK_BF12_PARALLEL_COMPILE", "1") == "1"
-    for m_cap in range(8, min(128, max(8, bf12_max_gemv_rows())) + 1, 8):
-        if m_cap <= 16 and not need_gemv_b12x:
-            continue
-        if m_cap > 16 and not need_tc_b12x:
-            continue
-        if defer_compile:
-            _PENDING_BF12_SPECS.append(
-                (n, k, m_cap, torch.bfloat16, packed.exp_lut, w_contig.device)
-            )
-        else:
-            bf12.compile_bf12_csr_gemv(
-                n,
-                k,
-                m_cap,
-                torch.bfloat16,
-                exp_lut=packed.exp_lut,
-                device=w_contig.device,
-            )
+    # (flushed before profile_run) only for trunk M-ranges not covered by AoT `libbf12_unpack_gemm.so`.
+    # Vision layers (`is_vision`) NEVER trigger `b12x` CuTe-DSL JIT compilation (`0` JIT compiles).
+    if not is_vision:
+        need_gemv_b12x = (ug_lib is None) or (not is_bf12_aot_gemv_enabled())
+        need_tc_b12x = (ug_lib is None) or (not is_bf12_tc_gemm_enabled())
+        defer_compile = os.environ.get("VLLM_NEMOCHONK_BF12_PARALLEL_COMPILE", "1") == "1"
+        for m_cap in range(8, min(128, max(8, bf12_max_gemv_rows())) + 1, 8):
+            if m_cap <= 16 and not need_gemv_b12x:
+                continue
+            if m_cap > 16 and not need_tc_b12x:
+                continue
+            if defer_compile:
+                _PENDING_BF12_SPECS.append(
+                    (n, k, m_cap, torch.bfloat16, packed.exp_lut, w_contig.device)
+                )
+            else:
+                bf12.compile_bf12_csr_gemv(
+                    n,
+                    k,
+                    m_cap,
+                    torch.bfloat16,
+                    exp_lut=packed.exp_lut,
+                    device=w_contig.device,
+                )
 
     layer._bf12_csr_weight = packed  # type: ignore[attr-defined]
     layer._bf12_lut_u32 = lut_u32  # type: ignore[attr-defined]
     layer._bf12_aot_gemv_cache = aot_cache  # type: ignore[attr-defined]
     layer._bf12_orig_shape = (n, k)  # type: ignore[attr-defined]
+    layer._bf12_is_vision = is_vision  # type: ignore[attr-defined]
+    if getattr(layer, "quant_method", None) is None:
+        _bind_bf12_nn_linear_forward(layer)
 
     # Release the original 16-bit storage in place so unified memory reclaims the 25% savings.
     del w_contig
@@ -1706,7 +1762,9 @@ def apply_bf12_linear_if_packed(
     if m == 0:
         return torch.empty((*orig_prefix, n), dtype=torch.bfloat16, device=x.device)
 
-    if _PENDING_BF12_SPECS and not torch.cuda.is_current_stream_capturing():
+    if _PENDING_BF12_SPECS and not (
+        torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    ):
         flush_pending_bf12_compiles()
 
     max_m = bf12_max_gemv_rows()
@@ -1720,7 +1778,10 @@ def apply_bf12_linear_if_packed(
 
     from b12x.gemm import bf12_csr_gemv as bf12
 
-    if m <= max_m or torch.cuda.is_current_stream_capturing():
+    if not getattr(layer, "_bf12_is_vision", False) and (
+        m <= max_m
+        or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+    ):
         out = bf12.bf12_csr_gemv(
             flat,
             packed,
@@ -1816,9 +1877,12 @@ def pack_model_bf12_trunk(root: torch.nn.Module) -> tuple[int, int]:
 class _BF12QuantMethodProxy:
     """Transparent proxy over `UnquantizedLinearMethod` that packs & runs BF12+CSR."""
 
-    def __init__(self, inner: Any, layer_name: str) -> None:
+    def __init__(
+        self, inner: Any, layer_name: str, *, allow_vision: bool = False
+    ) -> None:
         self._inner = inner
         self._layer_name = layer_name
+        self._allow_vision = allow_vision
 
     def __getattr__(self, item: str) -> Any:
         return getattr(self._inner, item)
@@ -1826,7 +1890,11 @@ class _BF12QuantMethodProxy:
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if hasattr(self._inner, "process_weights_after_loading"):
             self._inner.process_weights_after_loading(layer)
-        pack_linear_layer_bf12_inplace(layer, layer_name=self._layer_name)
+        pack_linear_layer_bf12_inplace(
+            layer,
+            layer_name=self._layer_name,
+            allow_vision=self._allow_vision,
+        )
 
     def apply(
         self,
@@ -1956,8 +2024,76 @@ def apply_registered_fused_latent_moe_up(
     return routed_up
 
 
+def apply_registered_moe_shared_experts(
+    moe_id: int,
+    ffn_input: torch.Tensor,
+) -> torch.Tensor:
+    """Single-stream `S_main` shared-expert execution gated on `nemochonk_roce_doorbell_begin` token."""
+    ref = _REGISTERED_LATENT_MOE.get(int(moe_id))
+    moe = ref() if ref is not None else None
+    if moe is None:
+        raise RuntimeError(f"unregistered MistralLatentMoE layer id {moe_id}")
+    return moe.shared_experts(ffn_input)
+
+
+if torch is not None and hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
+
+    @torch.library.custom_op(
+        "spark_nemochonk::nemochonk_moe_shared_experts", mutates_args=()
+    )
+    def _sn_moe_shared_experts_op(
+        ffn_input: torch.Tensor,
+        tok: torch.Tensor,
+        moe_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        del tok, out_features
+        return apply_registered_moe_shared_experts(int(moe_id), ffn_input)
+
+    @_sn_moe_shared_experts_op.register_fake
+    def _sn_moe_shared_experts_fake(
+        ffn_input: torch.Tensor,
+        tok: torch.Tensor,
+        moe_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        del tok, moe_id
+        return ffn_input.new_empty((*ffn_input.shape[:-1], int(out_features)))
+
+    @torch.library.custom_op(
+        "spark_nemochonk::nemochonk_fused_latent_moe_up", mutates_args=()
+    )
+    def _sn_fused_latent_moe_up_op(
+        routed_output: torch.Tensor,
+        shared_output: torch.Tensor,
+        moe_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        del out_features
+        return apply_registered_fused_latent_moe_up(
+            int(moe_id), routed_output, shared_output=shared_output
+        )
+
+    @_sn_fused_latent_moe_up_op.register_fake
+    def _sn_fused_latent_moe_up_fake(
+        routed_output: torch.Tensor,
+        shared_output: torch.Tensor,
+        moe_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        del shared_output, moe_id
+        return routed_output.new_empty((*routed_output.shape[:-1], int(out_features)))
+
+else:  # pragma: no cover
+    _sn_moe_shared_experts_op = None
+    _sn_fused_latent_moe_up_op = None
+
+
 def _ensure_latent_moe_custom_op_registered() -> bool:
     global _LATENT_MOE_CUSTOM_OP_REGISTERED
+    from .fused_roce_wideresidual import ensure_doorbell_custom_ops_registered
+
+    ensure_doorbell_custom_ops_registered()
     if _LATENT_MOE_CUSTOM_OP_REGISTERED:
         return True
     try:
@@ -2003,6 +2139,24 @@ def _ensure_latent_moe_custom_op_registered() -> bool:
         del moe_id
         return routed_output.new_empty((*routed_output.shape[:-1], int(out_features)))
 
+    def _nemochonk_moe_shared_experts(
+        ffn_input: torch.Tensor,
+        tok: torch.Tensor,
+        moe_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        del tok, out_features
+        return apply_registered_moe_shared_experts(int(moe_id), ffn_input)
+
+    def _nemochonk_moe_shared_experts_fake(
+        ffn_input: torch.Tensor,
+        tok: torch.Tensor,
+        moe_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        del tok, moe_id
+        return ffn_input.new_empty((*ffn_input.shape[:-1], int(out_features)))
+
     if not hasattr(getattr(torch.ops, "vllm", None), "nemochonk_fused_latent_moe_up"):
         direct_register_custom_op(
             op_name="nemochonk_fused_latent_moe_up",
@@ -2015,6 +2169,12 @@ def _ensure_latent_moe_custom_op_registered() -> bool:
             op_func=_nemochonk_fused_latent_moe_up_nores,
             fake_impl=_nemochonk_fused_latent_moe_up_nores_fake,
         )
+    if not hasattr(getattr(torch.ops, "vllm", None), "nemochonk_moe_shared_experts"):
+        direct_register_custom_op(
+            op_name="nemochonk_moe_shared_experts",
+            op_func=_nemochonk_moe_shared_experts,
+            fake_impl=_nemochonk_moe_shared_experts_fake,
+        )
     _LATENT_MOE_CUSTOM_OP_REGISTERED = True
     return True
 
@@ -2026,8 +2186,31 @@ def _make_latent_moe_forward_wrapper(
     overlap_reg: Any = None,
     local_router_logits_fn: Any = None,
 ) -> Any:
+    del local_router_logits_fn
     if getattr(orig_forward, "_spark_nemochonk_fused_latent_up_wrapped", False):
         return orig_forward
+
+    from .fused_roce_wideresidual import (
+        can_use_sparknet_direct_doorbell,
+        is_moe_doorbell_first_enabled,
+        load_fused_roce_wr_lib,
+        roce_doorbell_begin_op,
+        roce_doorbell_end_op,
+        run_high_priority_roce_overlap,
+        set_doorbell_default_ar_fn,
+    )
+
+    load_fused_roce_wr_lib()
+    _ensure_latent_moe_custom_op_registered()
+    resolved_ar_fn = all_reduce_fn
+    if resolved_ar_fn is None:
+        try:
+            from vllm.distributed import (
+                tensor_model_parallel_all_reduce as resolved_ar_fn,
+            )
+        except ImportError:
+            resolved_ar_fn = lambda t: t  # noqa: E731
+    set_doorbell_default_ar_fn(resolved_ar_fn)
 
     def wrapped_latent_moe_forward(
         self: Any,
@@ -2062,13 +2245,7 @@ def _make_latent_moe_forward_wrapper(
         routed_input, _ = self.routed_expert_down_proj(down_proj_input)
         routed_output = self.experts(routed_input, router_logits)
 
-        ar_fn = all_reduce_fn
-        if ar_fn is None:
-            try:
-                from vllm.distributed import tensor_model_parallel_all_reduce as ar_fn
-            except ImportError:
-                ar_fn = lambda t: t  # noqa: E731
-
+        ar_fn = resolved_ar_fn
         out_dim = int(
             getattr(
                 self,
@@ -2080,8 +2257,9 @@ def _make_latent_moe_forward_wrapper(
                 ),
             )
         )
-        has_vllm_ops = _ensure_latent_moe_custom_op_registered() and hasattr(
-            getattr(torch.ops, "vllm", None), "nemochonk_fused_latent_moe_up"
+        vllm_ops_ns = getattr(torch.ops, "vllm", None)
+        has_vllm_ops = vllm_ops_ns is not None and hasattr(
+            vllm_ops_ns, "nemochonk_fused_latent_moe_up"
         )
 
         overlap_active = (
@@ -2089,8 +2267,10 @@ def _make_latent_moe_forward_wrapper(
             and isinstance(ffn_input, torch.Tensor)
             and overlap_reg is not None
             and id(self) in overlap_reg
-            and hasattr(getattr(torch.ops, "vllm", None), "ml5_shared_experts_fork")
+            and vllm_ops_ns is not None
+            and hasattr(vllm_ops_ns, "ml5_shared_experts_fork")
         )
+
         def _issue_post_join_prefetch_if_any() -> None:
             post_join_plan = getattr(self, "_nemochonk_l2pf_post_join_plan", None)
             if (
@@ -2103,6 +2283,81 @@ def _make_latent_moe_forward_wrapper(
                 self._nemochonk_l2pf_post_join_issued = True
                 num_toks = int(routed_output.reshape(-1, routed_output.shape[-1]).shape[0])
                 L2Prefetcher.get(routed_output.device).issue(post_join_plan, num_toks)
+
+        # Wave-9 Track 9B (`VLLM_NEMOCHONK_MOE_DOORBELL_FIRST=1`):
+        # - Regime 1 (`1 <= M <= 682`, `nbytes <= 2 MiB`, `SparknetDirectHandle` available):
+        #   single-stream `S_main` execution (`doorbell_begin` -> `shared_experts` on 48/48 SMs
+        #   -> `doorbell_end` -> `nemochonk_fused_latent_moe_up` -> `NEXT` `l2_prefetch`),
+        #   eliminating `side_s`, `fork_ev`, and `done_ev` (`-148` event nodes/step)!
+        # - Regime 2 (`M > 682` eager prefill): high-priority `S_roce` (`priority=-1`) PyNCCL
+        #   doorbell overlap while `shared_experts` runs on `S_main`.
+        if (
+            bool(getattr(self, "_overlap_shared_experts", False))
+            and bool(getattr(self, "up_sharded", False))
+            and isinstance(ffn_input, torch.Tensor)
+            and isinstance(routed_output, torch.Tensor)
+            and not bool(
+                getattr(getattr(self.shared_experts, "w2", None), "reduce_results", False)
+            )
+        ):
+            if is_moe_doorbell_first_enabled():
+                if can_use_sparknet_direct_doorbell():
+                    tok = roce_doorbell_begin_op(routed_output)
+                    if has_vllm_ops and hasattr(vllm_ops_ns, "nemochonk_moe_shared_experts"):
+                        shared_output = vllm_ops_ns.nemochonk_moe_shared_experts(
+                            ffn_input, tok, int(moe_id), out_dim
+                        )
+                    elif _sn_moe_shared_experts_op is not None:
+                        shared_output = (
+                            torch.ops.spark_nemochonk.nemochonk_moe_shared_experts(
+                                ffn_input, tok, int(moe_id), out_dim
+                            )
+                        )
+                    else:
+                        shared_output = self.shared_experts(ffn_input)
+                    routed_output = roce_doorbell_end_op(
+                        routed_output, shared_output, tok
+                    )
+                    if has_vllm_ops:
+                        combined = vllm_ops_ns.nemochonk_fused_latent_moe_up(
+                            routed_output, shared_output, int(moe_id), out_dim
+                        )
+                    elif _sn_fused_latent_moe_up_op is not None:
+                        combined = (
+                            torch.ops.spark_nemochonk.nemochonk_fused_latent_moe_up(
+                                routed_output, shared_output, int(moe_id), out_dim
+                            )
+                        )
+                    else:
+                        combined = apply_registered_fused_latent_moe_up(
+                            int(moe_id), routed_output, shared_output=shared_output
+                        )
+                    _issue_post_join_prefetch_if_any()
+                    if getattr(self, "reduce_combined", False):
+                        combined = ar_fn(combined)
+                    return None, combined
+
+                if (
+                    routed_output.is_cuda
+                    and torch.cuda.is_available()
+                    and not torch.cuda.is_current_stream_capturing()
+                    and (routed_output.numel() * routed_output.element_size()) > (2 << 20)
+                ):
+                    routed_output, shared_output = run_high_priority_roce_overlap(
+                        routed_output, ffn_input, self.shared_experts, ar_fn
+                    )
+                    if has_vllm_ops:
+                        combined = torch.ops.vllm.nemochonk_fused_latent_moe_up(
+                            routed_output, shared_output, int(moe_id), out_dim
+                        )
+                    else:
+                        combined = apply_registered_fused_latent_moe_up(
+                            int(moe_id), routed_output, shared_output=shared_output
+                        )
+                    _issue_post_join_prefetch_if_any()
+                    if getattr(self, "reduce_combined", False):
+                        combined = ar_fn(combined)
+                    return None, combined
 
         if overlap_active:
             overlap_reg[id(self)][2].record(torch.cuda.current_stream(ffn_input.device))
@@ -2242,6 +2497,108 @@ def install_bf12_trunk_hooks(root: Any, *, parent_for_lm_head: Any = None) -> in
     return hooked
 
 
+def install_bf12_vision_hooks(root: Any) -> int:
+    """Attach `_BF12QuantMethodProxy(allow_vision=True)` onto eligible 2-D Pixtral ViT / Merger / Adapter `LinearBase` layers."""
+    if not (is_bf12_trunk_enabled() and is_bf12_vit_enabled()):
+        return 0
+    if root is None or not hasattr(root, "named_modules"):
+        return 0
+    hooked = 0
+    for name, mod in root.named_modules():
+        if not is_vision_bf12_layer_name(name):
+            continue
+        if _is_excluded_bf12_trunk_layer(name):
+            continue
+        qm = getattr(mod, "quant_method", None)
+        if qm is None or isinstance(qm, _BF12QuantMethodProxy):
+            continue
+        if qm.__class__.__name__ != "UnquantizedLinearMethod":
+            continue
+        w = getattr(mod, "weight", None)
+        if w is None or getattr(w, "ndim", 0) != 2:
+            continue
+        if torch is not None and isinstance(w, torch.Tensor) and w.dtype != torch.bfloat16:
+            continue
+        n_dim, k_dim = int(w.shape[0]), int(w.shape[1])
+        if not is_eligible_bf12_vision_shape(n_dim, k_dim):
+            continue
+        mod.quant_method = _BF12QuantMethodProxy(  # type: ignore[attr-defined]
+            qm, layer_name=name, allow_vision=True
+        )
+        hooked += 1
+    return hooked
+
+
+def pack_remaining_bf12_vision_nn_linears(root: Any) -> tuple[int, int]:
+    """Pack any remaining unpacked 2-D BF16 vision linears (`patch_merger.merging_layer`, `vision_language_adapter.{w_in,w_out}`) after `load_weights`."""
+    if not (is_bf12_trunk_enabled() and is_bf12_vit_enabled()):
+        return 0, 0
+    if root is None or not hasattr(root, "named_modules"):
+        return 0, 0
+
+    packed_now = 0
+    saved_now = 0
+    total_vision_packed = 0
+    total_vision_saved = 0
+    any_cuda = False
+
+    for name, mod in root.named_modules():
+        if not is_vision_bf12_layer_name(name):
+            continue
+        if _is_excluded_bf12_trunk_layer(name):
+            continue
+        if getattr(mod, "_bf12_csr_weight", None) is not None:
+            orig_sh = getattr(mod, "_bf12_orig_shape", None)
+            if orig_sh is not None:
+                orig_nb = int(orig_sh[0]) * int(orig_sh[1]) * 2
+                total_vision_packed += 1
+                total_vision_saved += max(0, orig_nb - _packed_module_nbytes(mod))
+            continue
+
+        w = getattr(mod, "weight", None)
+        if (
+            torch is None
+            or not isinstance(w, torch.Tensor)
+            or w.dtype != torch.bfloat16
+            or w.ndim != 2
+        ):
+            continue
+        n_dim, k_dim = int(w.shape[0]), int(w.shape[1])
+        if not is_eligible_bf12_vision_shape(n_dim, k_dim):
+            continue
+        orig_nbytes = int(w.numel() * w.element_size())
+        was_cuda = bool(w.is_cuda)
+        qm = getattr(mod, "quant_method", None)
+        if (
+            qm is not None
+            and not isinstance(qm, _BF12QuantMethodProxy)
+            and qm.__class__.__name__ == "UnquantizedLinearMethod"
+        ):
+            mod.quant_method = _BF12QuantMethodProxy(  # type: ignore[attr-defined]
+                qm, layer_name=name, allow_vision=True
+            )
+        if pack_linear_layer_bf12_inplace(mod, layer_name=name, allow_vision=True):
+            packed_nb = _packed_module_nbytes(mod)
+            delta = max(0, orig_nbytes - packed_nb)
+            packed_now += 1
+            saved_now += delta
+            total_vision_packed += 1
+            total_vision_saved += delta
+            any_cuda = any_cuda or was_cuda
+
+    if any_cuda and torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if total_vision_packed > 0:
+        logger.info(
+            "Spark NemoChonk BF12+CSR Pixtral ViT + Merger/Adapter: %d projections packed bit-exactly "
+            "(%d post-load nn.Linear; reclaimed %.2f MiB unified RAM, 0 B extra scratch).",
+            total_vision_packed,
+            packed_now,
+            total_vision_saved / (1024**2),
+        )
+    return packed_now, saved_now
+
+
 __all__ = [
     "BF12AotGemvCache",
     "BF12ColSkipWeight",
@@ -2255,6 +2612,7 @@ __all__ = [
     "apply_bf12_tc_gemm_m17_128",
     "apply_registered_clamped_relu2_w2",
     "apply_registered_fused_latent_moe_up",
+    "apply_registered_moe_shared_experts",
     "bf12_aot_gemv_max_m",
     "bf12_max_gemv_rows",
     "bf12_tc_gemm_min_m",
@@ -2266,6 +2624,7 @@ __all__ = [
     "fast_unpack_bf12_csr_weight",
     "flush_pending_bf12_compiles",
     "install_bf12_trunk_hooks",
+    "install_bf12_vision_hooks",
     "install_fused_latent_moe_up_hook",
     "is_bf12_aot_gemv_enabled",
     "is_bf12_aot_gemv_stream_l2_enabled",
@@ -2273,11 +2632,14 @@ __all__ = [
     "is_bf12_tc_gemm_enabled",
     "is_bf12_trunk_enabled",
     "is_bf12_verify_enabled",
+    "is_bf12_vit_enabled",
     "is_bf12_w2_zeroskip_enabled",
     "is_eligible_bf12_colskip_shape",
     "is_eligible_bf12_shape",
+    "is_eligible_bf12_vision_shape",
     "is_fused_latent_moe_up_enabled",
     "is_routed_expert_up_proj_layer_name",
+    "is_vision_bf12_layer_name",
     "is_w2_colskip_layer_name",
     "last_bf12_aot_gemv_l2_prefetched_bytes",
     "last_bf12_aot_gemv_stream_l2_evict",
@@ -2286,6 +2648,7 @@ __all__ = [
     "pack_exp_lut_u32",
     "pack_linear_layer_bf12_inplace",
     "pack_model_bf12_trunk",
+    "pack_remaining_bf12_vision_nn_linears",
     "register_bf12_l2_prefetched_ptr",
     "register_bf12_l2_prefetched_weight",
     "register_colskip_w2_layer",

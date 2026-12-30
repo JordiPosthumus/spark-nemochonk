@@ -521,8 +521,8 @@ def probe_fused_roce_wideresidual(
     lib.frwr_abi_version.argtypes = []
     lib.frwr_abi_version.restype = ctypes.c_int
     abi = int(lib.frwr_abi_version())
-    if abi != 1:
-        raise RuntimeError(f"libfused_roce_wideresidual ABI mismatch: expected 1, got {abi}")
+    if abi not in (1, 2):
+        raise RuntimeError(f"libfused_roce_wideresidual ABI mismatch: expected 1 or 2, got {abi}")
 
     vp, ci, ci64, cu64, cf = (
         ctypes.c_void_p,

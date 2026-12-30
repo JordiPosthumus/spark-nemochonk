@@ -124,7 +124,7 @@ ARG TILELANG_REVISION=640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1
 ARG SPARKNET_REVISION=6838c9b796f3ad38044fdf71eb7baf6b8021b04f
 ARG SPARKNET_TREE=b0b7e7af830412b30c07bb52340aed065f59792f
 ARG B12X_REVISION=84fa0d61
-ARG SPARK_NEMOCHONK_VERSION=0.2.7
+ARG SPARK_NEMOCHONK_VERSION=0.2.8
 
 LABEL org.opencontainers.image.source="https://github.com/JordiPosthumus/spark-nemochonk" \
       org.opencontainers.image.revision="${DEPLOYMENT_COMMIT}" \
@@ -207,6 +207,8 @@ COPY scripts/probe_sm121_wave7.py /workspace/probe_sm121_wave7.py
 COPY scripts/probe_sm121_wave7.py /opt/spark-nemochonk/probe_sm121_wave7.py
 COPY scripts/probe_sm121_wave8.py /workspace/probe_sm121_wave8.py
 COPY scripts/probe_sm121_wave8.py /opt/spark-nemochonk/probe_sm121_wave8.py
+COPY scripts/probe_sm121_wave9.py /workspace/probe_sm121_wave9.py
+COPY scripts/probe_sm121_wave9.py /opt/spark-nemochonk/probe_sm121_wave9.py
 RUN chmod 0755 \
       /workspace/probe_sm121_wave1.py \
       /opt/spark-nemochonk/probe_sm121_wave1.py \
@@ -223,7 +225,9 @@ RUN chmod 0755 \
       /workspace/probe_sm121_wave7.py \
       /opt/spark-nemochonk/probe_sm121_wave7.py \
       /workspace/probe_sm121_wave8.py \
-      /opt/spark-nemochonk/probe_sm121_wave8.py
+      /opt/spark-nemochonk/probe_sm121_wave8.py \
+      /workspace/probe_sm121_wave9.py \
+      /opt/spark-nemochonk/probe_sm121_wave9.py
 RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/tilelang-wheels \
     --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/sparknet-wheels \
     --mount=type=bind,from=spark-nemochonk-builder,source=/opt/spark-nemochonk-wheels,target=/tmp/nemochonk-wheels \
@@ -272,6 +276,7 @@ from spark_nemochonk import (
     scheduler_pacing,
     sm121_dsa,
     sm121_gdp,
+    sp_prefill,
     trim_moe,
     zero_skip,
 )
@@ -299,7 +304,11 @@ l2pf = ctypes.CDLL("/opt/spark-nemochonk/libl2_prefetch.so")
 assert l2pf.l2pf_abi_version() == 2, "libl2_prefetch ABI mismatch"
 
 frwr = ctypes.CDLL("/opt/spark-nemochonk/libfused_roce_wideresidual.so")
-assert frwr.frwr_abi_version() == 1, "libfused_roce_wideresidual ABI mismatch"
+assert frwr.frwr_abi_version() == 2, "libfused_roce_wideresidual ABI mismatch"
+assert hasattr(frwr, "sparknet_direct_stage_doorbell_launch"), "libfused_roce_wideresidual missing Wave-9 doorbell stage"
+assert hasattr(frwr, "sparknet_direct_wait_reduce_bf16_launch"), "libfused_roce_wideresidual missing Wave-9 wait_reduce_bf16"
+assert hasattr(frwr, "fused_roce_wideresidual_v2_launch"), "libfused_roce_wideresidual missing Wave-9 v2 launch"
+assert hasattr(frwr, "frwr_configure_persisting_l2"), "libfused_roce_wideresidual missing Wave-9 persisting L2 config"
 
 dsa = ctypes.CDLL("/opt/spark-nemochonk/libsm121_dsa_indexer.so")
 assert dsa.sm121_dsa_abi_version() == 2, "libsm121_dsa_indexer ABI mismatch"
@@ -317,5 +326,5 @@ from sparknet.oneshot._proxy import load as load_sparknet_proxy
 abi = load_sparknet_proxy().roce_abi_version()
 assert abi >= 10, f"expected sparknet v0.9.4+ proxy ABI >= 10, got {abi}"
 print("sparknet RoCE proxy ABI:", abi)
-print("spark-nemochonk 0.2.7 runtime image verification passed")
+print("spark-nemochonk 0.2.8 runtime image verification passed")
 PY

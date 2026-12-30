@@ -1401,10 +1401,10 @@ def test_bf12_unpack_gemm_abi2_cudacc_device_syntax_and_wave3_probe_selftest(
         capture_output=True,
         text=True,
     )
-    assert "offline 0.2.7 self-test OK" in proc.stdout
+    assert "offline 0.2.8 self-test OK" in proc.stdout
     doc = json.loads(out_json.read_text(encoding="utf-8"))
     assert doc["ok"] is True
-    assert doc["version"] == "0.2.7"
+    assert doc["version"] == "0.2.8"
     assert doc["bf12_tc_gemm_m17_128_host_zero_ulp"] is True
     assert doc["mtp_shared_cert2_default_enabled"] is True
     assert doc["deep_prompt_pacing_default_enabled"] is True

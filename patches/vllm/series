@@ -20,3 +20,4 @@
 0020-adaptive-mtp3-uniform-decode-dispatch.patch
 0021-sm121-fused-roce-wideresidual-and-top-tokens.patch
 0022-sm121-gdp-and-pretrim-moe.patch
+0023-wave9-sp-residual-and-bf12-vit.patch

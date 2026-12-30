@@ -1356,7 +1356,7 @@ def test_full_34_patch_zero_fuzz_apply_pycompile_and_probe_selftest() -> None:
 def _run_full_34_patch_and_probe_check(
     tmp_path: Path,
 ) -> None:
-    assert spark_nemochonk.__version__ == "0.2.7"
+    assert spark_nemochonk.__version__ == "0.2.8"
 
     # 1. Verify all 13 SparkNet patches: SHA256SUMS + `--fuzz=0` + exact tree `b0b7e7af830412b30c07bb52340aed065f59792f` + `py_compile`:
     sn_dir = REPO_ROOT / "patches" / "sparknet"
@@ -1433,7 +1433,7 @@ def _run_full_34_patch_and_probe_check(
         for ln in (vllm_dir / "series").read_text(encoding="utf-8").splitlines()
         if ln.strip() and not ln.strip().startswith("#")
     ]
-    assert len(vllm_series) == 22
+    assert len(vllm_series) == 23
 
     vllm_patches = [
         (fname, (vllm_dir / fname).read_text(encoding="utf-8"))

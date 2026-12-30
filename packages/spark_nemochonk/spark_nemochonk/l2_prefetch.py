@@ -52,6 +52,19 @@ def l2_prefetch_max_tokens() -> int:
     return int(os.environ.get("VLLM_NEMOCHONK_L2_PREFETCH_MAX_TOKENS", "16"))
 
 
+def l2_persist_reset_threshold_tokens() -> int:
+    """Return prefill reset threshold (`max(l2_prefetch_max_tokens, l2_pin_streams_max_tokens)` = `48`)."""
+    from .fused_roce_wideresidual import (
+        is_l2_pin_streams_enabled,
+        l2_pin_streams_max_tokens,
+    )
+
+    thr = l2_prefetch_max_tokens()
+    if is_l2_pin_streams_enabled():
+        thr = max(thr, l2_pin_streams_max_tokens())
+    return thr
+
+
 def l2_prefetch_num_ctas() -> int:
     raw = int(os.environ.get("VLLM_NEMOCHONK_L2_PREFETCH_CTAS", str(_DEFAULT_CTAS)))
     return max(1, min(48, raw))
@@ -270,10 +283,16 @@ class L2Prefetcher:
     def maybe_reset_for_prefill(self, num_tokens: int) -> None:
         if (
             not self.persist_dirty
-            or num_tokens <= l2_prefetch_max_tokens()
-            or torch.cuda.is_current_stream_capturing()
+            or num_tokens <= l2_persist_reset_threshold_tokens()
+            or (torch is not None and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
         ):
             return
+        try:
+            from .fused_roce_wideresidual import reset_persisting_l2_stream_policy
+
+            reset_persisting_l2_stream_policy(self.device)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             from cuda.bindings import driver as cu
 
@@ -591,6 +610,7 @@ __all__ = [
     "install_model_l2_prefetch_hooks",
     "is_l2_prefetch_enabled",
     "join_all_l2_prefetch",
+    "l2_persist_reset_threshold_tokens",
     "l2_prefetch_max_tokens",
     "l2_prefetch_num_ctas",
     "load_l2pf_lib",

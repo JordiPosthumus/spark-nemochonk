@@ -1000,14 +1000,14 @@ def test_cudacc_clang_werror_and_sm121_ld_global_cs_ptx_across_all_wave5_kernels
 
 
 def test_wave5_024_version_aba_recipe_attribution_and_probe_selftest(tmp_path: Path) -> None:
-    """Verify `0.2.7` version, Ring-1 A-B-A config tuning, Dockerfile Stage 5 ABIs, plugin, and `probe_sm121_wave5.py --self-test`."""
-    assert spark_nemochonk.__version__ == "0.2.7"
+    """Verify `0.2.8` version, Ring-1 A-B-A config tuning, Dockerfile Stage 5 ABIs, plugin, and `probe_sm121_wave5.py --self-test`."""
+    assert spark_nemochonk.__version__ == "0.2.8"
 
     cluster_doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
-    assert cluster_doc["container"]["image"] == "spark-nemochonk:0.2.7"
+    assert cluster_doc["container"]["image"] == "spark-nemochonk:0.2.8"
     assert (
         cluster_doc["container"]["expected_labels"]["local.spark-nemochonk.spark_nemochonk.version"]
-        == "0.2.7"
+        == "0.2.8"
     )
     env = cluster_doc["environment"]
     assert env["VLLM_HUMMING_BATCH_INVARIANT"] == "1"
@@ -1024,7 +1024,7 @@ def test_wave5_024_version_aba_recipe_attribution_and_probe_selftest(tmp_path: P
     assert serve_args[serve_args.index("--limit-mm-per-prompt") + 1] == "{}"
 
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
-    assert "ARG SPARK_NEMOCHONK_VERSION=0.2.7" in dockerfile
+    assert "ARG SPARK_NEMOCHONK_VERSION=0.2.8" in dockerfile
     assert "bf12ug.bf12ug_abi_version() == 4" in dockerfile
     assert "dsa.sm121_dsa_abi_version() == 2" in dockerfile
     assert "/workspace/probe_sm121_wave5.py" in dockerfile
@@ -1053,10 +1053,10 @@ def test_wave5_024_version_aba_recipe_attribution_and_probe_selftest(tmp_path: P
         capture_output=True,
         text=True,
     )
-    assert "offline 0.2.7 self-test OK" in proc.stdout
+    assert "offline 0.2.8 self-test OK" in proc.stdout
     doc = json.loads(out_json.read_text(encoding="utf-8"))
     assert doc["ok"] is True
-    assert doc["version"] == "0.2.7"
+    assert doc["version"] == "0.2.8"
     assert doc["bf12_gemv_v4_fused_latent_moe_up_zero_ulp"] is True
     assert doc["bf12_gemv_v4_byte_range_l2_prefetch"] is True
     assert doc["sm121_indexer_prologue_v2_zero_ulp"] is True
