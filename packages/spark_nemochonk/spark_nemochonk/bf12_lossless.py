@@ -118,8 +118,14 @@ _BF12UG_GEMV_FN: Any = None
 _BF12UG_GEMV_V4_FN: Any = None
 _BF12UG_GEMV_V5_FN: Any = None
 _BF12UG_GEMV_FUSED_V5_FN: Any = None
+_BF12UG_GEMV_V6_FN: Any = None
+_BF12UG_TC_GEMM_V6_FN: Any = None
+_BF12UG_HAS_SM121_TMA_FN: Any = None
 _LATENT_MOE_CUSTOM_OP_REGISTERED = False
 _LATENT_MOE_CLS_HOOKED = False
+_REGISTERED_CLAMPED_RELU2_W1: dict[int, Callable[[], Any]] = {}
+_CLAMPED_RELU2_W1_CUSTOM_OP_REGISTERED = False
+_CLAMPED_RELU2_FFN_CLS_HOOKED = False
 _REGISTERED_ROCE_EXIT_LINEARS: dict[int, weakref.ReferenceType[Any]] = {}
 _ROCE_EXIT_LINEAR_CUSTOM_OP_REGISTERED = False
 _REGISTERED_EPILOGUE_LINEARS: dict[int, Callable[[], Any]] = {}
@@ -244,6 +250,26 @@ def is_dsa_fused_fp8_kv_write_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "off", "no", "")
 
 
+def is_sm121_tma_bf12_tc_enabled() -> bool:
+    raw_global = os.environ.get("VLLM_NEMOCHONK_SM121_TMA", "1")
+    if raw_global.strip().lower() in ("0", "false", "off", "no", ""):
+        return False
+    raw_bf12 = os.environ.get("VLLM_NEMOCHONK_SM121_TMA_BF12_TC", "1")
+    return raw_bf12.strip().lower() not in ("0", "false", "off", "no", "")
+
+
+def is_bf12_fused_clamped_relu2_enabled() -> bool:
+    raw = os.environ.get("VLLM_NEMOCHONK_BF12_FUSED_CLAMPED_RELU2", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
+def bf12ug_has_sm121_tma() -> bool:
+    load_bf12_unpack_gemm_lib()
+    if _BF12UG_HAS_SM121_TMA_FN is None:
+        return False
+    return bool(int(_BF12UG_HAS_SM121_TMA_FN()) != 0)
+
+
 def is_trunk_roce_exit_layer_name(layer_name: str) -> bool:
     """Return True for the 52 trunk `self_attn.o_proj` and 4 dense trunk `mlp.w2` exit projections."""
     if not layer_name or is_vision_bf12_layer_name(layer_name):
@@ -272,6 +298,7 @@ def reset_bf12_unpack_gemm_lib_cache() -> None:
     """Reset cached `libbf12_unpack_gemm.so` pointers (for offline tests / overrides)."""
     global _BF12UG_LIB, _BF12UG_LIB_PATH_LOADED, _BF12UG_ABI_LOADED
     global _BF12UG_GEMV_FN, _BF12UG_GEMV_V4_FN, _BF12UG_GEMV_V5_FN, _BF12UG_GEMV_FUSED_V5_FN
+    global _BF12UG_GEMV_V6_FN, _BF12UG_TC_GEMM_V6_FN, _BF12UG_HAS_SM121_TMA_FN
     _BF12UG_LIB = None
     _BF12UG_LIB_PATH_LOADED = None
     _BF12UG_ABI_LOADED = 0
@@ -279,6 +306,9 @@ def reset_bf12_unpack_gemm_lib_cache() -> None:
     _BF12UG_GEMV_V4_FN = None
     _BF12UG_GEMV_V5_FN = None
     _BF12UG_GEMV_FUSED_V5_FN = None
+    _BF12UG_GEMV_V6_FN = None
+    _BF12UG_TC_GEMM_V6_FN = None
+    _BF12UG_HAS_SM121_TMA_FN = None
 
 
 def bf12ug_loaded_abi() -> int:
@@ -287,9 +317,10 @@ def bf12ug_loaded_abi() -> int:
 
 
 def load_bf12_unpack_gemm_lib() -> ctypes.CDLL | None:
-    """Load `/opt/spark-nemochonk/libbf12_unpack_gemm.so` (`ABI v5` / `v4` / `v3`), returning None if absent."""
+    """Load `/opt/spark-nemochonk/libbf12_unpack_gemm.so` (`ABI v6` / `v5` / `v4` / `v3`), returning None if absent."""
     global _BF12UG_LIB, _BF12UG_LIB_PATH_LOADED, _BF12UG_ABI_LOADED
     global _BF12UG_GEMV_FN, _BF12UG_GEMV_V4_FN, _BF12UG_GEMV_V5_FN, _BF12UG_GEMV_FUSED_V5_FN
+    global _BF12UG_GEMV_V6_FN, _BF12UG_TC_GEMM_V6_FN, _BF12UG_HAS_SM121_TMA_FN
     path = bf12_unpack_gemm_lib_path()
     if _BF12UG_LIB_PATH_LOADED == path:
         return _BF12UG_LIB
@@ -300,6 +331,9 @@ def load_bf12_unpack_gemm_lib() -> ctypes.CDLL | None:
     _BF12UG_GEMV_V4_FN = None
     _BF12UG_GEMV_V5_FN = None
     _BF12UG_GEMV_FUSED_V5_FN = None
+    _BF12UG_GEMV_V6_FN = None
+    _BF12UG_TC_GEMM_V6_FN = None
+    _BF12UG_HAS_SM121_TMA_FN = None
     if not path or not os.path.isfile(path):
         return None
     try:
@@ -313,7 +347,7 @@ def load_bf12_unpack_gemm_lib() -> ctypes.CDLL | None:
         lib.bf12ug_abi_version.argtypes = []
         lib.bf12ug_abi_version.restype = ci
         abi = int(lib.bf12ug_abi_version())
-        if abi not in (3, 4, 5):
+        if abi not in (3, 4, 5, 6):
             logger.warning("[bf12_lossless] ABI mismatch in %s (got %d)", path, abi)
             return None
 
@@ -392,6 +426,33 @@ def load_bf12_unpack_gemm_lib() -> ctypes.CDLL | None:
                 vp, ci64, ci, ci, vp, ci, vp, cf, vp,
             ]
             lib.bf12ug_gemv_m1_16_fp8_kv_v5.restype = ci
+
+        if abi >= 6:
+            roce_p = ctypes.POINTER(CBf12RoceDoorbellArgs)
+
+            lib.bf12ug_has_sm121_tma.argtypes = []
+            lib.bf12ug_has_sm121_tma.restype = ci
+            _BF12UG_HAS_SM121_TMA_FN = lib.bf12ug_has_sm121_tma
+
+            lib.bf12ug_last_tc_used_tma.argtypes = []
+            lib.bf12ug_last_tc_used_tma.restype = ci
+
+            lib.bf12ug_tc_tma_smem_bytes.argtypes = []
+            lib.bf12ug_tc_tma_smem_bytes.restype = ctypes.c_size_t
+
+            v6_sig = [
+                vp, ci, ci, vp, cf,
+                vp, vp, vp, vp, vp, vp, vp,
+                ci, ci, ci, ci, u32, u32, u32, u32,
+                ci, cf, roce_p, vp,
+            ]
+            lib.bf12ug_gemv_m1_16_v6.argtypes = v6_sig
+            lib.bf12ug_gemv_m1_16_v6.restype = ci
+            _BF12UG_GEMV_V6_FN = lib.bf12ug_gemv_m1_16_v6
+
+            lib.bf12ug_tc_gemm_m17_128_v6.argtypes = v6_sig
+            lib.bf12ug_tc_gemm_m17_128_v6.restype = ci
+            _BF12UG_TC_GEMM_V6_FN = lib.bf12ug_tc_gemm_m17_128_v6
 
         _BF12UG_LIB = lib
         _BF12UG_ABI_LOADED = abi
@@ -1498,8 +1559,11 @@ def apply_bf12_tc_gemm_m17_128(
     out: torch.Tensor | None = None,
     out_f32: torch.Tensor | None = None,
     skip_bf16_out: bool = False,
+    l2_prefetched_bytes: int | None = None,
+    relu2_clamp_scale: float = 0.0,
 ) -> torch.Tensor | None:
-    """Execute AoT SM121 `cp.async` SMEM-staged `BF12+CSR` Tensor-Core GEMM (`0-ULP`, `ABI v2`)."""
+    """Execute AoT SM121 `8 + 1` 1D TMA (or `cp.async` fallback) `BF12+CSR` Tensor-Core GEMM (`0-ULP`, `ABI v6`/`v3`)."""
+    global _LAST_AOT_GEMV_STREAM_L2_EVICT, _LAST_AOT_GEMV_L2_PREFETCHED_BYTES
     if not is_bf12_tc_gemm_enabled():
         return None
     lib = load_bf12_unpack_gemm_lib()
@@ -1513,7 +1577,7 @@ def apply_bf12_tc_gemm_m17_128(
         )
 
     orig_prefix = x_in.shape[:-1]
-    flat = x_in.reshape(-1, x_in.shape[-1])
+    flat = x_in if x_in.ndim == 2 else x_in.reshape(-1, x_in.shape[-1])
     if not flat.is_contiguous():
         flat = flat.contiguous()
     m = int(flat.shape[0])
@@ -1535,41 +1599,212 @@ def apply_bf12_tc_gemm_m17_128(
         out_ptr = out.data_ptr()
         ret_t = out
     if m == 0:
-        return ret_t.reshape(*orig_prefix, n)
+        return ret_t if x_in.ndim == 2 else ret_t.reshape(*orig_prefix, n)
 
-    if lut_u32 is None:
-        lut_u32 = getattr(packed, "lut_u32", None) or pack_exp_lut_u32(packed.exp_lut)
+    cache = getattr(packed, "_aot_gemv_cache", None)
+    if not isinstance(cache, BF12AotGemvCache):
+        cache = ensure_bf12_aot_gemv_cache(packed, lut_u32=lut_u32)
     bias_contig = (
-        bias.contiguous()
+        (bias if bias.is_contiguous() else bias.contiguous())
         if isinstance(bias, torch.Tensor) and bias.dtype == torch.bfloat16
         else None
     )
-    nnz = int(packed.csr_col_val.numel())
+    l2_bytes = (
+        int(l2_prefetched_bytes)
+        if l2_prefetched_bytes is not None
+        else resolve_bf12_aot_gemv_l2_prefetched_bytes(cache)
+    )
+    _LAST_AOT_GEMV_L2_PREFETCHED_BYTES = l2_bytes
+    _LAST_AOT_GEMV_STREAM_L2_EVICT = 1 if l2_bytes == 0 else 0
+    stream_ptr = _stream_handle(flat.device)
+
+    if _BF12UG_TC_GEMM_V6_FN is not None:
+        err = int(
+            _BF12UG_TC_GEMM_V6_FN(
+                flat.data_ptr(),
+                k,
+                0,
+                0,
+                1e-5,
+                cache.packed_dense_ptr,
+                cache.csr_row_ptr_ptr,
+                cache.csr_col_val_ptr,
+                bias_contig.data_ptr() if bias_contig is not None else 0,
+                0,
+                out_ptr,
+                out_f32.data_ptr() if out_f32 is not None else 0,
+                m,
+                n,
+                k,
+                cache.nnz,
+                cache.lut0,
+                cache.lut1,
+                cache.lut2,
+                cache.lut3,
+                l2_bytes,
+                float(relu2_clamp_scale),
+                None,
+                stream_ptr,
+            )
+        )
+        if err != 0:
+            raise RuntimeError(f"bf12ug_tc_gemm_m17_128_v6 failed with code {err}")
+        if bias is not None and bias_contig is None:
+            ret_t = ret_t + bias.to(ret_t.dtype)
+            if float(relu2_clamp_scale) > 0.0:
+                ret_t = _reference_clamped_relu2_torch(ret_t, float(relu2_clamp_scale))
+        return ret_t if x_in.ndim == 2 else ret_t.reshape(*orig_prefix, n)
+
+    if float(relu2_clamp_scale) > 0.0:
+        return None
     err = int(
         lib.bf12ug_tc_gemm_m17_128(
             ctypes.c_void_p(flat.data_ptr()),
-            ctypes.c_void_p(packed.packed_dense.data_ptr()),
-            ctypes.c_void_p(packed.csr_row_ptr.data_ptr()),
-            ctypes.c_void_p(packed.csr_col_val.data_ptr() if nnz > 0 else 0),
+            ctypes.c_void_p(cache.packed_dense_ptr),
+            ctypes.c_void_p(cache.csr_row_ptr_ptr),
+            ctypes.c_void_p(cache.csr_col_val_ptr),
             ctypes.c_void_p(bias_contig.data_ptr() if bias_contig is not None else 0),
             ctypes.c_void_p(out_ptr),
             ctypes.c_void_p(out_f32.data_ptr() if out_f32 is not None else 0),
             m,
             n,
             k,
-            nnz,
-            int(lut_u32[0]) & 0xFFFFFFFF,
-            int(lut_u32[1]) & 0xFFFFFFFF,
-            int(lut_u32[2]) & 0xFFFFFFFF,
-            int(lut_u32[3]) & 0xFFFFFFFF,
-            ctypes.c_void_p(_stream_handle(flat.device)),
+            cache.nnz,
+            cache.lut0,
+            cache.lut1,
+            cache.lut2,
+            cache.lut3,
+            ctypes.c_void_p(stream_ptr),
         )
     )
     if err != 0:
         raise RuntimeError(f"bf12ug_tc_gemm_m17_128 failed with code {err}")
     if bias is not None and bias_contig is None:
         ret_t = ret_t + bias.to(ret_t.dtype)
-    return ret_t.reshape(*orig_prefix, n)
+    return ret_t if x_in.ndim == 2 else ret_t.reshape(*orig_prefix, n)
+
+
+def apply_bf12_fused_rmsnorm_slice_tc_m17_128(
+    packed: Any,
+    x_full: torch.Tensor,
+    *,
+    slice_col_offset: int = 0,
+    rms_weight: torch.Tensor | None = None,
+    rms_eps: float = 1e-5,
+    residual_add: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    lut_u32: tuple[int, int, int, int] | None = None,
+    out: torch.Tensor | None = None,
+    out_f32: torch.Tensor | None = None,
+    l2_prefetched_bytes: int | None = None,
+    relu2_clamp_scale: float = 0.0,
+) -> torch.Tensor | None:
+    """Execute AoT SM121 `ABI v6` fused `RMSNorm(full_k)` + strided TP slice + `8+1` TMA `BF12+CSR` TC GEMM + `residual_add`."""
+    global _LAST_AOT_GEMV_STREAM_L2_EVICT, _LAST_AOT_GEMV_L2_PREFETCHED_BYTES
+    if not is_bf12_tc_gemm_enabled():
+        return None
+    if load_bf12_unpack_gemm_lib() is None or _BF12UG_TC_GEMM_V6_FN is None:
+        return None
+    if x_full.dtype != torch.bfloat16:
+        raise RuntimeError(f"bf12ug_tc_gemm_m17_128_v6 expects bfloat16 activations, got {x_full.dtype}")
+    if x_full.device != packed.packed_dense.device:
+        raise RuntimeError(
+            f"activation device {x_full.device} != weight device {packed.packed_dense.device}"
+        )
+
+    cache = getattr(packed, "_aot_gemv_cache", None)
+    if not isinstance(cache, BF12AotGemvCache):
+        cache = ensure_bf12_aot_gemv_cache(packed, lut_u32=lut_u32)
+
+    orig_prefix = x_full.shape[:-1]
+    flat = x_full if x_full.ndim == 2 else x_full.reshape(-1, x_full.shape[-1])
+    if not flat.is_contiguous():
+        flat = flat.contiguous()
+    m = int(flat.shape[0])
+    full_k = int(flat.shape[1])
+    col_off = int(slice_col_offset)
+    if col_off < 0 or col_off + cache.k_cols > full_k:
+        raise ValueError(
+            f"invalid slice_col_offset={col_off} + K={cache.k_cols} for full_k={full_k}"
+        )
+    if m > 128 or m > bf12_max_gemv_rows():
+        return None
+
+    rms_w_contig: torch.Tensor | None = None
+    if rms_weight is not None:
+        if rms_weight.dtype != torch.bfloat16 or rms_weight.ndim != 1 or int(rms_weight.shape[0]) != full_k:
+            raise ValueError(
+                f"rms_weight must be 1D bfloat16 [{full_k}], got {rms_weight.dtype} {tuple(rms_weight.shape)}"
+            )
+        rms_w_contig = rms_weight if rms_weight.is_contiguous() else rms_weight.contiguous()
+
+    res_contig: torch.Tensor | None = None
+    if residual_add is not None:
+        if residual_add.dtype != torch.bfloat16:
+            raise ValueError(f"residual_add must be bfloat16, got {residual_add.dtype}")
+        res_2d = (
+            residual_add
+            if residual_add.ndim == 2
+            else residual_add.reshape(-1, residual_add.shape[-1])
+        )
+        if tuple(int(d) for d in res_2d.shape) != (m, cache.n_rows):
+            raise ValueError(
+                f"residual_add shape {tuple(res_2d.shape)} != expected ({m}, {cache.n_rows})"
+            )
+        res_contig = res_2d if res_2d.is_contiguous() else res_2d.contiguous()
+
+    if out is None:
+        out = torch.empty((m, cache.n_rows), dtype=torch.bfloat16, device=flat.device)
+    if m == 0:
+        return out if x_full.ndim == 2 else out.reshape(*orig_prefix, cache.n_rows)
+
+    bias_contig = (
+        (bias if bias.is_contiguous() else bias.contiguous())
+        if isinstance(bias, torch.Tensor) and bias.dtype == torch.bfloat16
+        else None
+    )
+    l2_bytes = (
+        int(l2_prefetched_bytes)
+        if l2_prefetched_bytes is not None
+        else resolve_bf12_aot_gemv_l2_prefetched_bytes(cache)
+    )
+    _LAST_AOT_GEMV_L2_PREFETCHED_BYTES = l2_bytes
+    _LAST_AOT_GEMV_STREAM_L2_EVICT = 1 if l2_bytes == 0 else 0
+    stream_ptr = _stream_handle(flat.device)
+
+    err = int(
+        _BF12UG_TC_GEMM_V6_FN(
+            flat.data_ptr(),
+            full_k,
+            col_off,
+            rms_w_contig.data_ptr() if rms_w_contig is not None else 0,
+            float(rms_eps),
+            cache.packed_dense_ptr,
+            cache.csr_row_ptr_ptr,
+            cache.csr_col_val_ptr,
+            bias_contig.data_ptr() if bias_contig is not None else 0,
+            res_contig.data_ptr() if res_contig is not None else 0,
+            out.data_ptr(),
+            out_f32.data_ptr() if out_f32 is not None else 0,
+            m,
+            cache.n_rows,
+            cache.k_cols,
+            cache.nnz,
+            cache.lut0,
+            cache.lut1,
+            cache.lut2,
+            cache.lut3,
+            l2_bytes,
+            float(relu2_clamp_scale),
+            None,
+            stream_ptr,
+        )
+    )
+    if err != 0:
+        raise RuntimeError(f"bf12ug_tc_gemm_m17_128_v6 failed with code {err}")
+    if bias is not None and bias_contig is None:
+        out = out + bias
+    return out if x_full.ndim == 2 else out.reshape(*orig_prefix, cache.n_rows)
 
 
 def apply_bf12_lm_head_logits(
@@ -2060,10 +2295,11 @@ def _execute_bf12_roce_exit_linear_direct(
     packed = getattr(layer, "_bf12_csr_weight", None)
     if packed is None:
         return None
+    if _BF12UG_ABI_LOADED == 0:
+        load_bf12_unpack_gemm_lib()
     gemv_v5_fn = _BF12UG_GEMV_V5_FN
-    if gemv_v5_fn is None and load_bf12_unpack_gemm_lib() is not None:
-        gemv_v5_fn = _BF12UG_GEMV_V5_FN
-    if gemv_v5_fn is None:
+    tc_v6_fn = _BF12UG_TC_GEMM_V6_FN
+    if gemv_v5_fn is None and tc_v6_fn is None:
         return None
 
     is_2d = x.ndim == 2
@@ -2072,7 +2308,19 @@ def _execute_bf12_roce_exit_linear_direct(
     if not flat.is_contiguous():
         flat = flat.contiguous()
     m = int(flat.shape[0])
-    if m < 1 or m > 16 or m > bf12_aot_gemv_max_m() or not is_bf12_aot_gemv_enabled():
+    use_gemv_roce = (
+        1 <= m <= 16
+        and m <= bf12_aot_gemv_max_m()
+        and is_bf12_aot_gemv_enabled()
+        and gemv_v5_fn is not None
+    )
+    use_tc_roce = (
+        not use_gemv_roce
+        and bf12_tc_gemm_min_m() <= m <= min(128, bf12_max_gemv_rows())
+        and is_bf12_tc_gemm_enabled()
+        and tc_v6_fn is not None
+    )
+    if not (use_gemv_roce or use_tc_roce):
         return None
 
     cache = getattr(layer, "_bf12_aot_gemv_cache", None)
@@ -2118,33 +2366,66 @@ def _execute_bf12_roce_exit_linear_direct(
     _LAST_AOT_GEMV_L2_PREFETCHED_BYTES = l2_bytes
     _LAST_AOT_GEMV_STREAM_L2_EVICT = 1 if l2_bytes == 0 else 0
 
-    err = int(
-        gemv_v5_fn(
-            flat.data_ptr(),
-            cache.packed_dense_ptr,
-            cache.csr_row_ptr_ptr,
-            cache.csr_col_val_ptr,
-            bias_contig.data_ptr() if bias_contig is not None else 0,
-            out_ptr,
-            0,
-            m,
-            cache.n_rows,
-            cache.k_cols,
-            cache.nnz,
-            cache.lut0,
-            cache.lut1,
-            cache.lut2,
-            cache.lut3,
-            l2_bytes,
-            ctypes.byref(c_roce),
-            None,
-            None,
-            stream_ptr,
+    if use_gemv_roce and gemv_v5_fn is not None:
+        err = int(
+            gemv_v5_fn(
+                flat.data_ptr(),
+                cache.packed_dense_ptr,
+                cache.csr_row_ptr_ptr,
+                cache.csr_col_val_ptr,
+                bias_contig.data_ptr() if bias_contig is not None else 0,
+                out_ptr,
+                0,
+                m,
+                cache.n_rows,
+                cache.k_cols,
+                cache.nnz,
+                cache.lut0,
+                cache.lut1,
+                cache.lut2,
+                cache.lut3,
+                l2_bytes,
+                ctypes.byref(c_roce),
+                None,
+                None,
+                stream_ptr,
+            )
         )
-    )
+        op_label = "bf12ug_gemv_m1_16_v5"
+    else:
+        assert tc_v6_fn is not None
+        err = int(
+            tc_v6_fn(
+                flat.data_ptr(),
+                cache.k_cols,
+                0,
+                0,
+                1e-5,
+                cache.packed_dense_ptr,
+                cache.csr_row_ptr_ptr,
+                cache.csr_col_val_ptr,
+                bias_contig.data_ptr() if bias_contig is not None else 0,
+                0,
+                out_ptr,
+                0,
+                m,
+                cache.n_rows,
+                cache.k_cols,
+                cache.nnz,
+                cache.lut0,
+                cache.lut1,
+                cache.lut2,
+                cache.lut3,
+                l2_bytes,
+                0.0,
+                ctypes.byref(c_roce),
+                stream_ptr,
+            )
+        )
+        op_label = "bf12ug_tc_gemm_m17_128_v6"
     if err != 0:
         abort_bf12_fused_roce_doorbell_op(comm)
-        raise RuntimeError(f"bf12ug_gemv_m1_16_v5 (fused RoCE doorbell) failed with code {err}")
+        raise RuntimeError(f"{op_label} (fused RoCE doorbell) failed with code {err}")
 
     commit_bf12_fused_roce_doorbell_op(
         flat.device,
@@ -2763,12 +3044,12 @@ def apply_bf12_linear_if_packed(
         if tc_out is not None:
             return tc_out.reshape(*orig_prefix, n)
 
-    from b12x.gemm import bf12_csr_gemv as bf12
-
     if not getattr(layer, "_bf12_is_vision", False) and (
         m <= max_m
         or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
     ):
+        from b12x.gemm import bf12_csr_gemv as bf12
+
         out = bf12.bf12_csr_gemv(
             flat,
             packed,
@@ -2786,6 +3067,8 @@ def apply_bf12_linear_if_packed(
     lut_u32 = getattr(layer, "_bf12_lut_u32", None)
     unpacked = fast_unpack_bf12_csr_weight(packed, out=scratch, lut_u32=lut_u32)
     if unpacked is None:
+        from b12x.gemm import bf12_csr_gemv as bf12
+
         unpacked = (
             bf12.unpack_bf12_csr_weight(packed, out=scratch)
             if _supports_unpack_out(bf12)
@@ -2925,9 +3208,9 @@ def try_fused_latent_moe_up(
     *,
     allow_cpu_for_sim: bool = False,
 ) -> torch.Tensor | None:
-    """Attempt 1-launch AoT SM121 `ABI v4`/`v5` `RMSNorm(full_k) + slice + BF12+CSR GEMV (+ shared_output + optional RoCE doorbell)`."""
+    """Attempt 1-launch AoT SM121 `ABI v4`/`v5`/`v6` `RMSNorm(full_k) + slice + BF12+CSR GEMV/TMA-TC (+ shared_output + optional RoCE doorbell)`."""
     global _LAST_AOT_GEMV_STREAM_L2_EVICT, _LAST_AOT_GEMV_L2_PREFETCHED_BYTES
-    if not is_fused_latent_moe_up_enabled() or not is_bf12_aot_gemv_enabled():
+    if not is_fused_latent_moe_up_enabled():
         return None
     if torch is None or not isinstance(routed_output, torch.Tensor):
         return None
@@ -2954,6 +3237,9 @@ def try_fused_latent_moe_up(
         getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-5))
     )
 
+    if _BF12UG_ABI_LOADED == 0:
+        load_bf12_unpack_gemm_lib()
+
     is_2d = routed_output.ndim == 2
     orig_prefix = routed_output.shape[:-1]
     flat_routed = (
@@ -2963,7 +3249,18 @@ def try_fused_latent_moe_up(
     )
     m = int(flat_routed.shape[0])
     full_k = int(flat_routed.shape[1])
-    if m < 1 or m > 16 or m > bf12_aot_gemv_max_m():
+    use_gemv = (
+        1 <= m <= 16
+        and m <= bf12_aot_gemv_max_m()
+        and is_bf12_aot_gemv_enabled()
+    )
+    use_tc_v6 = (
+        not use_gemv
+        and bf12_tc_gemm_min_m() <= m <= min(128, bf12_max_gemv_rows())
+        and is_bf12_tc_gemm_enabled()
+        and _BF12UG_TC_GEMM_V6_FN is not None
+    )
+    if not (use_gemv or use_tc_v6):
         return None
 
     cache = getattr(up_proj, "_bf12_aot_gemv_cache", None)
@@ -2992,7 +3289,8 @@ def try_fused_latent_moe_up(
         else None
     )
 
-    # Track 10A-1: Fused `bf12ug_gemv_m1_16_fused_v5` -> `send[(counters[0]+1) & 1]` + RDMA doorbell
+    # Track 10A-1 / 12A: Fused `bf12ug_gemv_m1_16_fused_v5` (`M = 1..16`) or
+    # `bf12ug_tc_gemm_m17_128_v6` (`M = 17..128`) -> `send[(counters[0]+1) & 1]` + RDMA doorbell
     # for the 36 trunk `MistralLatentMoE` exits (`reduce_combined == False`, `uses_wide_residual == True`).
     want_roce_exit = getattr(moe, "_nemochonk_roce_exit_enabled", None)
     if want_roce_exit is None:
@@ -3002,11 +3300,11 @@ def try_fused_latent_moe_up(
             and bool(getattr(moe, "up_sharded", True))
         )
     fused_v5_fn = _BF12UG_GEMV_FUSED_V5_FN
-    if fused_v5_fn is None and load_bf12_unpack_gemm_lib() is not None:
-        fused_v5_fn = _BF12UG_GEMV_FUSED_V5_FN
+    tc_v6_fn = _BF12UG_TC_GEMM_V6_FN
+    can_roce_fn = (fused_v5_fn is not None) if use_gemv else (tc_v6_fn is not None)
 
     out: torch.Tensor | None = None
-    if bool(want_roce_exit) and fused_v5_fn is not None and (bias is None or bias.dtype == torch.bfloat16):
+    if bool(want_roce_exit) and can_roce_fn and (bias is None or bias.dtype == torch.bfloat16):
         from .fused_roce_wideresidual import (
             abort_bf12_fused_roce_doorbell_op,
             begin_bf12_fused_roce_doorbell_op,
@@ -3052,36 +3350,69 @@ def try_fused_latent_moe_up(
             _LAST_AOT_GEMV_L2_PREFETCHED_BYTES = l2_bytes
             _LAST_AOT_GEMV_STREAM_L2_EVICT = 1 if l2_bytes == 0 else 0
 
-            err = int(
-                fused_v5_fn(
-                    flat_contig.data_ptr(),
-                    full_k,
-                    int(slice_col_offset),
-                    nw_contig.data_ptr(),
-                    float(rms_eps),
-                    cache.packed_dense_ptr,
-                    cache.csr_row_ptr_ptr,
-                    cache.csr_col_val_ptr,
-                    bias_contig.data_ptr() if bias_contig is not None else 0,
-                    res_contig.data_ptr() if res_contig is not None else 0,
-                    out_ptr,
-                    0,
-                    m,
-                    cache.n_rows,
-                    cache.k_cols,
-                    cache.nnz,
-                    cache.lut0,
-                    cache.lut1,
-                    cache.lut2,
-                    cache.lut3,
-                    l2_bytes,
-                    ctypes.byref(c_roce),
-                    stream_ptr,
+            if use_gemv and fused_v5_fn is not None:
+                err = int(
+                    fused_v5_fn(
+                        flat_contig.data_ptr(),
+                        full_k,
+                        int(slice_col_offset),
+                        nw_contig.data_ptr(),
+                        float(rms_eps),
+                        cache.packed_dense_ptr,
+                        cache.csr_row_ptr_ptr,
+                        cache.csr_col_val_ptr,
+                        bias_contig.data_ptr() if bias_contig is not None else 0,
+                        res_contig.data_ptr() if res_contig is not None else 0,
+                        out_ptr,
+                        0,
+                        m,
+                        cache.n_rows,
+                        cache.k_cols,
+                        cache.nnz,
+                        cache.lut0,
+                        cache.lut1,
+                        cache.lut2,
+                        cache.lut3,
+                        l2_bytes,
+                        ctypes.byref(c_roce),
+                        stream_ptr,
+                    )
                 )
-            )
+                op_label = "bf12ug_gemv_m1_16_fused_v5"
+            else:
+                assert tc_v6_fn is not None
+                err = int(
+                    tc_v6_fn(
+                        flat_contig.data_ptr(),
+                        full_k,
+                        int(slice_col_offset),
+                        nw_contig.data_ptr(),
+                        float(rms_eps),
+                        cache.packed_dense_ptr,
+                        cache.csr_row_ptr_ptr,
+                        cache.csr_col_val_ptr,
+                        bias_contig.data_ptr() if bias_contig is not None else 0,
+                        res_contig.data_ptr() if res_contig is not None else 0,
+                        out_ptr,
+                        0,
+                        m,
+                        cache.n_rows,
+                        cache.k_cols,
+                        cache.nnz,
+                        cache.lut0,
+                        cache.lut1,
+                        cache.lut2,
+                        cache.lut3,
+                        l2_bytes,
+                        0.0,
+                        ctypes.byref(c_roce),
+                        stream_ptr,
+                    )
+                )
+                op_label = "bf12ug_tc_gemm_m17_128_v6"
             if err != 0:
                 abort_bf12_fused_roce_doorbell_op(comm)
-                raise RuntimeError(f"bf12ug_gemv_m1_16_fused_v5 failed with code {err}")
+                raise RuntimeError(f"{op_label} failed with code {err}")
 
             commit_bf12_fused_roce_doorbell_op(
                 flat_routed.device,
@@ -3095,16 +3426,28 @@ def try_fused_latent_moe_up(
             out = sentinel_2d if is_2d else sentinel_2d.reshape(*orig_prefix, cache.n_rows)
 
     if out is None:
-        out = apply_bf12_fused_rmsnorm_slice_gemv_m1_16(
-            packed,
-            routed_output,
-            slice_col_offset=slice_col_offset,
-            rms_weight=norm_w,
-            rms_eps=rms_eps,
-            residual_add=shared_output,
-            bias=bias,
-            lut_u32=getattr(up_proj, "_bf12_lut_u32", None),
-        )
+        if use_gemv:
+            out = apply_bf12_fused_rmsnorm_slice_gemv_m1_16(
+                packed,
+                routed_output,
+                slice_col_offset=slice_col_offset,
+                rms_weight=norm_w,
+                rms_eps=rms_eps,
+                residual_add=shared_output,
+                bias=bias,
+                lut_u32=getattr(up_proj, "_bf12_lut_u32", None),
+            )
+        else:
+            out = apply_bf12_fused_rmsnorm_slice_tc_m17_128(
+                packed,
+                routed_output,
+                slice_col_offset=slice_col_offset,
+                rms_weight=norm_w,
+                rms_eps=rms_eps,
+                residual_add=shared_output,
+                bias=bias,
+                lut_u32=getattr(up_proj, "_bf12_lut_u32", None),
+            )
     if out is None:
         return None
 
@@ -3572,8 +3915,388 @@ def install_fused_latent_moe_up_hook(root: Any = None) -> bool:
     return hooked_any or _LATENT_MOE_CLS_HOOKED
 
 
+# ---------------------------------------------------------------------------
+# Wave 12A Target 3 (`ABI v6`): Fused `ClampedReLU2FeedForward.w1` +
+# `mistral_clamped_relu2_f32` Epilogue (`M = 1..128`,
+# `VLLM_NEMOCHONK_BF12_FUSED_CLAMPED_RELU2`, default `"1"`)
+# ---------------------------------------------------------------------------
+
+
+def register_clamped_relu2_w1_layer(w1_layer: Any) -> int:
+    lid = id(w1_layer)
+    _REGISTERED_CLAMPED_RELU2_W1[lid] = _weak_or_strong_ref(w1_layer)
+    return lid
+
+
+def apply_bf12_fused_clamped_relu2_w1(
+    packed: Any,
+    x_in: torch.Tensor,
+    *,
+    clamp_scale: float = 16.0,
+    bias: torch.Tensor | None = None,
+    lut_u32: tuple[int, int, int, int] | None = None,
+    out: torch.Tensor | None = None,
+    out_f32: torch.Tensor | None = None,
+    l2_prefetched_bytes: int | None = None,
+) -> torch.Tensor | None:
+    """Execute 1-launch fused `w1 + clamped_relu2` (`M = 1..16` via `bf12ug_gemv_m1_16_v6`, `M = 17..128` via `bf12ug_tc_gemm_m17_128_v6`)."""
+    global _LAST_AOT_GEMV_STREAM_L2_EVICT, _LAST_AOT_GEMV_L2_PREFETCHED_BYTES
+    if not is_bf12_fused_clamped_relu2_enabled() or float(clamp_scale) <= 0.0:
+        return None
+    if torch is None or packed is None or not isinstance(x_in, torch.Tensor):
+        return None
+    if x_in.dtype != torch.bfloat16:
+        return None
+    if x_in.device != packed.packed_dense.device:
+        raise RuntimeError(
+            f"activation device {x_in.device} != weight device {packed.packed_dense.device}"
+        )
+    if load_bf12_unpack_gemm_lib() is None or _BF12UG_ABI_LOADED < 6:
+        return None
+    if bias is not None and bias.dtype != torch.bfloat16:
+        return None
+
+    cache = getattr(packed, "_aot_gemv_cache", None)
+    if not isinstance(cache, BF12AotGemvCache):
+        cache = ensure_bf12_aot_gemv_cache(packed, lut_u32=lut_u32)
+
+    is_2d = x_in.ndim == 2
+    orig_prefix = x_in.shape[:-1]
+    flat = x_in if is_2d else x_in.reshape(-1, x_in.shape[-1])
+    if not flat.is_contiguous():
+        flat = flat.contiguous()
+    m = int(flat.shape[0])
+    if int(flat.shape[1]) != cache.k_cols:
+        raise ValueError(f"activation K={flat.shape[1]} != BF12CSRWeight K={cache.k_cols}")
+    if m < 1 or m > 128 or m > bf12_max_gemv_rows():
+        return None
+
+    use_gemv = (
+        1 <= m <= 16
+        and m <= bf12_aot_gemv_max_m()
+        and is_bf12_aot_gemv_enabled()
+        and _BF12UG_GEMV_V6_FN is not None
+    )
+    use_tc = (
+        not use_gemv
+        and bf12_tc_gemm_min_m() <= m <= min(128, bf12_max_gemv_rows())
+        and is_bf12_tc_gemm_enabled()
+        and _BF12UG_TC_GEMM_V6_FN is not None
+    )
+    if not (use_gemv or use_tc):
+        return None
+
+    if out is None:
+        out = torch.empty((m, cache.n_rows), dtype=torch.bfloat16, device=flat.device)
+    bias_contig = (
+        (bias if bias.is_contiguous() else bias.contiguous())
+        if isinstance(bias, torch.Tensor)
+        else None
+    )
+    l2_bytes = (
+        int(l2_prefetched_bytes)
+        if l2_prefetched_bytes is not None
+        else resolve_bf12_aot_gemv_l2_prefetched_bytes(cache)
+    )
+    _LAST_AOT_GEMV_L2_PREFETCHED_BYTES = l2_bytes
+    _LAST_AOT_GEMV_STREAM_L2_EVICT = 1 if l2_bytes == 0 else 0
+    stream_ptr = _stream_handle(flat.device)
+
+    fn = _BF12UG_GEMV_V6_FN if use_gemv else _BF12UG_TC_GEMM_V6_FN
+    fn_name = "bf12ug_gemv_m1_16_v6" if use_gemv else "bf12ug_tc_gemm_m17_128_v6"
+    assert fn is not None
+    err = int(
+        fn(
+            flat.data_ptr(),
+            cache.k_cols,
+            0,
+            0,
+            1e-5,
+            cache.packed_dense_ptr,
+            cache.csr_row_ptr_ptr,
+            cache.csr_col_val_ptr,
+            bias_contig.data_ptr() if bias_contig is not None else 0,
+            0,
+            out.data_ptr(),
+            out_f32.data_ptr() if out_f32 is not None else 0,
+            m,
+            cache.n_rows,
+            cache.k_cols,
+            cache.nnz,
+            cache.lut0,
+            cache.lut1,
+            cache.lut2,
+            cache.lut3,
+            l2_bytes,
+            float(clamp_scale),
+            None,
+            stream_ptr,
+        )
+    )
+    if err != 0:
+        raise RuntimeError(f"{fn_name} (fused clamped_relu2) failed with code {err}")
+    return out if is_2d else out.reshape(*orig_prefix, cache.n_rows)
+
+
+def apply_registered_fused_clamped_relu2_w1(
+    w1_id: int,
+    hidden_states: torch.Tensor,
+    clamp_scale: float,
+) -> torch.Tensor:
+    """Custom-op runtime dispatch for `ClampedReLU2FeedForward.w1` + `clamped_relu2` (`M = 1..128` fused, `M > 128` fallback)."""
+    ref = _REGISTERED_CLAMPED_RELU2_W1.get(int(w1_id))
+    w1 = ref() if ref is not None else None
+    if w1 is None:
+        raise RuntimeError(f"unregistered BF12 ClampedReLU2 w1 layer id {w1_id}")
+
+    packed = getattr(w1, "_bf12_csr_weight", None)
+    bias = (
+        None
+        if bool(getattr(w1, "skip_bias_add", False))
+        else getattr(w1, "bias", None)
+    )
+    fused = (
+        apply_bf12_fused_clamped_relu2_w1(
+            packed,
+            hidden_states,
+            clamp_scale=float(clamp_scale),
+            bias=bias,
+            lut_u32=getattr(w1, "_bf12_lut_u32", None),
+        )
+        if packed is not None
+        else None
+    )
+    if fused is not None:
+        l2_plan = getattr(w1, "_nemochonk_l2pf_plan", None)
+        if l2_plan is not None and hidden_states.is_cuda:
+            from .l2_prefetch import L2Prefetcher
+
+            num_toks = int(hidden_states.reshape(-1, hidden_states.shape[-1]).shape[0])
+            L2Prefetcher.get(hidden_states.device).issue(l2_plan, num_toks)
+        return fused
+
+    # Clean fallback when called dynamically inside a compiled graph with `M > 128` or toggle off:
+    res = w1(hidden_states)
+    x = res[0] if isinstance(res, tuple) else res
+    vllm_ns = getattr(torch.ops, "vllm", None)
+    if vllm_ns is not None and hasattr(vllm_ns, "mistral_large5_clamped_relu2"):
+        return vllm_ns.mistral_large5_clamped_relu2(x, float(clamp_scale))
+    return _reference_clamped_relu2_torch(x, float(clamp_scale))
+
+
+if torch is not None and hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
+
+    @torch.library.custom_op(
+        "spark_nemochonk::nemochonk_bf12_clamped_relu2_w1", mutates_args=()
+    )
+    def _sn_bf12_clamped_relu2_w1_op(
+        hidden_states: torch.Tensor,
+        w1_id: int,
+        clamp_scale: float,
+        out_features: int,
+    ) -> torch.Tensor:
+        del out_features
+        return apply_registered_fused_clamped_relu2_w1(
+            int(w1_id), hidden_states, float(clamp_scale)
+        )
+
+    @_sn_bf12_clamped_relu2_w1_op.register_fake
+    def _sn_bf12_clamped_relu2_w1_fake(
+        hidden_states: torch.Tensor,
+        w1_id: int,
+        clamp_scale: float,
+        out_features: int,
+    ) -> torch.Tensor:
+        del w1_id, clamp_scale
+        return hidden_states.new_empty((*hidden_states.shape[:-1], int(out_features)))
+
+else:  # pragma: no cover
+    _sn_bf12_clamped_relu2_w1_op = None
+
+
+def _ensure_clamped_relu2_w1_custom_op_registered() -> bool:
+    global _CLAMPED_RELU2_W1_CUSTOM_OP_REGISTERED
+    if _CLAMPED_RELU2_W1_CUSTOM_OP_REGISTERED:
+        return True
+    if torch is None:
+        return False
+    try:
+        from vllm.utils.torch_utils import direct_register_custom_op
+    except ImportError:
+        _CLAMPED_RELU2_W1_CUSTOM_OP_REGISTERED = True
+        return _sn_bf12_clamped_relu2_w1_op is not None
+
+    def _vllm_relu2_w1_op(
+        hidden_states: torch.Tensor,
+        w1_id: int,
+        clamp_scale: float,
+        out_features: int,
+    ) -> torch.Tensor:
+        del out_features
+        return apply_registered_fused_clamped_relu2_w1(
+            int(w1_id), hidden_states, float(clamp_scale)
+        )
+
+    def _vllm_relu2_w1_fake(
+        hidden_states: torch.Tensor,
+        w1_id: int,
+        clamp_scale: float,
+        out_features: int,
+    ) -> torch.Tensor:
+        del w1_id, clamp_scale
+        return hidden_states.new_empty((*hidden_states.shape[:-1], int(out_features)))
+
+    if not hasattr(getattr(torch.ops, "vllm", None), "nemochonk_bf12_clamped_relu2_w1"):
+        direct_register_custom_op(
+            op_name="nemochonk_bf12_clamped_relu2_w1",
+            op_func=_vllm_relu2_w1_op,
+            fake_impl=_vllm_relu2_w1_fake,
+        )
+    _CLAMPED_RELU2_W1_CUSTOM_OP_REGISTERED = True
+    return True
+
+
+def _make_clamped_relu2_ffn_forward_wrapper(orig_forward: Any) -> Any:
+    if getattr(orig_forward, "_spark_nemochonk_fused_clamped_relu2_w1_wrapped", False):
+        return orig_forward
+
+    _ensure_clamped_relu2_w1_custom_op_registered()
+    orig_globals = getattr(orig_forward, "__globals__", {})
+    call_rp_from_mod = orig_globals.get("call_row_parallel") if isinstance(orig_globals, dict) else None
+    ar_from_mod = (
+        orig_globals.get("tensor_model_parallel_all_reduce")
+        if isinstance(orig_globals, dict)
+        else None
+    )
+
+    def wrapped_clamped_relu2_ffn_forward(self: Any, hidden_states: Any) -> Any:
+        if (
+            torch is None
+            or not is_bf12_fused_clamped_relu2_enabled()
+            or not isinstance(hidden_states, torch.Tensor)
+            or hidden_states.dtype != torch.bfloat16
+        ):
+            return orig_forward(self, hidden_states)
+
+        w1 = getattr(self, "w1", None)
+        w2 = getattr(self, "w2", None)
+        packed = getattr(w1, "_bf12_csr_weight", None) if w1 is not None else None
+        clamp_scale = float(getattr(self, "clamp_scale", 0.0) or 0.0)
+        if packed is None or w2 is None or clamp_scale <= 0.0:
+            return orig_forward(self, hidden_states)
+
+        if _BF12UG_ABI_LOADED == 0:
+            load_bf12_unpack_gemm_lib()
+        if _BF12UG_ABI_LOADED < 6:
+            return orig_forward(self, hidden_states)
+
+        bias = None if bool(getattr(w1, "skip_bias_add", False)) else getattr(w1, "bias", None)
+        if bias is not None and (not isinstance(bias, torch.Tensor) or bias.dtype != torch.bfloat16):
+            return orig_forward(self, hidden_states)
+
+        compiling = bool(hasattr(torch, "compiler") and torch.compiler.is_compiling())
+        if not compiling:
+            m = int(hidden_states.reshape(-1, hidden_states.shape[-1]).shape[0])
+            if m < 1 or m > 128 or m > bf12_max_gemv_rows():
+                return orig_forward(self, hidden_states)
+            if m <= 16 and (m > bf12_aot_gemv_max_m() or not is_bf12_aot_gemv_enabled()):
+                return orig_forward(self, hidden_states)
+            if m >= 17 and (m < bf12_tc_gemm_min_m() or not is_bf12_tc_gemm_enabled()):
+                return orig_forward(self, hidden_states)
+            # If `w2` is `BF12ColSkipWeight` and `m <= bf12_w2_zeroskip_max_m()`, `orig_forward`
+            # already fuses `clamped_relu2` into `w2` Stage-1 compaction without a separate activation launch:
+            if getattr(w2, "_bf12_colskip_w2_id", None) is not None and m <= bf12_w2_zeroskip_max_m():
+                return orig_forward(self, hidden_states)
+        elif getattr(w2, "_bf12_colskip_w2_id", None) is not None:
+            return orig_forward(self, hidden_states)
+
+        w1_id = getattr(w1, "_nemochonk_clamped_relu2_w1_id", None)
+        if w1_id is None:
+            w1_id = register_clamped_relu2_w1_layer(w1)
+            w1._nemochonk_clamped_relu2_w1_id = w1_id
+        out_dim = int(packed.out_features)
+
+        vllm_ns = getattr(torch.ops, "vllm", None)
+        if vllm_ns is not None and hasattr(vllm_ns, "nemochonk_bf12_clamped_relu2_w1"):
+            x = vllm_ns.nemochonk_bf12_clamped_relu2_w1(
+                hidden_states, int(w1_id), clamp_scale, out_dim
+            )
+        elif _sn_bf12_clamped_relu2_w1_op is not None:
+            x = torch.ops.spark_nemochonk.nemochonk_bf12_clamped_relu2_w1(
+                hidden_states, int(w1_id), clamp_scale, out_dim
+            )
+        else:
+            x = apply_registered_fused_clamped_relu2_w1(
+                int(w1_id), hidden_states, clamp_scale
+            )
+
+        colskip_w2 = getattr(w2, "_bf12_colskip_weight", None)
+        if isinstance(colskip_w2, BF12ColSkipWeight) and getattr(w2, "quant_method", None) is None:
+            w2_bias = None if bool(getattr(w2, "skip_bias_add", False)) else getattr(w2, "bias", None)
+            out = apply_bf12_colskip_w2(colskip_w2, x, fuse_relu2=False, bias=w2_bias)
+            if bool(getattr(w2, "reduce_results", False)) and int(getattr(w2, "tp_size", 1) or 1) > 1:
+                if callable(ar_from_mod):
+                    out = ar_from_mod(out)
+            return out
+
+        if callable(call_rp_from_mod):
+            res_w2 = call_rp_from_mod(w2, x)
+        else:
+            try:
+                from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
+                    call_row_parallel as _sp_call_rp,
+                )
+
+                res_w2 = _sp_call_rp(w2, x)
+            except ImportError:
+                res_w2 = w2(x)
+        return res_w2[0] if isinstance(res_w2, tuple) else res_w2
+
+    wrapped_clamped_relu2_ffn_forward._spark_nemochonk_fused_clamped_relu2_w1_wrapped = True  # type: ignore[attr-defined]
+    wrapped_clamped_relu2_ffn_forward._spark_nemochonk_orig = orig_forward  # type: ignore[attr-defined]
+    return wrapped_clamped_relu2_ffn_forward
+
+
+def install_fused_clamped_relu2_w1_hook(root: Any = None) -> bool:
+    """Idempotently wrap `ClampedReLU2FeedForward.forward` (dense trunk FFNs & `shared_experts`) for `M = 1..128` fused `w1 + clamped_relu2`."""
+    global _CLAMPED_RELU2_FFN_CLS_HOOKED
+    _ensure_clamped_relu2_w1_custom_op_registered()
+    hooked_any = False
+
+    try:
+        from vllm.models.mistral.mistral_large5.nvidia import mlp as mlp_mod
+
+        cls = getattr(mlp_mod, "ClampedReLU2FeedForward", None)
+        if cls is not None and hasattr(cls, "forward"):
+            orig_fwd = cls.forward
+            if not getattr(orig_fwd, "_spark_nemochonk_fused_clamped_relu2_w1_wrapped", False):
+                cls.forward = _make_clamped_relu2_ffn_forward_wrapper(orig_fwd)
+            _CLAMPED_RELU2_FFN_CLS_HOOKED = True
+            hooked_any = True
+    except ImportError:
+        pass
+
+    if root is not None and hasattr(root, "named_modules"):
+        for _, mod in root.named_modules():
+            if mod.__class__.__name__ == "ClampedReLU2FeedForward" or (
+                hasattr(mod, "w1") and hasattr(mod, "w2") and hasattr(mod, "clamp_scale")
+            ):
+                w1 = getattr(mod, "w1", None)
+                if w1 is not None:
+                    w1_id = register_clamped_relu2_w1_layer(w1)
+                    w1._nemochonk_clamped_relu2_w1_id = w1_id
+                cls_m = mod.__class__
+                if hasattr(cls_m, "forward") and not getattr(
+                    cls_m.forward, "_spark_nemochonk_fused_clamped_relu2_w1_wrapped", False
+                ):
+                    cls_m.forward = _make_clamped_relu2_ffn_forward_wrapper(cls_m.forward)
+                hooked_any = True
+
+    return hooked_any or _CLAMPED_RELU2_FFN_CLS_HOOKED
+
+
 def install_bf12_trunk_hooks(root: Any, *, parent_for_lm_head: Any = None) -> int:
-    """Attach `_BF12QuantMethodProxy`, SM121 DSA/Indexer/GDP hooks, fused LatentMoE up-proj, MTP prologue/RoCE norm, and SM121 L2 prefetch windows under `root`."""
+    """Attach `_BF12QuantMethodProxy`, SM121 DSA/Indexer/GDP hooks, fused LatentMoE up-proj, fused ClampedReLU2 w1, MTP prologue/RoCE norm, and SM121 L2 prefetch windows under `root`."""
     from .fused_roce_wideresidual import install_mtp_fused_roce_norm_hook
     from .l2_prefetch import install_model_l2_prefetch_hooks
     from .sm121_dsa import install_sm121_dsa_hooks
@@ -3583,6 +4306,7 @@ def install_bf12_trunk_hooks(root: Any, *, parent_for_lm_head: Any = None) -> in
     install_sm121_dsa_hooks(root=root)
     install_sm121_gdp_hook(root=root)
     install_fused_latent_moe_up_hook(root=root)
+    install_fused_clamped_relu2_w1_hook(root=root)
     install_model_l2_prefetch_hooks(root, parent_for_lm_head=parent_for_lm_head)
     if not is_bf12_trunk_enabled():
         install_mtp_fused_roce_norm_hook(root=root)
@@ -3733,11 +4457,14 @@ __all__ = [
     "CBf12TailBf16Args",
     "apply_bf12_aot_gemv_m1_16",
     "apply_bf12_colskip_w2",
+    "apply_bf12_fused_clamped_relu2_w1",
     "apply_bf12_fused_rmsnorm_slice_gemv_m1_16",
+    "apply_bf12_fused_rmsnorm_slice_tc_m17_128",
     "apply_bf12_linear_if_packed",
     "apply_bf12_lm_head_logits",
     "apply_bf12_tc_gemm_m17_128",
     "apply_registered_clamped_relu2_w2",
+    "apply_registered_fused_clamped_relu2_w1",
     "apply_registered_fused_latent_moe_up",
     "apply_registered_moe_shared_experts",
     "attach_bf12_fp8_kv_epilogue",
@@ -3747,6 +4474,7 @@ __all__ = [
     "bf12_tc_gemm_min_m",
     "bf12_unpack_gemm_lib_path",
     "bf12_w2_zeroskip_max_m",
+    "bf12ug_has_sm121_tma",
     "bf12ug_loaded_abi",
     "clear_bf12_l2_prefetched_registry",
     "consume_bf12_fp8_kv_written",
@@ -3757,10 +4485,12 @@ __all__ = [
     "get_bf12_tail_bf16_output",
     "install_bf12_trunk_hooks",
     "install_bf12_vision_hooks",
+    "install_fused_clamped_relu2_w1_hook",
     "install_fused_latent_moe_up_hook",
     "is_bf12_aot_gemv_enabled",
     "is_bf12_aot_gemv_stream_l2_enabled",
     "is_bf12_fast_unpack_enabled",
+    "is_bf12_fused_clamped_relu2_enabled",
     "is_bf12_tc_gemm_enabled",
     "is_bf12_trunk_enabled",
     "is_bf12_verify_enabled",
@@ -3773,6 +4503,7 @@ __all__ = [
     "is_fused_latent_moe_up_enabled",
     "is_routed_expert_up_proj_layer_name",
     "is_sm121_gdp_fused_prep_enabled",
+    "is_sm121_tma_bf12_tc_enabled",
     "is_trunk_roce_exit_layer_name",
     "is_vision_bf12_layer_name",
     "is_w2_colskip_layer_name",
@@ -3786,6 +4517,7 @@ __all__ = [
     "pack_remaining_bf12_vision_nn_linears",
     "register_bf12_l2_prefetched_ptr",
     "register_bf12_l2_prefetched_weight",
+    "register_clamped_relu2_w1_layer",
     "register_colskip_w2_layer",
     "register_epilogue_linear",
     "register_latent_moe_layer",
