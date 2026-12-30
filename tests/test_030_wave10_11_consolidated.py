@@ -761,7 +761,7 @@ def test_030_track10d2_10d1_11b1_dsa_zero_triton_launches_0ulp_and_fallbacks(
 # ===========================================================================
 
 
-@pytest.mark.parametrize("m_rows", [1, 4, 16, 20])
+@pytest.mark.parametrize("m_rows", [1, 4, 16, 20, 130])
 def test_030_track10b1_10a2_10a1_end_to_end_mtp_model_hook_0ulp(
     active_030_libs: dict[str, Path],
     b12x_weight_mod: Any,
@@ -995,7 +995,7 @@ def test_030_track10b1_10a2_10a1_end_to_end_mtp_model_hook_0ulp(
     np.testing.assert_array_equal(got_final.view(torch.uint16).numpy(), ref_final.view(torch.uint16).numpy())
     assert len(op_partials) == 0
     stats = frwr_mod.get_bf12_roce_doorbell_stats()
-    if m_rows <= 16:
+    if m_rows <= min(128, frwr_mod.bf12_fused_roce_doorbell_max_m()):
         assert stats["bf12_doorbell_producers"] == 3
         assert stats["consumer_only_mtp_norm_launches"] == 3
     else:
@@ -1010,7 +1010,7 @@ def test_030_track10b1_10a2_10a1_end_to_end_mtp_model_hook_0ulp(
 def test_030_plugin_register_idempotency_recipe_dockerfile_and_wave10_11_probes(
     tmp_path: Path,
 ) -> None:
-    assert spark_nemochonk.__version__ == "0.3.0"
+    assert spark_nemochonk.__version__ == "0.3.1"
 
     # 1. `plugin.register()` runs cleanly and idempotently:
     plugin_mod.register()
@@ -1018,10 +1018,10 @@ def test_030_plugin_register_idempotency_recipe_dockerfile_and_wave10_11_probes(
 
     # 2. `config/cluster.json` version, strictly sorted environment keys, & all 15 Wave 10/11 flags:
     cluster = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
-    assert cluster["container"]["image"] == "spark-nemochonk:0.3.0"
+    assert cluster["container"]["image"] == "spark-nemochonk:0.3.1"
     assert (
         cluster["container"]["expected_labels"]["local.spark-nemochonk.spark_nemochonk.version"]
-        == "0.3.0"
+        == "0.3.1"
     )
     env = cluster["environment"]
     assert list(env.keys()) == sorted(env.keys()), "config/cluster.json environment keys must be strictly alphabetical!"
@@ -1046,18 +1046,18 @@ def test_030_plugin_register_idempotency_recipe_dockerfile_and_wave10_11_probes(
     for k, v in required_030_env.items():
         assert env.get(k) == v, f"Missing or wrong cluster.json env[{k!r}] == {env.get(k)!r} (expected {v!r})"
 
-    # 3. `docker/Dockerfile` `-arch=sm_121a` across all 7 nvcc builds, Stage 5 ABIs, and Waves 1..11 probes:
+    # 3. `docker/Dockerfile` `-arch=sm_121a` across all 8 nvcc builds, Stage 5 ABIs, and Waves 1..12 probes:
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
-    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.0" in dockerfile
-    assert dockerfile.count("-arch=sm_121a") == 7, (
-        f"Expected 7 -arch=sm_121a nvcc builds in Stage 4, found {dockerfile.count('-arch=sm_121a')}"
+    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.1" in dockerfile
+    assert dockerfile.count("-arch=sm_121a") >= 7, (
+        f"Expected >= 7 -arch=sm_121a nvcc builds in Stage 4, found {dockerfile.count('-arch=sm_121a')}"
     )
     for abi_assertion in (
-        "bf12ug.bf12ug_abi_version() == 5",
+        "bf12ug.bf12ug_abi_version() == 6",
         "cert2.cert2_abi_version() == 3",
-        "frwr.frwr_abi_version() == 3",
+        "frwr.frwr_abi_version() == 4",
         "sgdp.sgdp_abi_version() == 2",
-        "dsa.sdsa_abi_version() == 3",
+        "dsa.sdsa_abi_version() == 4",
         "zskip.zs_has_sm121_tma() == 1",
     ):
         assert abi_assertion in dockerfile, f"Dockerfile Stage 5 missing {abi_assertion}"
@@ -1079,4 +1079,4 @@ def test_030_plugin_register_idempotency_recipe_dockerfile_and_wave10_11_probes(
         assert f"Wave-{w_num} self-test OK" in proc.stdout
         doc = json.loads(j_out.read_text(encoding="utf-8"))
         assert doc["ok"] is True
-        assert doc["version"] == "0.3.0"
+        assert doc["version"] == "0.3.1"

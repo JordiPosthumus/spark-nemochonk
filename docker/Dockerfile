@@ -64,6 +64,7 @@ RUN python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/sparknet /wor
 # - `libfused_roce_wideresidual.so` (SM121 PDL SparknetDirectHandle RoCE + WideResidual + dual RMSNorm)
 # - `libsm121_dsa_indexer.so` (AoT SM121 KPool + BlockMax-32 Lightning Indexer & fixed-(64,2) 0-ULP Sparse MQA)
 # - `libsm121_gdp.so` (AoT SM121 40-layer GDP prep + 16-warp recurrent + fused RMSNormGated)
+# - `libsm121_moe_router.so` (AoT SM121 0-ULP MistralLatentMoE sigmoid-bias top-k router, ABI v1)
 # - `libdirect_pread.so` (TP-shard-only O_DIRECT + io_uring mlock bounce-ring safetensors loader)
 FROM base AS spark-nemochonk-builder
 USER root
@@ -101,6 +102,7 @@ RUN set -eux; \
       -Xcompiler -fPIC -cudart shared \
       /workspace/spark_nemochonk/spark_nemochonk/csrc/sm121_gdp.cu \
       -o /opt/spark-nemochonk/libsm121_gdp.so; \
+    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared -Xcompiler -fPIC -cudart shared /workspace/spark_nemochonk/spark_nemochonk/csrc/sm121_moe_router.cu -o /opt/spark-nemochonk/libsm121_moe_router.so; \
     cc -O3 -std=c11 -Wall -Wextra -shared -fPIC -pthread -D_GNU_SOURCE \
       /workspace/spark_nemochonk/spark_nemochonk/csrc/direct_pread.c \
       -ldl -o /opt/spark-nemochonk/libdirect_pread.so
@@ -124,7 +126,7 @@ ARG TILELANG_REVISION=640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1
 ARG SPARKNET_REVISION=6838c9b796f3ad38044fdf71eb7baf6b8021b04f
 ARG SPARKNET_TREE=b0b7e7af830412b30c07bb52340aed065f59792f
 ARG B12X_REVISION=84fa0d61
-ARG SPARK_NEMOCHONK_VERSION=0.3.0
+ARG SPARK_NEMOCHONK_VERSION=0.3.1
 
 LABEL org.opencontainers.image.source="https://github.com/JordiPosthumus/spark-nemochonk" \
       org.opencontainers.image.revision="${DEPLOYMENT_COMMIT}" \
@@ -190,6 +192,7 @@ COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libl2_prefetch.so /opt/
 COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libfused_roce_wideresidual.so /opt/spark-nemochonk/libfused_roce_wideresidual.so
 COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libsm121_dsa_indexer.so /opt/spark-nemochonk/libsm121_dsa_indexer.so
 COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libsm121_gdp.so /opt/spark-nemochonk/libsm121_gdp.so
+COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libsm121_moe_router.so /opt/spark-nemochonk/libsm121_moe_router.so
 COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libdirect_pread.so /opt/spark-nemochonk/libdirect_pread.so
 COPY scripts/probe_sm121_wave1.py /workspace/probe_sm121_wave1.py
 COPY scripts/probe_sm121_wave1.py /opt/spark-nemochonk/probe_sm121_wave1.py
@@ -213,6 +216,8 @@ COPY scripts/probe_sm121_wave10.py /workspace/probe_sm121_wave10.py
 COPY scripts/probe_sm121_wave10.py /opt/spark-nemochonk/probe_sm121_wave10.py
 COPY scripts/probe_sm121_wave11.py /workspace/probe_sm121_wave11.py
 COPY scripts/probe_sm121_wave11.py /opt/spark-nemochonk/probe_sm121_wave11.py
+COPY scripts/probe_sm121_wave12.py /workspace/probe_sm121_wave12.py
+COPY scripts/probe_sm121_wave12.py /opt/spark-nemochonk/probe_sm121_wave12.py
 RUN chmod 0755 \
       /workspace/probe_sm121_wave1.py \
       /opt/spark-nemochonk/probe_sm121_wave1.py \
@@ -235,7 +240,9 @@ RUN chmod 0755 \
       /workspace/probe_sm121_wave10.py \
       /opt/spark-nemochonk/probe_sm121_wave10.py \
       /workspace/probe_sm121_wave11.py \
-      /opt/spark-nemochonk/probe_sm121_wave11.py
+      /opt/spark-nemochonk/probe_sm121_wave11.py \
+      /workspace/probe_sm121_wave12.py \
+      /opt/spark-nemochonk/probe_sm121_wave12.py
 RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/tilelang-wheels \
     --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/sparknet-wheels \
     --mount=type=bind,from=spark-nemochonk-builder,source=/opt/spark-nemochonk-wheels,target=/tmp/nemochonk-wheels \
@@ -278,6 +285,7 @@ from spark_nemochonk import (
     draft_depth,
     fused_roce_wideresidual,
     l2_prefetch,
+    moe_router,
     pretrim_moe,
     prompt_logprobs,
     roce_guard,
@@ -303,7 +311,8 @@ for shard_n in (7168, 3584, 2560, 2048, 1792, 1536, 1280, 1024, 768):
     assert zskip.zs_supported_n(shard_n) == 1, f"libzskip missing shard N={shard_n}"
 
 bf12ug = ctypes.CDLL("/opt/spark-nemochonk/libbf12_unpack_gemm.so")
-assert bf12ug.bf12ug_abi_version() == 5, "libbf12_unpack_gemm ABI mismatch"
+assert bf12ug.bf12ug_abi_version() == 6, "libbf12_unpack_gemm ABI mismatch"
+assert bf12ug.bf12ug_has_sm121_tma() == 1, "libbf12_unpack_gemm missing sm_121a 1D TMA codegen"
 
 cert2 = ctypes.CDLL("/opt/spark-nemochonk/libcert2_lmhead.so")
 assert cert2.cert2_abi_version() == 3, "libcert2_lmhead ABI mismatch"
@@ -313,7 +322,7 @@ l2pf = ctypes.CDLL("/opt/spark-nemochonk/libl2_prefetch.so")
 assert l2pf.l2pf_abi_version() == 2, "libl2_prefetch ABI mismatch"
 
 frwr = ctypes.CDLL("/opt/spark-nemochonk/libfused_roce_wideresidual.so")
-assert frwr.frwr_abi_version() == 3, "libfused_roce_wideresidual ABI mismatch"
+assert frwr.frwr_abi_version() == 4, "libfused_roce_wideresidual ABI mismatch"
 assert hasattr(frwr, "sparknet_direct_stage_doorbell_launch"), "libfused_roce_wideresidual missing Wave-9 doorbell stage"
 assert hasattr(frwr, "sparknet_direct_wait_reduce_bf16_launch"), "libfused_roce_wideresidual missing Wave-9 wait_reduce_bf16"
 assert hasattr(frwr, "fused_roce_wideresidual_v2_launch"), "libfused_roce_wideresidual missing Wave-9 v2 launch"
@@ -321,12 +330,16 @@ assert hasattr(frwr, "frwr_configure_persisting_l2"), "libfused_roce_wideresidua
 
 dsa = ctypes.CDLL("/opt/spark-nemochonk/libsm121_dsa_indexer.so")
 assert dsa.sm121_dsa_abi_version() == 2, "libsm121_dsa_indexer ABI mismatch"
-assert dsa.sdsa_abi_version() == 3, "libsm121_dsa_indexer sdsa ABI mismatch"
+assert dsa.sdsa_abi_version() == 4, "libsm121_dsa_indexer sdsa ABI mismatch"
+assert dsa.sdsa_has_sm121_tma() == 1, "libsm121_dsa_indexer missing sm_121a 1D TMA codegen"
 
 sgdp = ctypes.CDLL("/opt/spark-nemochonk/libsm121_gdp.so")
 assert sgdp.sm121_gdp_abi_version() == 1, "libsm121_gdp ABI mismatch"
 assert sgdp.sgdp_abi_version() == 2, "libsm121_gdp sgdp ABI mismatch"
 assert hasattr(sgdp, "sm121_gdp_verify_uniform_sfu_dedup"), "libsm121_gdp missing Wave-8 sm121_gdp_verify_uniform_sfu_dedup"
+
+router = ctypes.CDLL("/opt/spark-nemochonk/libsm121_moe_router.so")
+assert router.sm121_router_abi_version() == 1, "libsm121_moe_router ABI mismatch"
 
 dpread = ctypes.CDLL("/opt/spark-nemochonk/libdirect_pread.so")
 assert dpread.dp_abi_version() == 1, "libdirect_pread ABI mismatch"
@@ -337,5 +350,5 @@ from sparknet.oneshot._proxy import load as load_sparknet_proxy
 abi = load_sparknet_proxy().roce_abi_version()
 assert abi >= 10, f"expected sparknet v0.9.4+ proxy ABI >= 10, got {abi}"
 print("sparknet RoCE proxy ABI:", abi)
-print("spark-nemochonk 0.3.0 runtime image verification passed")
+print("spark-nemochonk 0.3.1 runtime image verification passed")
 PY

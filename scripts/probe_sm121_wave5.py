@@ -684,7 +684,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.3.0",
+        "version": "0.3.1",
         "ok": True,
         "wave4_self_test": wave4_self["ok"],
         "bf12_gemv_v4_fused_latent_moe_up_zero_ulp": True,
@@ -756,7 +756,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave5] offline 0.3.0 self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave5] offline 0.3.1 self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(8 .so parser, BF12 ABI v4 LatentMoE up_proj + byte-range L2 0-ULP, "
             f"DSA ABI v2 Indexer prologue + q_quant_scale_clear 0-ULP, -150 launches/step)"
         )
@@ -803,7 +803,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "mode": "sm121_silicon_probe_wave5",
-        "version": "0.3.0",
+        "version": "0.3.1",
         "ok": True,
         "device_name": dev_name,
         "compute_capability": list(cap),
@@ -826,7 +826,7 @@ def main(argv: list[str] | None = None) -> int:
     moe_m4_sp = moe_up_rep["geometries"]["tp3"]["rank_2"]["timings"]["4"]["speedup_x"]
     pro_m4_us = idx_pro_rep["rows"]["4"]["prologue_median_us"]
     print(
-        f"[probe_sm121_wave5] SM121 0.3.0 Wave-5 probe PASSED in {elapsed:.2f}s on {dev_name}: "
+        f"[probe_sm121_wave5] SM121 0.3.1 Wave-5 probe PASSED in {elapsed:.2f}s on {dev_name}: "
         f"8 .so libs 0 spills (bf12 ABI v4, dsa ABI v2), "
         f"Fused LatentMoE up_proj TP=3 M=4 {moe_m4_sp:.2f}x, "
         f"Fused DSA Indexer prologue M=4 {pro_m4_us:.1f} us (-150 launches/step)."

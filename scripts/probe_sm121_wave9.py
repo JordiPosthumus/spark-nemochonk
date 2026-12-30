@@ -1762,7 +1762,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.3.0",
+        "version": "0.3.1",
         "wave": "0.2.8-wave9",
         "ok": True,
         "launch_bounds_64regs_checked": lb_checked,
@@ -1997,7 +1997,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave9] offline 0.3.0 Wave-9 (candidate-10) self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave9] offline 0.3.1 Wave-9 (candidate-10) self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(Doorbell-First 0-ULP + Inductor DAG, 18 MiB Persisting-L2 92-sublayer in-place 0-ULP, "
             f"TP=3 2048->2049 SP Prefill 0-ULP, 123-module Pixtral ViT BF12+CSR 0-ULP)"
         )
@@ -2033,7 +2033,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "mode": "sm121_silicon_probe_wave9",
-        "version": "0.3.0",
+        "version": "0.3.1",
         "wave": "0.2.8-wave9",
         "ok": True,
         "device_name": dev_name,

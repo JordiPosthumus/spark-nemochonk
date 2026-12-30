@@ -845,14 +845,14 @@ def test_cudacc_device_syntax_and_ptx_contracts_bf12_and_gdp(
 
 
 def test_wave4_023_version_recipe_attribution_and_probe_selftest(tmp_path: Path) -> None:
-    """Verify `0.3.0` version, `cluster.json` flags, Dockerfile ABI v4+ & Wave-4 probe, and `--self-test`."""
-    assert spark_nemochonk.__version__ == "0.3.0"
+    """Verify `0.3.1` version, `cluster.json` flags, Dockerfile ABI v4+ & Wave-4 probe, and `--self-test`."""
+    assert spark_nemochonk.__version__ == "0.3.1"
 
     cluster_doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
-    assert cluster_doc["container"]["image"] == "spark-nemochonk:0.3.0"
+    assert cluster_doc["container"]["image"] == "spark-nemochonk:0.3.1"
     assert (
         cluster_doc["container"]["expected_labels"]["local.spark-nemochonk.spark_nemochonk.version"]
-        == "0.3.0"
+        == "0.3.1"
     )
     env = cluster_doc["environment"]
     assert env["VLLM_HUMMING_BATCH_INVARIANT"] == "1"
@@ -863,8 +863,8 @@ def test_wave4_023_version_recipe_attribution_and_probe_selftest(tmp_path: Path)
     assert serve_args[serve_args.index("--limit-mm-per-prompt") + 1] == "{}"
 
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
-    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.0" in dockerfile
-    assert "bf12ug.bf12ug_abi_version() == 5" in dockerfile
+    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.1" in dockerfile
+    assert "bf12ug.bf12ug_abi_version() == 6" in dockerfile
     assert "/workspace/probe_sm121_wave4.py" in dockerfile
 
     for credit in (
@@ -885,10 +885,10 @@ def test_wave4_023_version_recipe_attribution_and_probe_selftest(tmp_path: Path)
         capture_output=True,
         text=True,
     )
-    assert "offline 0.3.0 self-test OK" in proc.stdout
+    assert "offline 0.3.1 self-test OK" in proc.stdout
     doc = json.loads(out_json.read_text(encoding="utf-8"))
     assert doc["ok"] is True
-    assert doc["version"] == "0.3.0"
+    assert doc["version"] == "0.3.1"
     assert doc["bf12_gemv_m1_16_abi3_host_zero_ulp"] is True
     assert doc["bf12_aot_gemv_default_enabled"] is True
     assert doc["bf12_aot_gemv_l2_prefetch_routing"] is True

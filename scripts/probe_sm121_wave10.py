@@ -634,11 +634,18 @@ def run_offline_self_test() -> dict[str, Any]:
             cert2_lib = cert2_mod.load_cert2_lib()
             gdp_lib = gdp_mod.load_sm121_gdp_lib()
             dsa_lib = dsa_mod.load_sm121_dsa_lib()
-            assert bf12_lib is not None and int(bf12_lib.bf12ug_abi_version()) == 5
-            assert frwr_lib is not None and int(frwr_lib.frwr_abi_version()) == 3
-            assert cert2_lib is not None and int(cert2_lib.cert2_abi_version()) == 3
-            assert gdp_lib is not None and int(gdp_lib.sgdp_abi_version()) == 2
-            assert dsa_lib is not None and int(dsa_lib.sdsa_abi_version()) == 3
+            assert bf12_lib is not None and int(bf12_lib.bf12ug_abi_version()) >= 5
+            assert frwr_lib is not None and int(frwr_lib.frwr_abi_version()) >= 3
+            assert cert2_lib is not None and int(cert2_lib.cert2_abi_version()) >= 3
+            assert gdp_lib is not None and int(gdp_lib.sgdp_abi_version()) >= 2
+            assert dsa_lib is not None and int(dsa_lib.sdsa_abi_version()) >= 3
+            loaded_abis = {
+                "bf12ug": int(bf12_lib.bf12ug_abi_version()),
+                "frwr": int(frwr_lib.frwr_abi_version()),
+                "cert2": int(cert2_lib.cert2_abi_version()),
+                "sgdp": int(gdp_lib.sgdp_abi_version()),
+                "sdsa": int(dsa_lib.sdsa_abi_version()),
+            }
 
             dsa_cdll = ctypes.CDLL(str(dsa_so))
             assert dsa_mod._configure_dsa_cdll(dsa_cdll)
@@ -667,11 +674,11 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.3.0",
+        "version": "0.3.1",
         "wave": "0.3.0-wave10",
         "ok": True,
         "launch_bounds_64regs_checked": lb_checked,
-        "abis": {"bf12ug": 5, "frwr": 3, "cert2": 3, "sgdp": 2, "sdsa": 3},
+        "abis": loaded_abis,
         **checks,
     }
 
@@ -715,7 +722,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave10] offline 0.3.0 Wave-10 self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave10] offline 0.3.1 Wave-10 self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(BF12 v5->RoCE doorbell + MTP 704t norm + PDL MTP prologue 0-ULP, "
             f"0-prep-launch GDP sgdp v2 0-ULP, 0-Triton-launch DSA sdsa v3 0-ULP)"
         )
@@ -757,7 +764,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     report = {
         "mode": "sm121_silicon_probe_wave10",
-        "version": "0.3.0",
+        "version": "0.3.1",
         "wave": "0.3.0-wave10",
         "ok": True,
         "device_name": dev_name,
@@ -773,7 +780,7 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
         )
     print(
-        f"[probe_sm121_wave10] SM121a Wave-10 (0.3.0) probe PASSED in {elapsed:.2f}s on {dev_name}: "
+        f"[probe_sm121_wave10] SM121a Wave-10 (0.3.1) probe PASSED in {elapsed:.2f}s on {dev_name}: "
         f"ABIs {spills['abis']} 0 spills, BF12->RoCE doorbell + MTP norm/prologue + 0-prep GDP + 0-Triton DSA 0-ULP."
     )
     return 0

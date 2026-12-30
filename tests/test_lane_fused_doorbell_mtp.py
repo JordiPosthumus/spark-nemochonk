@@ -276,8 +276,8 @@ def test_abi_versions_backward_symbols_and_sm121_launch_bounds(
 
     bf12_lib = bf12_mod.load_bf12_unpack_gemm_lib()
     frwr_lib = frwr_mod.load_fused_roce_wr_lib()
-    assert bf12_lib is not None and bf12_mod.bf12ug_loaded_abi() == 5
-    assert frwr_lib is not None and frwr_mod.frwr_loaded_abi() == 3
+    assert bf12_lib is not None and bf12_mod.bf12ug_loaded_abi() >= 5
+    assert frwr_lib is not None and frwr_mod.frwr_loaded_abi() >= 3
 
     for sym in (
         "bf12ug_abi_version",

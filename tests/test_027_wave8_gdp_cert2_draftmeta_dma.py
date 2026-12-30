@@ -980,12 +980,12 @@ def test_wave8_target4_direct_pread_neon_bf16_expand_and_pipelined_cuda_events(
 def test_wave8_standing_invariants_dockerfile_and_probe_selftest(
     tmp_path: Path,
 ) -> None:
-    assert spark_nemochonk.__version__ == "0.3.0"
+    assert spark_nemochonk.__version__ == "0.3.1"
     cluster_doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
-    assert cluster_doc["container"]["image"] == "spark-nemochonk:0.3.0"
+    assert cluster_doc["container"]["image"] == "spark-nemochonk:0.3.1"
     assert (
         cluster_doc["container"]["expected_labels"]["local.spark-nemochonk.spark_nemochonk.version"]
-        == "0.3.0"
+        == "0.3.1"
     )
     env = cluster_doc["environment"]
     assert list(env.keys()) == sorted(env.keys())
@@ -998,7 +998,7 @@ def test_wave8_standing_invariants_dockerfile_and_probe_selftest(
     assert serve_args[mm_idx + 1] == "{}"
 
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
-    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.0" in dockerfile
+    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.1" in dockerfile
     for wave_i in range(1, 9):
         assert f"COPY scripts/probe_sm121_wave{wave_i}.py /workspace/probe_sm121_wave{wave_i}.py" in dockerfile
         assert f"/opt/spark-nemochonk/probe_sm121_wave{wave_i}.py" in dockerfile
@@ -1026,6 +1026,6 @@ def test_wave8_standing_invariants_dockerfile_and_probe_selftest(
     assert "Wave-8 (candidate-9) self-test OK" in proc.stdout
     doc = json.loads(json_out.read_text(encoding="utf-8"))
     assert doc["ok"] is True
-    assert doc["version"] == "0.3.0"
+    assert doc["version"] == "0.3.1"
     assert doc["wave"] == "0.2.7-wave8"
     assert doc["sm121_gdp_sfu_reduction_pct"] >= 99.8

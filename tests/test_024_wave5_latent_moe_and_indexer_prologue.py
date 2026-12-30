@@ -658,12 +658,26 @@ def test_sm121_indexer_prologue_and_q_quant_scale_0ulp_m1_64_and_batch_invarianc
         assert torch.equal(qq64_f32w[0].view(torch.uint8), qq64[0].view(torch.uint8))
         assert torch.equal(qq64_f32w[1].view(torch.uint32), qq64[1].view(torch.uint32))
 
-        # `M = 65` returns `None`:
+        # Wave-12B (`sdsa ABI v4`) lifted `INDEXER_Q_QUANT_MAX_M` from `64` to `65,535` so `M = 65` succeeds,
+        # while `M > INDEXER_Q_QUANT_MAX_M` (`65,536`) or `M > topk_buf.shape[0]` (`67 > 66`) returns `None`:
         q65 = torch.cat([q64, q64[:1]], dim=0)
         w65 = torch.cat([w64, w64[:1]], dim=0)
         assert (
             dsa_mod.try_sm121_indexer_q_quant_scale_clear(
                 q65, w65, n_pad, weights_scale, amax_floor, topk_buf, allow_cpu=True
+            )
+            is not None
+        )
+        over_max_m = int(getattr(dsa_mod, "INDEXER_Q_QUANT_MAX_M", 65535)) + 1
+        assert (
+            dsa_mod.try_sm121_indexer_q_quant_scale_clear(
+                q64[:1].expand(over_max_m, -1, -1),
+                w64[:1].expand(over_max_m, -1),
+                n_pad,
+                weights_scale,
+                amax_floor,
+                None,
+                allow_cpu=True,
             )
             is None
         )
@@ -1000,14 +1014,14 @@ def test_cudacc_clang_werror_and_sm121_ld_global_cs_ptx_across_all_wave5_kernels
 
 
 def test_wave5_024_version_aba_recipe_attribution_and_probe_selftest(tmp_path: Path) -> None:
-    """Verify `0.3.0` version, Ring-1 A-B-A config tuning, Dockerfile Stage 5 ABIs, plugin, and `probe_sm121_wave5.py --self-test`."""
-    assert spark_nemochonk.__version__ == "0.3.0"
+    """Verify `0.3.1` version, Ring-1 A-B-A config tuning, Dockerfile Stage 5 ABIs, plugin, and `probe_sm121_wave5.py --self-test`."""
+    assert spark_nemochonk.__version__ == "0.3.1"
 
     cluster_doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
-    assert cluster_doc["container"]["image"] == "spark-nemochonk:0.3.0"
+    assert cluster_doc["container"]["image"] == "spark-nemochonk:0.3.1"
     assert (
         cluster_doc["container"]["expected_labels"]["local.spark-nemochonk.spark_nemochonk.version"]
-        == "0.3.0"
+        == "0.3.1"
     )
     env = cluster_doc["environment"]
     assert env["VLLM_HUMMING_BATCH_INVARIANT"] == "1"
@@ -1024,8 +1038,8 @@ def test_wave5_024_version_aba_recipe_attribution_and_probe_selftest(tmp_path: P
     assert serve_args[serve_args.index("--limit-mm-per-prompt") + 1] == "{}"
 
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
-    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.0" in dockerfile
-    assert "bf12ug.bf12ug_abi_version() == 5" in dockerfile
+    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.1" in dockerfile
+    assert "bf12ug.bf12ug_abi_version() == 6" in dockerfile
     assert "dsa.sm121_dsa_abi_version() == 2" in dockerfile
     assert "/workspace/probe_sm121_wave5.py" in dockerfile
     assert "/opt/spark-nemochonk/probe_sm121_wave5.py" in dockerfile
@@ -1053,10 +1067,10 @@ def test_wave5_024_version_aba_recipe_attribution_and_probe_selftest(tmp_path: P
         capture_output=True,
         text=True,
     )
-    assert "offline 0.3.0 self-test OK" in proc.stdout
+    assert "offline 0.3.1 self-test OK" in proc.stdout
     doc = json.loads(out_json.read_text(encoding="utf-8"))
     assert doc["ok"] is True
-    assert doc["version"] == "0.3.0"
+    assert doc["version"] == "0.3.1"
     assert doc["bf12_gemv_v4_fused_latent_moe_up_zero_ulp"] is True
     assert doc["bf12_gemv_v4_byte_range_l2_prefetch"] is True
     assert doc["sm121_indexer_prologue_v2_zero_ulp"] is True

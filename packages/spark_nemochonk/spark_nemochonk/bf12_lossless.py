@@ -2026,7 +2026,11 @@ def apply_bf12_colskip_w2(
         return torch.empty((*orig_prefix, n), dtype=torch.bfloat16, device=x_in.device)
 
     lib = load_bf12_unpack_gemm_lib()
-    capturing = bool(x_in.is_cuda and torch.cuda.is_current_stream_capturing())
+    capturing = bool(
+        x_in.is_cuda
+        and torch.cuda.is_available()
+        and torch.cuda.is_current_stream_capturing()
+    )
     use_zeroskip = lib is not None and (
         m <= bf12_w2_zeroskip_max_m()
         or capturing
@@ -4296,15 +4300,17 @@ def install_fused_clamped_relu2_w1_hook(root: Any = None) -> bool:
 
 
 def install_bf12_trunk_hooks(root: Any, *, parent_for_lm_head: Any = None) -> int:
-    """Attach `_BF12QuantMethodProxy`, SM121 DSA/Indexer/GDP hooks, fused LatentMoE up-proj, fused ClampedReLU2 w1, MTP prologue/RoCE norm, and SM121 L2 prefetch windows under `root`."""
+    """Attach `_BF12QuantMethodProxy`, SM121 DSA/Indexer/GDP/MoE-Router hooks, fused LatentMoE up-proj, fused ClampedReLU2 w1, MTP prologue/RoCE norm, and SM121 L2 prefetch windows under `root`."""
     from .fused_roce_wideresidual import install_mtp_fused_roce_norm_hook
     from .l2_prefetch import install_model_l2_prefetch_hooks
+    from .moe_router import install_sm121_moe_router_hook
     from .sm121_dsa import install_sm121_dsa_hooks
     from .sm121_gdp import install_sm121_gdp_hook
     from .tp_padding import install_mtp_fused_prologue_hook
 
     install_sm121_dsa_hooks(root=root)
     install_sm121_gdp_hook(root=root)
+    install_sm121_moe_router_hook(root=root)
     install_fused_latent_moe_up_hook(root=root)
     install_fused_clamped_relu2_w1_hook(root=root)
     install_model_l2_prefetch_hooks(root, parent_for_lm_head=parent_for_lm_head)

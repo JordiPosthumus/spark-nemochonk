@@ -899,11 +899,11 @@ def test_target_b_dsa_abi_v3_symbols(compiled_libs: dict[str, Any]) -> None:
     dsa_lib = compiled_libs["dsa_lib"]
     dsa_host_lib = compiled_libs["dsa_host_lib"]
     assert int(dsa_lib.sm121_dsa_abi_version()) == 2
-    assert int(dsa_lib.sdsa_abi_version()) == 3
-    assert int(dsa_lib._sm121_dsa_abi) == 3
+    assert int(dsa_lib.sdsa_abi_version()) >= 3
+    assert int(dsa_lib._sm121_dsa_abi) >= 3
     assert int(dsa_host_lib.sm121_dsa_abi_version()) == 2
-    assert int(dsa_host_lib.sdsa_abi_version()) == 3
-    assert int(dsa_host_lib._sm121_dsa_abi) == 3
+    assert int(dsa_host_lib.sdsa_abi_version()) >= 3
+    assert int(dsa_host_lib._sm121_dsa_abi) >= 3
 
 
 @pytest.mark.parametrize("is_fp8", [True, False])

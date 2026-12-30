@@ -544,7 +544,7 @@ BF12UG_HD uint32_t ld_stream_u32(const void* ptr) {
         : "=r"(v)
         : "l"(ptr));
     return v;
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) && (defined(__NVCC__) || defined(__CUDACC_VER_MAJOR__))
     return __ldg(static_cast<const uint32_t*>(ptr));
 #else
     uint32_t v = 0;
@@ -560,7 +560,7 @@ BF12UG_HD uint4 ld_stream_u4(const void* ptr) {
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
         : "l"(ptr));
     return v;
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) && (defined(__NVCC__) || defined(__CUDACC_VER_MAJOR__))
     return __ldg(static_cast<const uint4*>(ptr));
 #else
     uint4 v{};
@@ -577,7 +577,7 @@ BF12UG_HD uint32_t ld_bf12_u32(const void* ptr, int stream_l2_evict) {
         : "=r"(v)
         : "l"(ptr));
     return v;
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) && (defined(__NVCC__) || defined(__CUDACC_VER_MAJOR__))
     (void)stream_l2_evict;
     return __ldg(static_cast<const uint32_t*>(ptr));
 #else
@@ -595,7 +595,7 @@ BF12UG_HD uint32_t ld_bf12_u32(const void* ptr, int stream_l2_evict) {
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
         : "l"(ptr));
     return v;
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) && (defined(__NVCC__) || defined(__CUDACC_VER_MAJOR__))
     return __ldg(static_cast<const uint4*>(ptr));
 #else
     uint4 v{};
