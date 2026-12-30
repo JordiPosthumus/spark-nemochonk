@@ -1760,13 +1760,13 @@ def register_mtp_prologue_model(mtp_model: Any) -> int:
 
 
 def _apply_registered_mtp_prologue_impl(
-    input_ids: Any,
-    positions: Any,
-    hidden_states: Any,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
     model_id: int,
     shard_size: int,
     mask_bos_pos0: int,
-) -> Any:
+) -> torch.Tensor:
     del shard_size
     ref = _REGISTERED_MTP_MODELS.get(int(model_id))
     mod = ref() if ref is not None else None
@@ -1807,13 +1807,13 @@ def _apply_registered_mtp_prologue_impl(
 
 
 def _apply_registered_mtp_prologue_fake(
-    input_ids: Any,
-    positions: Any,
-    hidden_states: Any,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
     model_id: int,
     shard_size: int,
     mask_bos_pos0: int,
-) -> Any:
+) -> torch.Tensor:
     del input_ids, positions, model_id, mask_bos_pos0
     return hidden_states.new_empty((*hidden_states.shape[:-1], int(shard_size)))
 
