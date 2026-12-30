@@ -1117,9 +1117,32 @@ def install_sm121_gdp_hook(root: Any = None) -> bool:
             if normed.data_ptr() != output.data_ptr():
                 output.copy_(normed)
 
+        # `eager_break_during_capture` returns a wrapper whose `__globals__`
+        # belong to vLLM, so PyTorch's lazy annotation resolution cannot see
+        # this module's `LayerNameType`. Register a plainly-defined typed
+        # shim in this module and delegate to the decorated kernel.
+        def _gdp_attention_and_norm_vllm_op(
+            mixed_qkv: torch.Tensor,
+            gate: torch.Tensor,
+            decay: torch.Tensor,
+            beta: torch.Tensor,
+            hidden_states: torch.Tensor,
+            output: torch.Tensor,
+            layer_name: LayerNameType,
+        ) -> None:
+            mistral_large5_gdp_attention_and_norm(
+                mixed_qkv,
+                gate,
+                decay,
+                beta,
+                hidden_states,
+                output,
+                layer_name,
+            )
+
         direct_register_custom_op(
             op_name="mistral_large5_gdp_attention_and_norm",
-            op_func=mistral_large5_gdp_attention_and_norm,
+            op_func=_gdp_attention_and_norm_vllm_op,
             mutates_args=["output"],
         )
         _CUSTOM_OP_REGISTERED = True
