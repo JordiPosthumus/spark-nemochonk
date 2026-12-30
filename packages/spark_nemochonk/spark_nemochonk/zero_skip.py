@@ -7,15 +7,17 @@ Attribution & Lineage:
   `christopherowen/spark-ds41f` (Apache-2.0).
 - Hooks `vllm.model_executor.layers.fused_moe.b12x` and `b12x.moe` (`local-inference-lab/b12x`,
   Luke Alonso, Apache-2.0) to execute `csrc/zero_skip.cu` (`libzskip.so`):
-  * `M <= VLLM_NEMOCHONK_ZERO_SKIP_ROWS` (default `48`): SIMT shared-row `w1` +
-    column-major `w2` zero-skipping (`~77%` zero columns skipped at `M=1`);
-  * `M > 48` (`VLLM_NEMOCHONK_ZERO_SKIP_TC_FC2=1`, default `1`, when all expert
+  * `M <= VLLM_NEMOCHONK_ZERO_SKIP_ROWS` (default `16`): SIMT shared-row `w1` (`12 KiB`
+    BF16x8 SMEM) + single-CTA `P_GRID=1` zero-atomic column-major `w2` zero-skipping
+    (`~77%` zero columns skipped at `M=1`);
+  * `M > 16` (`VLLM_NEMOCHONK_ZERO_SKIP_TC_FC2=1`, default `1`, when all expert
     UE8M0 scales lie in `2..252`): AoT SM121 `0-ULP` BF16 Tensor-Core grouped-MoE
-    (`zs_moe_tc`, `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`) reading `w1`
-    and column-major `W` + `S` directly once per expert tile with 32-col / 16-col
-    zero-group skipping — eliminating `63.0 GiB/chunk` (`TP=1`) / `34.56 GiB/chunk`
-    (`TP=3`) `zs_tile` re-tiling and freeing `+0.94..1.69 GiB/rank` of `tile_arena` UMA,
-    with automatic `zs_tile` fallback if any scale `< 2` (or `> 252`) or
+    (`zs_moe_tc`, `BM=16/64` 2-stage `L2::evict_first` 1D TMA `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`
+    with exact pigeonhole `max_tiles`) reading `w1` and column-major `W` + `S` directly
+    once per expert tile across `M = 17..48` (`sampled_c8` `M=24`, `sampled_c16` `M=48`)
+    and prefill with 32-col / 16-col zero-group skipping — eliminating `63.0 GiB/chunk`
+    (`TP=1`) / `34.56 GiB/chunk` (`TP=3`) `zs_tile` re-tiling and freeing `+0.94..1.69 GiB/rank`
+    of `tile_arena` UMA, with automatic `zs_tile` fallback if any scale `< 2` (or `> 252`) or
     `VLLM_NEMOCHONK_ZERO_SKIP_TC_FC2=0`.
 """
 
@@ -48,7 +50,7 @@ _INSTALLED = False
 def zero_skip_max_rows() -> int:
     raw = os.environ.get(
         "VLLM_NEMOCHONK_ZERO_SKIP_ROWS",
-        os.environ.get("VLLM_ML5_ZERO_SKIP_ROWS", "48"),
+        os.environ.get("VLLM_ML5_ZERO_SKIP_ROWS", "16"),
     )
     return int(raw)
 
@@ -105,6 +107,10 @@ def maybe_install_multi_tp_zero_skip() -> bool:
         abi = int(lib.zs_abi_version())
         if abi not in (2, 3):
             raise RuntimeError(f"libzskip.so ABI mismatch in {lib_path}: expected 2 or 3, got {abi}")
+    p1_feat = 0
+    if hasattr(lib, "zs_p1_feature_version"):
+        lib.zs_p1_feature_version.restype, lib.zs_p1_feature_version.argtypes = num, []
+        p1_feat = int(lib.zs_p1_feature_version())
     lib.zs_supported_n.restype, lib.zs_supported_n.argtypes = num, [num]
     lib.zs_bytes.restype, lib.zs_bytes.argtypes = ctypes.c_size_t, [num, num, num]
     lib.zs_slot_bytes.restype, lib.zs_slot_bytes.argtypes = ctypes.c_size_t, [num]
@@ -817,9 +823,10 @@ def maybe_install_multi_tp_zero_skip() -> bool:
 
     _INSTALLED = True
     logger.info(
-        "Spark NemoChonk multi-TP zero-skip installed in %d b12x module(s) (up to %d rows, tc_fc2=%s, sm121_tma=%s).",
+        "Spark NemoChonk multi-TP zero-skip installed in %d b12x module(s) (up to %d rows, p1_v=%d, tc_fc2=%s, sm121_tma=%s).",
         done,
         rows,
+        p1_feat,
         dynamic_hooked[0] and is_zero_skip_tc_fc2_enabled(),
         has_sm121_tma and is_sm121_tma_moe_tc_enabled(),
     )
