@@ -745,7 +745,12 @@ def _inspect_root_moe_dest(
         return (None, None)
     layer_mod = None
     if hasattr(layers, "keys"):
-        layer_mod = layers.get(str(block_idx))
+        key = str(block_idx)
+        if hasattr(layers, "get"):
+            layer_mod = layers.get(key)
+        elif key in layers:
+            # `torch.nn.ModuleDict` is keyed like a mapping but has no `.get()`.
+            layer_mod = layers[key]
     elif hasattr(layers, "__len__") and 0 <= block_idx < len(layers):
         layer_mod = layers[block_idx]
     mlp = getattr(layer_mod, "mlp", None) if layer_mod is not None else None
