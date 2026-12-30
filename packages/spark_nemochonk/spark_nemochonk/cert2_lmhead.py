@@ -110,6 +110,34 @@ def is_cert2_fused_pipeline_enabled() -> bool:
     return os.environ.get("VLLM_NEMOCHONK_CERT2_FUSED_PIPELINE", "1") == "1"
 
 
+def _cert2_env_flag(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def is_sm121_tma_cert2_enabled() -> bool:
+    return _cert2_env_flag("VLLM_NEMOCHONK_SM121_TMA", True) and _cert2_env_flag(
+        "VLLM_NEMOCHONK_SM121_TMA_CERT2", True
+    )
+
+
+def is_cert2_local_argmax_enabled() -> bool:
+    return _cert2_env_flag("VLLM_NEMOCHONK_CERT2_LOCAL_ARGMAX", True)
+
+
+def _alloc_16b_aligned(shape: tuple[int, ...], dtype: Any, device: Any) -> Any:
+    """Allocate a contiguous tensor whose `data_ptr()` is guaranteed 16-byte aligned for 1D TMA / `v4.f32`."""
+    t = torch.empty(shape, dtype=dtype, device=device)
+    if (int(t.data_ptr()) & 15) == 0:
+        return t
+    nbytes = int(t.numel()) * int(t.element_size())
+    raw = torch.empty((nbytes + 16,), dtype=torch.uint8, device=device)
+    off = (16 - (int(raw.data_ptr()) & 15)) & 15
+    return raw[off : off + nbytes].view(dtype).reshape(shape)
+
+
 def is_fused_mtp_multistep_graph_enabled() -> bool:
     return (
         is_mtp_shared_cert2_enabled()
@@ -155,17 +183,18 @@ _CERT2_LIB_LOADED = False
 
 
 def _configure_cert2_cdll(lib: ctypes.CDLL) -> int:
-    """Bind ABI v2 and (when `abi >= 3`) ABI v3 `ctypes` signatures on `lib`; return ABI version or `0`."""
+    """Bind ABI v2, v3 (`abi >= 3`), and v4 (`abi >= 4`) `ctypes` signatures on `lib`; return ABI version or `0`."""
     lib.cert2_abi_version.argtypes = []
     lib.cert2_abi_version.restype = ctypes.c_int
     abi = int(lib.cert2_abi_version())
-    if abi not in (2, 3):
+    if abi not in (2, 3, 4):
         return 0
 
     vp = ctypes.c_void_p
     ci = ctypes.c_int
     ci64 = ctypes.c_int64
     cu32 = ctypes.c_uint32
+    csz = ctypes.c_size_t
 
     lib.cert2_pack_weights.argtypes = [vp, ci, ci, vp, vp, vp, vp, vp]
     lib.cert2_pack_weights.restype = ci
@@ -262,7 +291,69 @@ def _configure_cert2_cdll(lib: ctypes.CDLL) -> int:
             ]
             lib.cert2_mtp_advance_step.restype = ci
 
+    if abi >= 4:
+        if hasattr(lib, "cert2_has_sm121_tma"):
+            lib.cert2_has_sm121_tma.argtypes = []
+            lib.cert2_has_sm121_tma.restype = ci
+
+        if hasattr(lib, "cert2_last_screen_used_tma"):
+            lib.cert2_last_screen_used_tma.argtypes = []
+            lib.cert2_last_screen_used_tma.restype = ci
+
+        if hasattr(lib, "cert2_screen_tma_smem_bytes"):
+            lib.cert2_screen_tma_smem_bytes.argtypes = [ci]
+            lib.cert2_screen_tma_smem_bytes.restype = csz
+
+        if hasattr(lib, "cert2_pack_weights_v4"):
+            lib.cert2_pack_weights_v4.argtypes = [
+                vp, ci, ci, vp, vp, vp, vp, vp, vp,
+            ]
+            lib.cert2_pack_weights_v4.restype = ci
+
+        if hasattr(lib, "cert2_pack_wmeta4_from_planar"):
+            lib.cert2_pack_wmeta4_from_planar.argtypes = [
+                vp, vp, vp, vp, ci, ci, vp,
+            ]
+            lib.cert2_pack_wmeta4_from_planar.restype = ci
+
+        if hasattr(lib, "cert2_quant_act_and_screen_v4"):
+            lib.cert2_quant_act_and_screen_v4.argtypes = [
+                vp, vp, vp, vp, vp, vp,
+                vp, vp, vp, vp, vp,
+                vp, vp, vp, vp, vp, vp,
+                vp, ci, vp, vp, vp, vp, ci,
+                vp, vp, vp,
+                ci, ci, ci, ci, ci, ci, ci, ci, vp,
+            ]
+            lib.cert2_quant_act_and_screen_v4.restype = ci
+
+        if hasattr(lib, "cert2_local_argmax_bf12_v4"):
+            lib.cert2_local_argmax_bf12_v4.argtypes = [
+                vp, vp, vp, ci, vp, ci,
+                vp, vp,
+                vp, vp, vp,
+                cu32, cu32, cu32, cu32,
+                vp,
+                ci, ci, ci, ci, ci, ci, ci, ci, vp,
+            ]
+            lib.cert2_local_argmax_bf12_v4.restype = ci
+
+        if hasattr(lib, "cert2_reduce_rank_argmax_v4"):
+            lib.cert2_reduce_rank_argmax_v4.argtypes = [
+                vp, vp, ci, vp, vp, ci, ci, ci, ci, vp,
+            ]
+            lib.cert2_reduce_rank_argmax_v4.restype = ci
+
     return abi
+
+
+def cert2_has_sm121_tma() -> bool:
+    lib = load_cert2_lib()
+    return bool(
+        lib is not None
+        and hasattr(lib, "cert2_has_sm121_tma")
+        and int(lib.cert2_has_sm121_tma()) != 0
+    )
 
 
 def set_cert2_lib_for_testing(lib: ctypes.CDLL | None) -> ctypes.CDLL | None:
@@ -310,6 +401,8 @@ class Cert2PackedHead:
     n: int
     k: int
     g: int
+    # ABI v4 16B-aligned interleaved `float4 wmeta4[N, G, 4]` (`{s_w, rw_err, rw_hat_norm, 0.0f}`):
+    wmeta4: Any = None
     # Lazily grown device workspace for M <= cert2_max_rows():
     ws_m_cap: int = 0
     ws_s_cap: int = 0
@@ -317,6 +410,7 @@ class Cert2PackedHead:
     s_x: Any = None
     norm_x: Any = None
     norm_err_x: Any = None
+    xmeta4: Any = None
     ub_buf: Any = None
     local_lb_max: Any = None
     row_mode_buf: Any = None
@@ -334,6 +428,14 @@ class Cert2PackedHead:
     greedy_minp_gpu: Any = None
     cta_lb_buf: Any = None
     cta_arrival_cnt: Any = None
+    # ABI v4 unbounded-shard greedy (`T = 0`) local-argmax workspace (`[64, N_padded]`, `P(overflow) === 0`):
+    greedy_ws_m_cap: int = 0
+    greedy_ws_tp_cap: int = 0
+    greedy_survivor_rows: Any = None
+    greedy_survivor_counts: Any = None
+    local_argmax_pkt: Any = None
+    gathered_local_argmax_buf: Any = None
+    gathered_lb_buf: Any = None
     # Double-buffered persistent `[max_m, org_vocab_size]` FP32 `-inf` logits pool
     # (`-235 MB/step` DRAM RW at `c=16` via `cert2_reset_survivors` `<= 12 KiB` reset):
     logits_pool_m_cap: int = 0
@@ -349,12 +451,99 @@ class Cert2PackedHead:
     logits_slot_stream_id: Any = None
     logits_slot_event: Any = None
 
+    def ensure_wmeta4(
+        self,
+        device: Any,
+        *,
+        lib: Any = None,
+        stream_ptr: int = 0,
+    ) -> Any:
+        """Return 16B-aligned `[N, G, 4]` `float32` `wmeta4`, materializing lazily if constructed via legacy v2/v3."""
+        if (
+            self.wmeta4 is not None
+            and self.wmeta4.device == device
+            and tuple(self.wmeta4.shape) == (self.n, self.g, 4)
+            and (int(self.wmeta4.data_ptr()) & 15) == 0
+        ):
+            return self.wmeta4
+        wm = _alloc_16b_aligned((self.n, self.g, 4), torch.float32, device)
+        if (
+            lib is not None
+            and hasattr(lib, "cert2_pack_wmeta4_from_planar")
+            and self.s_w is not None
+            and self.rw_err is not None
+            and self.rw_hat_norm is not None
+        ):
+            err = int(
+                lib.cert2_pack_wmeta4_from_planar(
+                    ctypes.c_void_p(self.s_w.data_ptr()),
+                    ctypes.c_void_p(self.rw_err.data_ptr()),
+                    ctypes.c_void_p(self.rw_hat_norm.data_ptr()),
+                    ctypes.c_void_p(wm.data_ptr()),
+                    int(self.n),
+                    int(self.g),
+                    ctypes.c_void_p(stream_ptr),
+                )
+            )
+            if err != 0:
+                raise RuntimeError(
+                    f"cert2_pack_wmeta4_from_planar failed with CUDA error {err}"
+                )
+        else:
+            wm[..., 0].copy_(self.s_w)
+            wm[..., 1].copy_(self.rw_err)
+            wm[..., 2].copy_(self.rw_hat_norm)
+            wm[..., 3].zero_()
+        self.wmeta4 = wm
+        return wm
+
+    def ensure_greedy_local_argmax_workspace(
+        self,
+        m: int,
+        tp_size: int,
+        device: Any,
+    ) -> None:
+        """Pre-allocate `[64, N_padded]` unbounded survivor buffer (`7.47 MiB`, `P(overflow) === 0`) + `M * 8 B` packet."""
+        need_m = max(int(m), self.greedy_ws_m_cap, cert2_max_rows(), 64)
+        need_tp = max(int(tp_size), self.greedy_ws_tp_cap, 1)
+        if (
+            self.greedy_survivor_rows is not None
+            and self.greedy_survivor_rows.device == device
+            and self.greedy_ws_m_cap >= int(m)
+            and int(self.greedy_survivor_rows.shape[1]) >= self.n
+            and self.greedy_survivor_counts is not None
+            and self.local_argmax_pkt is not None
+            and self.gathered_local_argmax_buf is not None
+            and self.gathered_lb_buf is not None
+            and self.greedy_ws_tp_cap >= int(tp_size)
+        ):
+            return
+        self.greedy_survivor_rows = torch.empty(
+            (need_m, self.n), dtype=torch.int32, device=device
+        )
+        self.greedy_survivor_counts = torch.zeros(
+            (need_m,), dtype=torch.int32, device=device
+        )
+        self.local_argmax_pkt = torch.empty(
+            (1, need_m), dtype=torch.int64, device=device
+        )
+        self.gathered_local_argmax_buf = torch.empty(
+            (need_tp, need_m), dtype=torch.int64, device=device
+        )
+        self.gathered_lb_buf = torch.empty(
+            (need_tp, need_m), dtype=torch.float32, device=device
+        )
+        self.greedy_ws_m_cap = need_m
+        self.greedy_ws_tp_cap = need_tp
+
     def ensure_workspace(self, m: int, s_cap: int, device: Any) -> None:
         need_m = max(int(m), self.ws_m_cap)
         need_s = max(int(s_cap), self.ws_s_cap)
         pkt_words = 1 + m + m * s_cap
         if (
             self.q_x is not None
+            and self.xmeta4 is not None
+            and self.q_x.device == device
             and self.ws_m_cap >= m
             and self.ws_s_cap >= s_cap
             and self.row_mode_buf is not None
@@ -370,10 +559,11 @@ class Cert2PackedHead:
             return
         cap = max(need_m, 64 if need_m > 16 else 16)
         is_cuda_dev = getattr(device, "type", "") == "cuda"
-        self.q_x = torch.empty((cap, self.k), dtype=torch.int8, device=device)
+        self.q_x = _alloc_16b_aligned((cap, self.k), torch.int8, device)
         self.s_x = torch.empty((cap, self.g), dtype=torch.float32, device=device)
         self.norm_x = torch.empty((cap, self.g), dtype=torch.float32, device=device)
         self.norm_err_x = torch.empty((cap, self.g), dtype=torch.float32, device=device)
+        self.xmeta4 = _alloc_16b_aligned((cap, self.g, 4), torch.float32, device)
         self.ub_buf = torch.empty((cap, self.n), dtype=torch.float32, device=device)
         self.local_lb_max = torch.empty((cap,), dtype=torch.float32, device=device)
         self.row_mode_buf = torch.zeros((cap,), dtype=torch.int32, device=device)
@@ -691,22 +881,42 @@ def pack_cert2_head_cuda(weight_bf16: Any) -> Cert2PackedHead | None:
     g = k // GROUP_K
     dev = weight_bf16.device
     w_c = weight_bf16.detach().contiguous()
-    q_w = torch.empty((n, k), dtype=torch.int8, device=dev)
+    q_w = _alloc_16b_aligned((n, k), torch.int8, dev)
     s_w = torch.empty((n, g), dtype=torch.float32, device=dev)
     rw_err = torch.empty((n, g), dtype=torch.float32, device=dev)
     rw_hat_norm = torch.empty((n, g), dtype=torch.float32, device=dev)
+    wmeta4 = _alloc_16b_aligned((n, g, 4), torch.float32, dev)
 
-    st = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
-    err = lib.cert2_pack_weights(
-        ctypes.c_void_p(w_c.data_ptr()),
-        n,
-        k,
-        ctypes.c_void_p(q_w.data_ptr()),
-        ctypes.c_void_p(s_w.data_ptr()),
-        ctypes.c_void_p(rw_err.data_ptr()),
-        ctypes.c_void_p(rw_hat_norm.data_ptr()),
-        st,
-    )
+    st_id = int(torch.cuda.current_stream(dev).cuda_stream)
+    st = ctypes.c_void_p(st_id)
+    if hasattr(lib, "cert2_pack_weights_v4"):
+        err = lib.cert2_pack_weights_v4(
+            ctypes.c_void_p(w_c.data_ptr()),
+            n,
+            k,
+            ctypes.c_void_p(q_w.data_ptr()),
+            ctypes.c_void_p(s_w.data_ptr()),
+            ctypes.c_void_p(rw_err.data_ptr()),
+            ctypes.c_void_p(rw_hat_norm.data_ptr()),
+            ctypes.c_void_p(wmeta4.data_ptr()),
+            st,
+        )
+    else:
+        err = lib.cert2_pack_weights(
+            ctypes.c_void_p(w_c.data_ptr()),
+            n,
+            k,
+            ctypes.c_void_p(q_w.data_ptr()),
+            ctypes.c_void_p(s_w.data_ptr()),
+            ctypes.c_void_p(rw_err.data_ptr()),
+            ctypes.c_void_p(rw_hat_norm.data_ptr()),
+            st,
+        )
+        if err == 0:
+            wmeta4[..., 0].copy_(s_w)
+            wmeta4[..., 1].copy_(rw_err)
+            wmeta4[..., 2].copy_(rw_hat_norm)
+            wmeta4[..., 3].zero_()
     if err != 0:
         logger.warning("cert2_pack_weights failed with CUDA error %d; disabling CERT=2.", err)
         return None
@@ -718,6 +928,7 @@ def pack_cert2_head_cuda(weight_bf16: Any) -> Cert2PackedHead | None:
         n=n,
         k=k,
         g=g,
+        wmeta4=wmeta4,
     )
 
 
@@ -863,49 +1074,100 @@ def try_cert2_screened_get_logits(
                 pos_c = ctx.pos_gpu[:m].to(torch.int64).contiguous()
             pos_is_i32 = int(pos_c.dtype == torch.int32)
 
-        err = lib.cert2_quant_act_and_screen_v3(
-            ctypes.c_void_p(flat_c.data_ptr()),
-            ctypes.c_void_p(cert2_w.q_w.data_ptr()),
-            ctypes.c_void_p(cert2_w.s_w.data_ptr()),
-            ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
-            ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
-            ctypes.c_void_p(cert2_w.q_x.data_ptr()),
-            ctypes.c_void_p(cert2_w.s_x.data_ptr()),
-            ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
-            ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
-            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
-            ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
-            ctypes.c_void_p(cert2_w.cta_lb_buf.data_ptr()),
-            ctypes.c_void_p(cert2_w.cta_arrival_cnt.data_ptr()),
-            ctypes.c_void_p(local_pkt.data_ptr()),
-            ctypes.c_void_p(exp_idx_c.data_ptr()),
-            idx_is_i32,
-            ctypes.c_void_p(ctx.temperature_gpu.data_ptr()),
-            ctypes.c_void_p(ctx.min_p_gpu.data_ptr()),
-            ctypes.c_void_p(ctx.seeds_gpu.data_ptr())
-            if pos_c is not None
-            else ctypes.c_void_p(0),
-            ctypes.c_void_p(pos_c.data_ptr())
-            if pos_c is not None
-            else ctypes.c_void_p(0),
-            pos_is_i32,
-            ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
-            ctypes.c_void_p(cert2_w.row_temp_buf.data_ptr()),
-            ctypes.c_void_p(cert2_w.row_word_seed_buf.data_ptr()),
-            m,
-            cert2_w.n,
-            n_valid,
-            cert2_w.k,
-            vocab_start,
-            max_num_reqs,
-            1 if ctx.is_draft else 0,
-            1,
-            st,
-        )
-        if err != 0:
-            raise RuntimeError(
-                f"cert2_quant_act_and_screen_v3 failed with CUDA error {err}"
+        if hasattr(lib, "cert2_quant_act_and_screen_v4"):
+            wmeta4 = cert2_w.ensure_wmeta4(
+                dev, lib=lib, stream_ptr=int(st.value or 0)
             )
+            err = lib.cert2_quant_act_and_screen_v4(
+                ctypes.c_void_p(flat_c.data_ptr()),
+                ctypes.c_void_p(cert2_w.q_w.data_ptr()),
+                ctypes.c_void_p(cert2_w.s_w.data_ptr()),
+                ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
+                ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
+                ctypes.c_void_p(wmeta4.data_ptr()),
+                ctypes.c_void_p(cert2_w.q_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.s_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.xmeta4.data_ptr()),
+                ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+                ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
+                ctypes.c_void_p(cert2_w.cta_lb_buf.data_ptr()),
+                ctypes.c_void_p(cert2_w.cta_arrival_cnt.data_ptr()),
+                ctypes.c_void_p(local_pkt.data_ptr()),
+                ctypes.c_void_p(0),
+                ctypes.c_void_p(exp_idx_c.data_ptr()),
+                idx_is_i32,
+                ctypes.c_void_p(ctx.temperature_gpu.data_ptr()),
+                ctypes.c_void_p(ctx.min_p_gpu.data_ptr()),
+                ctypes.c_void_p(ctx.seeds_gpu.data_ptr())
+                if pos_c is not None
+                else ctypes.c_void_p(0),
+                ctypes.c_void_p(pos_c.data_ptr())
+                if pos_c is not None
+                else ctypes.c_void_p(0),
+                pos_is_i32,
+                ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
+                ctypes.c_void_p(cert2_w.row_temp_buf.data_ptr()),
+                ctypes.c_void_p(cert2_w.row_word_seed_buf.data_ptr()),
+                m,
+                cert2_w.n,
+                n_valid,
+                cert2_w.k,
+                vocab_start,
+                max_num_reqs,
+                1 if ctx.is_draft else 0,
+                1,
+                st,
+            )
+            if err != 0:
+                raise RuntimeError(
+                    f"cert2_quant_act_and_screen_v4 failed with CUDA error {err}"
+                )
+        else:
+            err = lib.cert2_quant_act_and_screen_v3(
+                ctypes.c_void_p(flat_c.data_ptr()),
+                ctypes.c_void_p(cert2_w.q_w.data_ptr()),
+                ctypes.c_void_p(cert2_w.s_w.data_ptr()),
+                ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
+                ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
+                ctypes.c_void_p(cert2_w.q_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.s_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
+                ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+                ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
+                ctypes.c_void_p(cert2_w.cta_lb_buf.data_ptr()),
+                ctypes.c_void_p(cert2_w.cta_arrival_cnt.data_ptr()),
+                ctypes.c_void_p(local_pkt.data_ptr()),
+                ctypes.c_void_p(exp_idx_c.data_ptr()),
+                idx_is_i32,
+                ctypes.c_void_p(ctx.temperature_gpu.data_ptr()),
+                ctypes.c_void_p(ctx.min_p_gpu.data_ptr()),
+                ctypes.c_void_p(ctx.seeds_gpu.data_ptr())
+                if pos_c is not None
+                else ctypes.c_void_p(0),
+                ctypes.c_void_p(pos_c.data_ptr())
+                if pos_c is not None
+                else ctypes.c_void_p(0),
+                pos_is_i32,
+                ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
+                ctypes.c_void_p(cert2_w.row_temp_buf.data_ptr()),
+                ctypes.c_void_p(cert2_w.row_word_seed_buf.data_ptr()),
+                m,
+                cert2_w.n,
+                n_valid,
+                cert2_w.k,
+                vocab_start,
+                max_num_reqs,
+                1 if ctx.is_draft else 0,
+                1,
+                st,
+            )
+            if err != 0:
+                raise RuntimeError(
+                    f"cert2_quant_act_and_screen_v3 failed with CUDA error {err}"
+                )
 
         local_lb = cert2_w.local_lb_max[:m]
         if tp_size > 1:
@@ -1200,8 +1462,6 @@ def try_cert2_get_top_tokens(
         or (not hidden_states.is_cuda and not allow_cpu_host)
     ):
         return None
-    if hidden_states.is_cuda and torch.cuda.is_current_stream_capturing():
-        return None
 
     flat = hidden_states.reshape(-1, hidden_states.shape[-1])
     m = int(flat.shape[0])
@@ -1214,33 +1474,38 @@ def try_cert2_get_top_tokens(
     if bf12_w is None or cert2_w is None or lib is None:
         return None
 
+    use_v4_local_argmax = (
+        is_cert2_local_argmax_enabled()
+        and is_cert2_fused_pipeline_enabled()
+        and hasattr(lib, "cert2_quant_act_and_screen_v4")
+        and hasattr(lib, "cert2_local_argmax_bf12_v4")
+        and hasattr(lib, "cert2_reduce_rank_argmax_v4")
+    )
+    is_capturing_cuda = bool(
+        hidden_states.is_cuda and torch.cuda.is_current_stream_capturing()
+    )
+    if is_capturing_cuda and not use_v4_local_argmax:
+        return None
+
     dev = flat.device
     flat_c = flat.contiguous()
     tp_size = int(getattr(lm_head, "tp_size", 1))
     all_gather_fn = getattr(lm_head, "_cert2_all_gather_fn", None)
     if tp_size > 1 and all_gather_fn is None:
         from vllm.distributed import tensor_model_parallel_all_gather as all_gather_fn
-    s_cap = cert2_effective_survivor_cap(m, tp_size)
-    cert2_w.ensure_workspace(m, s_cap, dev)
 
     org_vocab_size = int(logits_processor.org_vocab_size)
     shard_indices = getattr(lm_head, "shard_indices", None)
     vocab_start = int(getattr(shard_indices, "org_vocab_start_index", 0))
     n_valid = valid_vocab_rows_on_shard(lm_head, org_vocab_size, cert2_w.n)
     cur_stream = torch.cuda.current_stream(dev) if hidden_states.is_cuda else None
-    st = ctypes.c_void_p(cur_stream.cuda_stream if cur_stream is not None else 0)
+    st_id = int(cur_stream.cuda_stream) if cur_stream is not None else 0
+    st = ctypes.c_void_p(st_id)
 
     active_ctx = _ACTIVE_CERT2_CTX.get()
     is_draft = bool(active_ctx is not None and active_ctx.is_draft)
-    pkt_words = 1 + m + m * s_cap
-    local_pkt = cert2_w.packet_buf[:, :pkt_words]
     lut0, lut1, lut2, lut3 = bf12_w.lut_u32
 
-    use_v3_fused = (
-        is_cert2_fused_pipeline_enabled()
-        and hasattr(lib, "cert2_quant_act_and_screen_v3")
-        and hasattr(lib, "cert2_compact_and_eval_bf12_v3")
-    )
     idx_c = None
     idx_is_i32 = 0
     if (
@@ -1252,6 +1517,169 @@ def try_cert2_get_top_tokens(
     ):
         idx_c = active_ctx.expanded_idx_mapping[:m].contiguous()
         idx_is_i32 = int(idx_c.dtype == torch.int32)
+
+    # ABI v4 Zero-Overflow, Zero-Host-Sync, `TP * M * 8 B` (`96 B` at `TP=3, M=4`) AllGather fast path:
+    if use_v4_local_argmax:
+        cert2_w.ensure_workspace(m, 32, dev)
+        cert2_w.ensure_greedy_local_argmax_workspace(m, tp_size, dev)
+        wmeta4 = cert2_w.ensure_wmeta4(dev, lib=lib, stream_ptr=st_id)
+        rec = _ACTIVE_HOST_GRAPH_RECORDER.get()
+        is_recording = is_capturing_cuda or (rec is not None)
+
+        err = _record_or_run_c_call(
+            lib.cert2_quant_act_and_screen_v4,
+            ctypes.c_void_p(flat_c.data_ptr()),
+            ctypes.c_void_p(cert2_w.q_w.data_ptr()),
+            ctypes.c_void_p(cert2_w.s_w.data_ptr()),
+            ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
+            ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
+            ctypes.c_void_p(wmeta4.data_ptr()),
+            ctypes.c_void_p(cert2_w.q_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.s_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.xmeta4.data_ptr()),
+            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.local_lb_max.data_ptr()),
+            ctypes.c_void_p(cert2_w.cta_lb_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.cta_arrival_cnt.data_ptr()),
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(cert2_w.greedy_survivor_counts.data_ptr()),
+            ctypes.c_void_p(idx_c.data_ptr()) if idx_c is not None else ctypes.c_void_p(0),
+            idx_is_i32,
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            0,
+            ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.row_temp_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.row_word_seed_buf.data_ptr()),
+            m,
+            cert2_w.n,
+            n_valid,
+            cert2_w.k,
+            vocab_start,
+            1,
+            1 if is_draft else 0,
+            1,
+            st,
+        )
+        if err != 0:
+            raise RuntimeError(
+                f"cert2_quant_act_and_screen_v4 failed with CUDA error {err}"
+            )
+
+        local_lb = cert2_w.local_lb_max[:m]
+        if tp_size > 1:
+            if is_recording:
+                dst_lb = cert2_w.gathered_lb_buf[:tp_size, :m]
+
+                def _do_greedy_lb_gather(
+                    s_lb: Any = local_lb,
+                    d_lb: Any = dst_lb,
+                    ag: Any = all_gather_fn,
+                ) -> None:
+                    d_lb.copy_(ag(s_lb.unsqueeze(0), dim=0))
+
+                _do_greedy_lb_gather()
+                if rec is not None:
+                    rec.add_op(_do_greedy_lb_gather)
+                lb_in = dst_lb
+            else:
+                lb_in = all_gather_fn(local_lb.unsqueeze(0), dim=0).contiguous()
+            lb_tp = tp_size
+        else:
+            lb_in = local_lb
+            lb_tp = 1
+
+        local_am = cert2_w.local_argmax_pkt[:, :m]
+        err = _record_or_run_c_call(
+            lib.cert2_local_argmax_bf12_v4,
+            ctypes.c_void_p(flat_c.data_ptr()),
+            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+            ctypes.c_void_p(lb_in.data_ptr()),
+            lb_tp,
+            ctypes.c_void_p(idx_c.data_ptr()) if idx_c is not None else ctypes.c_void_p(0),
+            idx_is_i32,
+            ctypes.c_void_p(cert2_w.greedy_survivor_rows.data_ptr()),
+            ctypes.c_void_p(cert2_w.greedy_survivor_counts.data_ptr()),
+            ctypes.c_void_p(bf12_w.packed_dense.data_ptr()),
+            ctypes.c_void_p(bf12_w.csr_row_ptr.data_ptr()),
+            ctypes.c_void_p(bf12_w.csr_col_val.data_ptr()),
+            lut0,
+            lut1,
+            lut2,
+            lut3,
+            ctypes.c_void_p(local_am.data_ptr()),
+            m,
+            cert2_w.n,
+            n_valid,
+            cert2_w.k,
+            vocab_start,
+            cert2_w.n,
+            1 if is_draft else 0,
+            1,  # skip_count_init (zeroed in Stage A)
+            st,
+        )
+        if err != 0:
+            raise RuntimeError(
+                f"cert2_local_argmax_bf12_v4 failed with CUDA error {err}"
+            )
+
+        if tp_size > 1:
+            if is_recording:
+                dst_am = cert2_w.gathered_local_argmax_buf[:tp_size, :m]
+
+                def _do_greedy_am_gather(
+                    s_am: Any = local_am,
+                    d_am: Any = dst_am,
+                    ag: Any = all_gather_fn,
+                ) -> None:
+                    d_am.copy_(ag(s_am, dim=0))
+
+                _do_greedy_am_gather()
+                if rec is not None:
+                    rec.add_op(_do_greedy_am_gather)
+                gathered_am = dst_am
+            else:
+                gathered_am = all_gather_fn(local_am, dim=0).contiguous()
+        else:
+            gathered_am = local_am
+
+        err = _record_or_run_c_call(
+            lib.cert2_reduce_rank_argmax_v4,
+            ctypes.c_void_p(gathered_am.data_ptr()),
+            ctypes.c_void_p(idx_c.data_ptr()) if idx_c is not None else ctypes.c_void_p(0),
+            idx_is_i32,
+            ctypes.c_void_p(cert2_w.argmax_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.max_logit_buf.data_ptr()),
+            tp_size,
+            m,
+            org_vocab_size,
+            1 if is_draft else 0,
+            st,
+        )
+        if err != 0:
+            raise RuntimeError(
+                f"cert2_reduce_rank_argmax_v4 failed with CUDA error {err}"
+            )
+
+        out_ids = cert2_w.argmax_buf[:m]
+        if not is_recording:
+            out_ids = out_ids.clone()
+        return out_ids.reshape(*hidden_states.shape[:-1])
+
+    s_cap = cert2_effective_survivor_cap(m, tp_size)
+    cert2_w.ensure_workspace(m, s_cap, dev)
+    pkt_words = 1 + m + m * s_cap
+    local_pkt = cert2_w.packet_buf[:, :pkt_words]
+
+    use_v3_fused = (
+        is_cert2_fused_pipeline_enabled()
+        and hasattr(lib, "cert2_quant_act_and_screen_v3")
+        and hasattr(lib, "cert2_compact_and_eval_bf12_v3")
+    )
 
     if use_v3_fused:
         err = lib.cert2_quant_act_and_screen_v3(
@@ -1945,44 +2373,115 @@ def _emit_captured_cert2_draft_sample_step(
     lut0, lut1, lut2, lut3 = bf12_w.lut_u32
 
     use_inline = 1 if (b_pad <= 4 and is_cert2_fused_pipeline_enabled()) else 0
-    rc_a = _record_or_run_c_call(
-        lib.cert2_quant_act_and_screen_v3,
-        ctypes.c_void_p(sample_hs.data_ptr()),
-        ctypes.c_void_p(cert2_w.q_w.data_ptr()),
-        ctypes.c_void_p(cert2_w.s_w.data_ptr()),
-        ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
-        ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
-        ctypes.c_void_p(cert2_w.q_x.data_ptr()),
-        ctypes.c_void_p(cert2_w.s_x.data_ptr()),
-        ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
-        ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
-        ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
-        ctypes.c_void_p(local_lb.data_ptr()),
-        ctypes.c_void_p(cert2_w.cta_lb_buf.data_ptr()),
-        ctypes.c_void_p(cert2_w.cta_arrival_cnt.data_ptr()),
-        ctypes.c_void_p(local_pkt.data_ptr()),
-        ctypes.c_void_p(spec.idx_mapping.data_ptr()),
-        1,  # spec.idx_mapping is int32
-        ctypes.c_void_p(0),
-        ctypes.c_void_p(0),
-        ctypes.c_void_p(0),
-        ctypes.c_void_p(0),
-        0,
-        ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
-        ctypes.c_void_p(cert2_w.row_temp_buf.data_ptr()),
-        ctypes.c_void_p(cert2_w.row_word_seed_buf.data_ptr()),
-        b_pad,
-        cert2_w.n,
-        n_valid,
-        cert2_w.k,
-        vocab_start,
-        max_num_reqs,
-        1,  # is_draft
-        use_inline,
-        st,
+    has_v4_screen = hasattr(lib, "cert2_quant_act_and_screen_v4")
+    use_v4_draft_local_argmax = (
+        greedy_fast
+        and is_cert2_local_argmax_enabled()
+        and has_v4_screen
+        and hasattr(lib, "cert2_local_argmax_bf12_v4")
+        and hasattr(lib, "cert2_reduce_rank_argmax_v4")
+        and getattr(spec, "_nemochonk_step_local_argmax", None) is not None
+        and getattr(spec, "_nemochonk_step_survivor_counts", None) is not None
+        and (
+            tp_size <= 1
+            or bool(getattr(sample_hs, "is_cuda", False))
+            or os.environ.get("VLLM_NEMOCHONK_CERT2_GMEGA_LOCAL_ARGMAX", "").strip() == "1"
+        )
     )
-    if rc_a != 0:
-        raise RuntimeError(f"Captured cert2_quant_act_and_screen_v3 failed ({rc_a})")
+
+    if has_v4_screen:
+        wmeta4 = cert2_w.ensure_wmeta4(
+            sample_hs.device, lib=lib, stream_ptr=stream_ptr
+        )
+        step_counts = (
+            spec._nemochonk_step_survivor_counts[step_s][:b_pad]
+            if use_v4_draft_local_argmax
+            else None
+        )
+        rc_a = _record_or_run_c_call(
+            lib.cert2_quant_act_and_screen_v4,
+            ctypes.c_void_p(sample_hs.data_ptr()),
+            ctypes.c_void_p(cert2_w.q_w.data_ptr()),
+            ctypes.c_void_p(cert2_w.s_w.data_ptr()),
+            ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
+            ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
+            ctypes.c_void_p(wmeta4.data_ptr()),
+            ctypes.c_void_p(cert2_w.q_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.s_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.xmeta4.data_ptr()),
+            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+            ctypes.c_void_p(local_lb.data_ptr()),
+            ctypes.c_void_p(cert2_w.cta_lb_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.cta_arrival_cnt.data_ptr()),
+            ctypes.c_void_p(0)
+            if use_v4_draft_local_argmax
+            else ctypes.c_void_p(local_pkt.data_ptr()),
+            ctypes.c_void_p(step_counts.data_ptr())
+            if step_counts is not None
+            else ctypes.c_void_p(0),
+            ctypes.c_void_p(spec.idx_mapping.data_ptr()),
+            1,  # spec.idx_mapping is int32
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            0,
+            ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.row_temp_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.row_word_seed_buf.data_ptr()),
+            b_pad,
+            cert2_w.n,
+            n_valid,
+            cert2_w.k,
+            vocab_start,
+            max_num_reqs,
+            1,  # is_draft
+            use_inline,
+            st,
+        )
+        if rc_a != 0:
+            raise RuntimeError(f"Captured cert2_quant_act_and_screen_v4 failed ({rc_a})")
+    else:
+        rc_a = _record_or_run_c_call(
+            lib.cert2_quant_act_and_screen_v3,
+            ctypes.c_void_p(sample_hs.data_ptr()),
+            ctypes.c_void_p(cert2_w.q_w.data_ptr()),
+            ctypes.c_void_p(cert2_w.s_w.data_ptr()),
+            ctypes.c_void_p(cert2_w.rw_err.data_ptr()),
+            ctypes.c_void_p(cert2_w.rw_hat_norm.data_ptr()),
+            ctypes.c_void_p(cert2_w.q_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.s_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.norm_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.norm_err_x.data_ptr()),
+            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+            ctypes.c_void_p(local_lb.data_ptr()),
+            ctypes.c_void_p(cert2_w.cta_lb_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.cta_arrival_cnt.data_ptr()),
+            ctypes.c_void_p(local_pkt.data_ptr()),
+            ctypes.c_void_p(spec.idx_mapping.data_ptr()),
+            1,  # spec.idx_mapping is int32
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            0,
+            ctypes.c_void_p(cert2_w.row_mode_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.row_temp_buf.data_ptr()),
+            ctypes.c_void_p(cert2_w.row_word_seed_buf.data_ptr()),
+            b_pad,
+            cert2_w.n,
+            n_valid,
+            cert2_w.k,
+            vocab_start,
+            max_num_reqs,
+            1,  # is_draft
+            use_inline,
+            st,
+        )
+        if rc_a != 0:
+            raise RuntimeError(f"Captured cert2_quant_act_and_screen_v3 failed ({rc_a})")
 
     rec = _ACTIVE_HOST_GRAPH_RECORDER.get()
     if tp_size > 1:
@@ -2004,6 +2503,74 @@ def _emit_captured_cert2_draft_sample_step(
     else:
         lb_in = local_lb
         lb_tp = 1
+
+    if use_v4_draft_local_argmax:
+        local_am = spec._nemochonk_step_local_argmax[step_s][:, :b_pad]
+        step_counts_v4 = spec._nemochonk_step_survivor_counts[step_s][:b_pad]
+        rc_la = _record_or_run_c_call(
+            lib.cert2_local_argmax_bf12_v4,
+            ctypes.c_void_p(sample_hs.data_ptr()),
+            ctypes.c_void_p(cert2_w.ub_buf.data_ptr()),
+            ctypes.c_void_p(lb_in.data_ptr()),
+            lb_tp,
+            ctypes.c_void_p(spec.idx_mapping.data_ptr()),
+            1,  # int32
+            ctypes.c_void_p(cert2_w.greedy_survivor_rows.data_ptr()),
+            ctypes.c_void_p(step_counts_v4.data_ptr()),
+            ctypes.c_void_p(bf12_w.packed_dense.data_ptr()),
+            ctypes.c_void_p(bf12_w.csr_row_ptr.data_ptr()),
+            ctypes.c_void_p(bf12_w.csr_col_val.data_ptr()),
+            lut0,
+            lut1,
+            lut2,
+            lut3,
+            ctypes.c_void_p(local_am.data_ptr()),
+            b_pad,
+            cert2_w.n,
+            n_valid,
+            cert2_w.k,
+            vocab_start,
+            cert2_w.n,
+            1,  # is_draft
+            1,  # skip_count_init (zeroed in Stage A)
+            st,
+        )
+        if rc_la != 0:
+            raise RuntimeError(f"Captured cert2_local_argmax_bf12_v4 failed ({rc_la})")
+
+        if tp_size > 1:
+            gathered_am_buf = spec._nemochonk_step_gathered_argmax[step_s][:, :b_pad]
+
+            def _do_am_gather(
+                src_am: Any = local_am,
+                dst_am: Any = gathered_am_buf,
+                ag: Any = all_gather_fn,
+            ) -> None:
+                dst_am.copy_(ag(src_am, dim=0))
+
+            _do_am_gather()
+            if rec is not None:
+                rec.add_op(_do_am_gather)
+            gathered_am = gathered_am_buf
+        else:
+            gathered_am = local_am
+
+        rc_ra = _record_or_run_c_call(
+            lib.cert2_reduce_rank_argmax_v4,
+            ctypes.c_void_p(gathered_am.data_ptr()),
+            ctypes.c_void_p(spec.idx_mapping.data_ptr()),
+            1,  # int32
+            ctypes.c_void_p(sampled_out.data_ptr()),
+            ctypes.c_void_p(0),
+            tp_size,
+            b_pad,
+            org_vocab_size,
+            1,  # is_draft -> emits 0 on req_idx < 0
+            st,
+        )
+        if rc_ra != 0:
+            raise RuntimeError(f"Captured cert2_reduce_rank_argmax_v4 failed ({rc_ra})")
+        return sampled_out
 
     rc_c = _record_or_run_c_call(
         lib.cert2_compact_and_eval_bf12_v3,
@@ -2396,6 +2963,9 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
     max_bpad = max(all_bpads)
     max_scap = max(cert2_effective_survivor_cap(b, tp_size) for b in all_bpads)
     cert2_w.ensure_workspace(max_bpad, max_scap, dev)
+    cert2_w.ensure_wmeta4(dev, lib=lib)
+    if hasattr(lib, "cert2_local_argmax_bf12_v4"):
+        cert2_w.ensure_greedy_local_argmax_workspace(max_bpad, tp_size, dev)
     max_pkt_words = max(
         1 + b + b * cert2_effective_survivor_cap(b, tp_size) for b in all_bpads
     )
@@ -2450,6 +3020,18 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
     ]
     spec._nemochonk_step_sampled_tok = [
         torch.zeros((max_bpad,), dtype=torch.int64, device=dev)
+        for _ in range(max_k)
+    ]
+    spec._nemochonk_step_local_argmax = [
+        torch.empty((1, max_bpad), dtype=torch.int64, device=dev)
+        for _ in range(max_k)
+    ]
+    spec._nemochonk_step_gathered_argmax = [
+        torch.empty((tp_size, max_bpad), dtype=torch.int64, device=dev)
+        for _ in range(max_k)
+    ]
+    spec._nemochonk_step_survivor_counts = [
+        torch.zeros((max_bpad,), dtype=torch.int32, device=dev)
         for _ in range(max_k)
     ]
     spec._nemochonk_kv_group_desc = kv_desc
