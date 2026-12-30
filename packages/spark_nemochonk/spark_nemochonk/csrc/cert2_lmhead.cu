@@ -45,11 +45,204 @@
 //     cert2_lmhead.cu -o /opt/spark-nemochonk/libcert2_lmhead.so
 
 #include <atomic>
+#include <cassert>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #ifdef __CUDACC__
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#endif
+
+#if defined(__NVCC__) || __has_include("sm121_tma_common.cuh")
+#include "sm121_tma_common.cuh"
+#else
+namespace spark_nemochonk_tma {
+inline uint64_t host_mbar_pack(
+    uint32_t init_arrivals,
+    uint32_t rem_arrivals,
+    uint32_t rem_tx_bytes,
+    uint32_t parity
+) {
+    return (static_cast<uint64_t>(init_arrivals & 0xFFFFu))
+        | (static_cast<uint64_t>(rem_arrivals & 0xFFFFu) << 16)
+        | (static_cast<uint64_t>(rem_tx_bytes & 0x7FFFFFFFu) << 32)
+        | (static_cast<uint64_t>(parity & 1u) << 63);
+}
+inline void host_mbar_unpack(
+    uint64_t word,
+    uint32_t& init_arrivals,
+    uint32_t& rem_arrivals,
+    uint32_t& rem_tx_bytes,
+    uint32_t& parity
+) {
+    init_arrivals = static_cast<uint32_t>(word & 0xFFFFull);
+    rem_arrivals = static_cast<uint32_t>((word >> 16) & 0xFFFFull);
+    rem_tx_bytes = static_cast<uint32_t>((word >> 32) & 0x7FFFFFFFull);
+    parity = static_cast<uint32_t>((word >> 63) & 1ull);
+}
+inline void host_mbar_try_advance(uint64_t* mbar_smem) {
+    uint32_t init_arr = 0u, rem_arr = 0u, rem_tx = 0u, parity = 0u;
+    host_mbar_unpack(*mbar_smem, init_arr, rem_arr, rem_tx, parity);
+    if (init_arr > 0u && rem_arr == 0u && rem_tx == 0u) {
+        parity ^= 1u;
+        rem_arr = init_arr;
+        *mbar_smem = host_mbar_pack(init_arr, rem_arr, 0u, parity);
+    }
+}
+inline void mbarrier_init_u64(uint64_t* mbar_smem, uint32_t arrive_count) {
+    assert(mbar_smem != nullptr && arrive_count > 0u && arrive_count <= 0xFFFFu);
+    *mbar_smem = host_mbar_pack(arrive_count, arrive_count, 0u, 0u);
+}
+inline void mbarrier_expect_tx_only(uint64_t* mbar_smem, uint32_t tx_bytes) {
+    uint32_t init_arr = 0u, rem_arr = 0u, rem_tx = 0u, parity = 0u;
+    host_mbar_unpack(*mbar_smem, init_arr, rem_arr, rem_tx, parity);
+    rem_tx += tx_bytes;
+    *mbar_smem = host_mbar_pack(init_arr, rem_arr, rem_tx, parity);
+    host_mbar_try_advance(mbar_smem);
+}
+inline void mbarrier_arrive_u64(uint64_t* mbar_smem) {
+    uint32_t init_arr = 0u, rem_arr = 0u, rem_tx = 0u, parity = 0u;
+    host_mbar_unpack(*mbar_smem, init_arr, rem_arr, rem_tx, parity);
+    assert(rem_arr > 0u && "mbarrier_arrive_u64 underflow");
+    --rem_arr;
+    *mbar_smem = host_mbar_pack(init_arr, rem_arr, rem_tx, parity);
+    host_mbar_try_advance(mbar_smem);
+}
+inline void mbarrier_wait_parity(uint64_t* mbar_smem, uint32_t parity) {
+    uint32_t init_arr = 0u, rem_arr = 0u, rem_tx = 0u, cur_parity = 0u;
+    host_mbar_unpack(*mbar_smem, init_arr, rem_arr, rem_tx, cur_parity);
+    assert(cur_parity != (parity & 1u) && "mbarrier_wait_parity deadlock in host simulation");
+    (void)init_arr;
+    (void)rem_arr;
+    (void)rem_tx;
+    (void)cur_parity;
+}
+inline void cp_async_bulk_g2s(
+    void* smem_dst,
+    const void* gmem_src,
+    uint32_t nbytes,
+    uint64_t* mbar_smem
+) {
+    assert((reinterpret_cast<uintptr_t>(smem_dst) & 15u) == 0u);
+    assert((reinterpret_cast<uintptr_t>(gmem_src) & 15u) == 0u);
+    assert((nbytes & 15u) == 0u);
+    std::memcpy(smem_dst, gmem_src, nbytes);
+    uint32_t init_arr = 0u, rem_arr = 0u, rem_tx = 0u, parity = 0u;
+    host_mbar_unpack(*mbar_smem, init_arr, rem_arr, rem_tx, parity);
+    assert(rem_tx >= nbytes && "cp_async_bulk_g2s exceeded mbarrier expected tx_bytes");
+    rem_tx -= nbytes;
+    *mbar_smem = host_mbar_pack(init_arr, rem_arr, rem_tx, parity);
+    host_mbar_try_advance(mbar_smem);
+}
+inline void cp_async_bulk_g2s_evict_first(
+    void* smem_dst,
+    const void* gmem_src,
+    uint32_t nbytes,
+    uint64_t* mbar_smem
+) {
+    cp_async_bulk_g2s(smem_dst, gmem_src, nbytes, mbar_smem);
+}
+inline void tma_fence_acq_rel_cta() {}
+inline void tma_fence_view_async_shared() {}
+inline void math_warps_sync_128() {}
+inline void math_warps_sync_256() {}
+}  // namespace spark_nemochonk_tma
+
+using spark_nemochonk_tma::cp_async_bulk_g2s;
+using spark_nemochonk_tma::cp_async_bulk_g2s_evict_first;
+using spark_nemochonk_tma::math_warps_sync_128;
+using spark_nemochonk_tma::math_warps_sync_256;
+using spark_nemochonk_tma::mbarrier_arrive_u64;
+using spark_nemochonk_tma::mbarrier_expect_tx_only;
+using spark_nemochonk_tma::mbarrier_init_u64;
+using spark_nemochonk_tma::mbarrier_wait_parity;
+using spark_nemochonk_tma::tma_fence_acq_rel_cta;
+using spark_nemochonk_tma::tma_fence_view_async_shared;
+#endif
+
+namespace {
+
+template <int BM, int BN>
+struct alignas(16) Cert2TcTmaSmem {
+    static constexpr int kWarpsM = BM / 16;
+    static constexpr int kWarpsN = 8 / kWarpsM;
+    static constexpr int kStrideU32 = 36;  // 32 words (128 B) + 4-word pad (144 B, 16B-aligned)
+    alignas(16) uint32_t sm_qx[2][BM][kStrideU32];
+    alignas(16) uint32_t sm_qw[2][BN][kStrideU32];
+    alignas(16) float sm_xmeta4[2][BM][4];
+    alignas(16) float sm_wmeta4[2][BN][4];
+    alignas(8) uint64_t mbar_full[2];
+    alignas(8) uint64_t mbar_empty[2];
+    int32_t sm_mode[BM];
+    float sm_temp[BM];
+    uint32_t sm_wseed[BM];
+    float sm_lb[BM][kWarpsN];
+};
+
+static_assert(sizeof(Cert2TcTmaSmem<16, 64>) <= 65536, "Cert2TcTmaSmem<16, 64> must fit in 64 KiB");
+static_assert(sizeof(Cert2TcTmaSmem<32, 64>) <= 65536, "Cert2TcTmaSmem<32, 64> must fit in 64 KiB");
+static_assert(sizeof(Cert2TcTmaSmem<64, 64>) <= 65536, "Cert2TcTmaSmem<64, 64> must fit in 64 KiB");
+
+static std::atomic<int> g_last_screen_used_tma{0};
+
+#if defined(__NVCC__) && defined(__CUDA_ARCH_LIST__)
+constexpr bool cert2_nvcc_arch_list_has_sm120() {
+    const int archs[] = {__CUDA_ARCH_LIST__};
+    for (size_t i = 0; i < sizeof(archs) / sizeof(archs[0]); ++i) {
+        if (archs[i] < 1200) return false;
+    }
+    return (sizeof(archs) / sizeof(archs[0])) > 0u;
+}
+#endif
+
+inline int cert2_compiled_with_sm121_tma() {
+#if defined(__NVCC__)
+#if defined(__CUDA_ARCH_LIST__)
+    return cert2_nvcc_arch_list_has_sm120() ? 1 : 0;
+#elif defined(__CUDA_ARCH__)
+    return (__CUDA_ARCH__ >= 1200) ? 1 : 0;
+#else
+    return 0;
+#endif
+#elif defined(__CUDA_ARCH__)
+    return (__CUDA_ARCH__ >= 1200) ? 1 : 0;
+#else
+    return 1;
+#endif
+}
+
+inline bool cert2_env_flag_enabled(const char* name, bool default_val = true) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr) return default_val;
+    if (
+        raw[0] == '\0'
+        || (raw[0] == '0' && raw[1] == '\0')
+        || ((raw[0] == 'f' || raw[0] == 'F') && (raw[1] == 'a' || raw[1] == 'A'))
+        || ((raw[0] == 'o' || raw[0] == 'O') && (raw[1] == 'f' || raw[1] == 'F'))
+        || ((raw[0] == 'n' || raw[0] == 'N') && (raw[1] == 'o' || raw[1] == 'O'))
+    ) {
+        return false;
+    }
+    return true;
+}
+
+inline bool cert2_is_tma_enabled() {
+    return cert2_env_flag_enabled("VLLM_NEMOCHONK_SM121_TMA", true)
+        && cert2_env_flag_enabled("VLLM_NEMOCHONK_SM121_TMA_CERT2", true);
+}
+
+inline size_t cert2_query_tma_smem_bytes(int bm) {
+    if (bm <= 16) return sizeof(Cert2TcTmaSmem<16, 64>);
+    if (bm <= 32) return sizeof(Cert2TcTmaSmem<32, 64>);
+    return sizeof(Cert2TcTmaSmem<64, 64>);
+}
+
+}  // namespace
+
+#ifdef __CUDACC__
 
 namespace {
 
@@ -131,6 +324,58 @@ __device__ __forceinline__ float cert2_ld_stream_f32(const float* ptr) {
     return __ldg(ptr);
 #else
     return *ptr;
+#endif
+}
+
+// Single 16B-aligned `ld.global.cs.v4.f32` metadata load (`11` loads/row at K=5632, G=44 = `-66.7%`
+// metadata load instructions vs 3x unaligned scalar `ld.global.cs.f32`, `0` 32B sector straddles).
+__device__ __forceinline__ float4 cert2_ld_stream_f32x4(const float4* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    float x, y, z, w;
+    asm("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
+        : "=f"(x), "=f"(y), "=f"(z), "=f"(w)
+        : "l"(ptr));
+    return make_float4(x, y, z, w);
+#elif defined(__CUDA_ARCH__)
+    return __ldg(ptr);
+#else
+    return *ptr;
+#endif
+}
+
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 1200)
+__device__ __forceinline__ void sm121_cp_async_bulk_g2s(
+    void* smem_dst,
+    const void* gmem_src,
+    uint32_t nbytes,
+    uint64_t* mbar_smem
+) {
+    cp_async_bulk_g2s(smem_dst, gmem_src, nbytes, mbar_smem);
+}
+
+__device__ __forceinline__ void sm121_cp_async_bulk_g2s_evict_first(
+    void* smem_dst,
+    const void* gmem_src,
+    uint32_t nbytes,
+    uint64_t* mbar_smem
+) {
+    cp_async_bulk_g2s_evict_first(smem_dst, gmem_src, nbytes, mbar_smem);
+}
+#endif
+
+__device__ __forceinline__ unsigned long long cert2_atomic_cas_u64(
+    unsigned long long* addr,
+    unsigned long long compare,
+    unsigned long long val
+) {
+#if defined(__NVCC__)
+    return atomicCAS(addr, compare, val);
+#else
+    unsigned long long old = *addr;
+    if (old == compare) {
+        *addr = val;
+    }
+    return old;
 #endif
 }
 
@@ -442,7 +687,8 @@ __global__ void cert2_pack_weights_kernel(
     int8_t* __restrict__ q_w,
     float* __restrict__ s_w,
     float* __restrict__ rw_err,
-    float* __restrict__ rw_hat_norm
+    float* __restrict__ rw_hat_norm,
+    float4* __restrict__ wmeta4_out = nullptr
 ) {
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -503,10 +749,30 @@ __global__ void cert2_pack_weights_kernel(
 
     if (lane == 0) {
         const size_t idx = static_cast<size_t>(row) * G + g;
-        s_w[idx] = scale;
-        double err_bound = sqrt(sum_err2) + gamma_k * sqrt(sum_w2);
-        rw_err[idx] = __double2float_ru(err_bound);
-        rw_hat_norm[idx] = __double2float_ru(sqrt(sum_what2));
+        const double err_bound = sqrt(sum_err2) + gamma_k * sqrt(sum_w2);
+        const float rwe_f = __double2float_ru(err_bound);
+        const float rwh_f = __double2float_ru(sqrt(sum_what2));
+        if (s_w != nullptr) s_w[idx] = scale;
+        if (rw_err != nullptr) rw_err[idx] = rwe_f;
+        if (rw_hat_norm != nullptr) rw_hat_norm[idx] = rwh_f;
+        if (wmeta4_out != nullptr) {
+            wmeta4_out[idx] = make_float4(scale, rwe_f, rwh_f, 0.0f);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 4) void cert2_pack_wmeta4_from_planar_kernel(
+    const float* __restrict__ s_w,
+    const float* __restrict__ rw_err,
+    const float* __restrict__ rw_hat_norm,
+    float4* __restrict__ wmeta4_out,
+    size_t total_groups
+) {
+    const size_t idx =
+        static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+        static_cast<size_t>(threadIdx.x);
+    if (idx < total_groups) {
+        wmeta4_out[idx] = make_float4(s_w[idx], rw_err[idx], rw_hat_norm[idx], 0.0f);
     }
 }
 
@@ -536,7 +802,9 @@ __global__ void cert2_prologue_quant_act_kernel(
     int64_t* __restrict__ packet_out = nullptr,
     int idx_mapping_is_i32 = 0,
     int pos_is_i32 = 0,
-    int is_draft = 0
+    int is_draft = 0,
+    float4* __restrict__ xmeta4_out = nullptr,
+    int32_t* __restrict__ survivor_counts_to_zero = nullptr
 ) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -548,6 +816,11 @@ __global__ void cert2_prologue_quant_act_kernel(
         if (packet_out != nullptr) {
             for (int i = tid; i <= M; i += blockDim.x) {
                 packet_out[i] = 0;
+            }
+        }
+        if (survivor_counts_to_zero != nullptr) {
+            for (int i = tid; i < M; i += blockDim.x) {
+                survivor_counts_to_zero[i] = 0;
             }
         }
         const bool gumbel_avail = (
@@ -595,9 +868,13 @@ __global__ void cert2_prologue_quant_act_kernel(
             reinterpret_cast<uint32_t*>(q_x + base)[lane] = 0u;
             if (lane == 0) {
                 const size_t idx = static_cast<size_t>(m) * G + g;
-                s_x[idx] = __uint_as_float(0x04800000u);
-                norm_x[idx] = 0.0f;
-                norm_err_x[idx] = 0.0f;
+                const float min_sc = __uint_as_float(0x04800000u);
+                if (s_x != nullptr) s_x[idx] = min_sc;
+                if (norm_x != nullptr) norm_x[idx] = 0.0f;
+                if (norm_err_x != nullptr) norm_err_x[idx] = 0.0f;
+                if (xmeta4_out != nullptr) {
+                    xmeta4_out[idx] = make_float4(min_sc, 0.0f, 0.0f, 0.0f);
+                }
             }
             return;
         }
@@ -652,9 +929,14 @@ __global__ void cert2_prologue_quant_act_kernel(
 
     if (lane == 0) {
         const size_t idx = static_cast<size_t>(m) * G + g;
-        s_x[idx] = scale;
-        norm_x[idx] = __fsqrt_ru(nx2);
-        norm_err_x[idx] = __fsqrt_ru(ne2);
+        const float nx_f = __fsqrt_ru(nx2);
+        const float ne_f = __fsqrt_ru(ne2);
+        if (s_x != nullptr) s_x[idx] = scale;
+        if (norm_x != nullptr) norm_x[idx] = nx_f;
+        if (norm_err_x != nullptr) norm_err_x[idx] = ne_f;
+        if (xmeta4_out != nullptr) {
+            xmeta4_out[idx] = make_float4(scale, nx_f, ne_f, 0.0f);
+        }
     }
 }
 
@@ -684,7 +966,8 @@ void cert2_screen_gemv_v2_kernel(
     int vocab_start,
     const void* __restrict__ idx_mapping = nullptr,
     int idx_mapping_is_i32 = 0,
-    int is_draft = 0
+    int is_draft = 0,
+    const float4* __restrict__ wmeta4 = nullptr
 ) {
     __shared__ __align__(16) int4 sm_qx[BM][MAX_G * 8];
     __shared__ float sm_sx[BM][MAX_G];
@@ -758,9 +1041,16 @@ void cert2_screen_gemv_v2_kernel(
 
             float sw = 0.0f, rwe = 0.0f, rwh = 0.0f;
             if (sub_l == 0 && g_ok) {
-                sw = cert2_ld_stream_f32(s_w + w_meta_base + g);
-                rwe = cert2_ld_stream_f32(rw_err + w_meta_base + g);
-                rwh = cert2_ld_stream_f32(rw_hat_norm + w_meta_base + g);
+                if (wmeta4 != nullptr) {
+                    const float4 wm = cert2_ld_stream_f32x4(wmeta4 + w_meta_base + g);
+                    sw = wm.x;
+                    rwe = wm.y;
+                    rwh = wm.z;
+                } else {
+                    sw = cert2_ld_stream_f32(s_w + w_meta_base + g);
+                    rwe = cert2_ld_stream_f32(rw_err + w_meta_base + g);
+                    rwh = cert2_ld_stream_f32(rw_hat_norm + w_meta_base + g);
+                }
             }
 
             int32_t dots[BM];
@@ -1805,7 +2095,9 @@ int launch_cert2_quant_act_and_screen_impl(
         nullptr,
         0,
         0,
-        0
+        0,
+        nullptr,
+        nullptr
     );
 
     if (N_valid <= 0) {
@@ -1825,28 +2117,28 @@ int launch_cert2_quant_act_and_screen_impl(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    nullptr, 0, 0
+                    nullptr, 0, 0, nullptr
                 );
             } else if (M == 2) {
                 cert2_screen_gemv_v2_kernel<2, 48><<<192, 256, 0, st>>>(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    nullptr, 0, 0
+                    nullptr, 0, 0, nullptr
                 );
             } else if (M == 3) {
                 cert2_screen_gemv_v2_kernel<3, 48><<<192, 256, 0, st>>>(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    nullptr, 0, 0
+                    nullptr, 0, 0, nullptr
                 );
             } else {
                 cert2_screen_gemv_v2_kernel<4, 48><<<144, 256, 0, st>>>(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    nullptr, 0, 0
+                    nullptr, 0, 0, nullptr
                 );
             }
         } else {
@@ -1855,28 +2147,28 @@ int launch_cert2_quant_act_and_screen_impl(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    nullptr, 0, 0
+                    nullptr, 0, 0, nullptr
                 );
             } else if (M == 2) {
                 cert2_screen_gemv_v2_kernel<2, 64><<<192, 256, 0, st>>>(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    nullptr, 0, 0
+                    nullptr, 0, 0, nullptr
                 );
             } else if (M == 3) {
                 cert2_screen_gemv_v2_kernel<3, 64><<<144, 256, 0, st>>>(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    nullptr, 0, 0
+                    nullptr, 0, 0, nullptr
                 );
             } else {
                 cert2_screen_gemv_v2_kernel<4, 64><<<144, 256, 0, st>>>(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    nullptr, 0, 0
+                    nullptr, 0, 0, nullptr
                 );
             }
         }
@@ -2033,7 +2325,9 @@ void cert2_screen_gemv_inline_quant_v3_kernel(
     int G,
     int vocab_start,
     int max_num_reqs,
-    int is_draft
+    int is_draft,
+    const float4* __restrict__ wmeta4 = nullptr,
+    int32_t* __restrict__ survivor_counts_to_zero = nullptr
 ) {
     __shared__ __align__(16) int4 sm_qx[BM][MAX_G * 8];
     __shared__ float sm_sx[BM][MAX_G];
@@ -2054,6 +2348,11 @@ void cert2_screen_gemv_inline_quant_v3_kernel(
     if (blockIdx.x == 0 && packet_out != nullptr) {
         for (int i = tid; i <= M; i += 256) {
             packet_out[i] = 0;
+        }
+    }
+    if (blockIdx.x == 0 && survivor_counts_to_zero != nullptr) {
+        for (int i = tid; i < M; i += 256) {
+            survivor_counts_to_zero[i] = 0;
         }
     }
 
@@ -2197,9 +2496,16 @@ void cert2_screen_gemv_inline_quant_v3_kernel(
 
             float sw = 0.0f, rwe = 0.0f, rwh = 0.0f;
             if (sub_l == 0 && g_ok) {
-                sw = cert2_ld_stream_f32(s_w + w_meta_base + g);
-                rwe = cert2_ld_stream_f32(rw_err + w_meta_base + g);
-                rwh = cert2_ld_stream_f32(rw_hat_norm + w_meta_base + g);
+                if (wmeta4 != nullptr) {
+                    const float4 wm = cert2_ld_stream_f32x4(wmeta4 + w_meta_base + g);
+                    sw = wm.x;
+                    rwe = wm.y;
+                    rwh = wm.z;
+                } else {
+                    sw = cert2_ld_stream_f32(s_w + w_meta_base + g);
+                    rwe = cert2_ld_stream_f32(rw_err + w_meta_base + g);
+                    rwh = cert2_ld_stream_f32(rw_hat_norm + w_meta_base + g);
+                }
             }
 
             int32_t dots[BM];
@@ -3154,10 +3460,815 @@ void ensure_cert2_v3_smem_carveout() {
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// ABI v4 (Wave 13 — Lane 13D):
+// 1. `8 + 1` (`288`-thread) warp-specialized 2-stage `L2::evict_first` `-arch=sm_121a`
+//    1D TMA `cert2_screen_tc_s8_tma_kernel<BM, BN>` (`M = 5..64`, `<= 41.3 KiB <= 64 KiB`
+//    SMEM, `Carveout = 100`, `__launch_bounds__(288, 2)` -> `<= 112 <= 120` regs/thread,
+//    `bar.sync 1, 256` math-only barrier eliminating `87` of `88` full-CTA `__syncthreads()`).
+// 2. Mathematically zero-overflow (`P(overflow) === 0`), zero-host-sync, `96–120 B`
+//    AllGather greedy (`T = 0`) Target/Draft local-then-global argmax:
+//    `cert2_select_survivors_unbounded_kernel` + `cert2_eval_bf12_survivors_local_argmax_kernel`
+//    + `cert2_reduce_rank_argmax_kernel`.
+// ---------------------------------------------------------------------------
+
+template <int BM, int BN>
+__global__ __launch_bounds__(288, 2)
+void cert2_screen_tc_s8_tma_kernel(
+    const int8_t* __restrict__ q_w,
+    const float* __restrict__ wmeta4,
+    const int8_t* __restrict__ q_x,
+    const float* __restrict__ xmeta4,
+    const int32_t* __restrict__ row_mode_in,
+    const float* __restrict__ row_temp_in,
+    const uint32_t* __restrict__ row_word_seed_in,
+    float* __restrict__ ub_out,
+    float* __restrict__ local_lb_max,
+    int M,
+    int N,
+    int N_valid,
+    int K,
+    int G,
+    int vocab_start,
+    const void* __restrict__ idx_mapping = nullptr,
+    int idx_mapping_is_i32 = 0,
+    int is_draft = 0
+) {
+    static_assert(BM == 16 || BM == 32 || BM == 64, "BM must be 16, 32, or 64");
+    static_assert(BN == 64, "BN must be 64");
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200)
+    (void)q_w;
+    (void)wmeta4;
+    (void)q_x;
+    (void)xmeta4;
+    (void)row_mode_in;
+    (void)row_temp_in;
+    (void)row_word_seed_in;
+    (void)ub_out;
+    (void)local_lb_max;
+    (void)M;
+    (void)N;
+    (void)N_valid;
+    (void)K;
+    (void)G;
+    (void)vocab_start;
+    (void)idx_mapping;
+    (void)idx_mapping_is_i32;
+    (void)is_draft;
+    return;
+#else
+    constexpr int kAllThreads = 288;            // 8 Math Warps (256) + 1 TMA Producer Warp (32)
+    constexpr int kMathWarps = 8;
+    constexpr int kWarpsM = BM / 16;            // 1, 2, or 4
+    constexpr int kWarpsN = kMathWarps / kWarpsM;  // 8, 4, or 2
+    constexpr int kWarpN = BN / kWarpsN;        // 8, 16, or 32
+    constexpr int kMmaN = kWarpN / 8;           // 1, 2, or 4
+    constexpr int kStrideU32 = 36;
+
+    const int n0 = static_cast<int>(blockIdx.x) * BN;
+    const int m0 = static_cast<int>(blockIdx.y) * BM;
+    if (n0 >= N_valid || m0 >= M) return;
+
+    const int valid_n = min(BN, max(0, N_valid - n0));
+    const int valid_m = min(BM, max(0, M - m0));
+
+    __shared__ __align__(16) Cert2TcTmaSmem<BM, BN> sm;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid < BM) {
+        const int gm = m0 + tid;
+        int32_t mode = (gm < M && row_mode_in != nullptr) ? row_mode_in[gm] : kCert2ModeRawLogit;
+        if (gm < M && is_draft != 0 && idx_mapping != nullptr) {
+            if (cert2_read_idx(idx_mapping, idx_mapping_is_i32, gm) < 0) {
+                mode = kCert2ModeInactive;
+            }
+        }
+        sm.sm_mode[tid] = mode;
+        sm.sm_temp[tid] = (gm < M && row_temp_in != nullptr) ? row_temp_in[gm] : 0.0f;
+        sm.sm_wseed[tid] = (gm < M && row_word_seed_in != nullptr) ? row_word_seed_in[gm] : 0u;
+    }
+
+    // Pre-zero ragged tail rows `[valid_m, BM)` and `[valid_n, BN)` once across both stages:
+    const int tail_m = BM - valid_m;
+    const int total_tail_qx_u32 = tail_m * kStrideU32;
+    for (int idx = tid; idx < total_tail_qx_u32; idx += kAllThreads) {
+        const int bm = valid_m + (idx / kStrideU32);
+        const int col = idx % kStrideU32;
+        sm.sm_qx[0][bm][col] = 0u;
+        sm.sm_qx[1][bm][col] = 0u;
+    }
+    for (int bm = valid_m + tid; bm < BM; bm += kAllThreads) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            sm.sm_xmeta4[0][bm][c] = 0.0f;
+            sm.sm_xmeta4[1][bm][c] = 0.0f;
+        }
+    }
+
+    const int tail_n = BN - valid_n;
+    const int total_tail_qw_u32 = tail_n * kStrideU32;
+    for (int idx = tid; idx < total_tail_qw_u32; idx += kAllThreads) {
+        const int bn = valid_n + (idx / kStrideU32);
+        const int col = idx % kStrideU32;
+        sm.sm_qw[0][bn][col] = 0u;
+        sm.sm_qw[1][bn][col] = 0u;
+    }
+    for (int bn = valid_n + tid; bn < BN; bn += kAllThreads) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            sm.sm_wmeta4[0][bn][c] = 0.0f;
+            sm.sm_wmeta4[1][bn][c] = 0.0f;
+        }
+    }
+
+    if (tid == 0) {
+        mbarrier_init_u64(&sm.mbar_full[0], 1u);
+        mbarrier_init_u64(&sm.mbar_full[1], 1u);
+        mbarrier_init_u64(&sm.mbar_empty[0], 1u);
+        mbarrier_init_u64(&sm.mbar_empty[1], 1u);
+    }
+    // Single full-CTA barrier (the ONLY `__syncthreads()` in the kernel, eliminating 87 of 88!):
+    __syncthreads();
+
+    // Producer Warp `8` (`tid in [256, 287]`): 1D TMA `L2::evict_first` on cold `q_w` + `wmeta4`
+    // and normal 1D TMA on hot `q_x` + `xmeta4` across the 2-stage SMEM ring.
+    if (warp == 8) {
+        const int io_lane = lane;
+        const uint32_t stage_tx_bytes =
+            static_cast<uint32_t>(valid_n + valid_m) * 144u;
+        for (int g = 0; g < G; ++g) {
+            const int st = g & 1;
+            if (g >= 2) {
+                const uint32_t empty_parity = static_cast<uint32_t>(((g - 2) >> 1) & 1);
+                if (io_lane == 0) {
+                    mbarrier_wait_parity(&sm.mbar_empty[st], empty_parity);
+                }
+                __syncwarp();
+            }
+            if (io_lane == 0) {
+                mbarrier_expect_tx_only(&sm.mbar_full[st], stage_tx_bytes);
+            }
+            __syncwarp();
+
+            for (int bn = io_lane; bn < valid_n; bn += 32) {
+                const size_t gn = static_cast<size_t>(n0 + bn);
+                sm121_cp_async_bulk_g2s_evict_first(
+                    &sm.sm_qw[st][bn][0],
+                    q_w + gn * static_cast<size_t>(K) + static_cast<size_t>(g * GROUP_K),
+                    128u,
+                    &sm.mbar_full[st]
+                );
+                sm121_cp_async_bulk_g2s_evict_first(
+                    &sm.sm_wmeta4[st][bn][0],
+                    wmeta4 + (gn * static_cast<size_t>(G) + static_cast<size_t>(g)) * 4u,
+                    16u,
+                    &sm.mbar_full[st]
+                );
+            }
+
+            for (int bm = io_lane; bm < valid_m; bm += 32) {
+                const size_t gm = static_cast<size_t>(m0 + bm);
+                sm121_cp_async_bulk_g2s(
+                    &sm.sm_qx[st][bm][0],
+                    q_x + gm * static_cast<size_t>(K) + static_cast<size_t>(g * GROUP_K),
+                    128u,
+                    &sm.mbar_full[st]
+                );
+                sm121_cp_async_bulk_g2s(
+                    &sm.sm_xmeta4[st][bm][0],
+                    xmeta4 + (gm * static_cast<size_t>(G) + static_cast<size_t>(g)) * 4u,
+                    16u,
+                    &sm.mbar_full[st]
+                );
+            }
+
+            tma_fence_acq_rel_cta();
+            __syncwarp();
+            if (io_lane == 0) {
+                mbarrier_arrive_u64(&sm.mbar_full[st]);
+            }
+        }
+        return;
+    }
+
+    // Consumer Math Warps `0..7` (`tid < 256`):
+    const int q_lane = lane >> 2;        // 0..7
+    const int c_lane = lane & 3;         // 0..3
+    const int warp_m = warp % kWarpsM;   // 0 .. kWarpsM - 1
+    const int warp_n = warp / kWarpsM;   // 0 .. kWarpsN - 1
+
+    float ub_acc[kMmaN][4];
+    float lb_acc[kMmaN][4];
+    #pragma unroll
+    for (int nt = 0; nt < kMmaN; ++nt) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            ub_acc[nt][r] = 0.0f;
+            lb_acc[nt][r] = 0.0f;
+        }
+    }
+
+    const int m_base = warp_m * 16;
+    const int n_base = warp_n * kWarpN;
+    const int r0 = m_base + q_lane;
+    const int r1 = r0 + 8;
+
+    for (int g = 0; g < G; ++g) {
+        const int cur_stage = g & 1;
+        const uint32_t full_parity = static_cast<uint32_t>((g >> 1) & 1);
+        if (lane == 0) {
+            mbarrier_wait_parity(&sm.mbar_full[cur_stage], full_parity);
+        }
+        __syncwarp();
+
+        int32_t dot_i32[kMmaN][4];
+        #pragma unroll
+        for (int nt = 0; nt < kMmaN; ++nt) {
+            dot_i32[nt][0] = 0;
+            dot_i32[nt][1] = 0;
+            dot_i32[nt][2] = 0;
+            dot_i32[nt][3] = 0;
+        }
+
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k_u32 = ks * 8;
+            const uint32_t a0 = sm.sm_qx[cur_stage][r0][k_u32 + c_lane];
+            const uint32_t a1 = sm.sm_qx[cur_stage][r1][k_u32 + c_lane];
+            const uint32_t a2 = sm.sm_qx[cur_stage][r0][k_u32 + 4 + c_lane];
+            const uint32_t a3 = sm.sm_qx[cur_stage][r1][k_u32 + 4 + c_lane];
+
+            #pragma unroll
+            for (int nt = 0; nt < kMmaN; ++nt) {
+                const int bn_row = n_base + nt * 8 + q_lane;
+                const uint32_t b0 = sm.sm_qw[cur_stage][bn_row][k_u32 + c_lane];
+                const uint32_t b1 = sm.sm_qw[cur_stage][bn_row][k_u32 + 4 + c_lane];
+                mma_m16n8k32_s8(
+                    dot_i32[nt][0],
+                    dot_i32[nt][1],
+                    dot_i32[nt][2],
+                    dot_i32[nt][3],
+                    a0, a1, a2, a3,
+                    b0, b1
+                );
+            }
+        }
+
+        const float sx0 = sm.sm_xmeta4[cur_stage][r0][0];
+        const float nx0 = sm.sm_xmeta4[cur_stage][r0][1];
+        const float ne0 = sm.sm_xmeta4[cur_stage][r0][2];
+        const float sx1 = sm.sm_xmeta4[cur_stage][r1][0];
+        const float nx1 = sm.sm_xmeta4[cur_stage][r1][1];
+        const float ne1 = sm.sm_xmeta4[cur_stage][r1][2];
+
+        #pragma unroll
+        for (int nt = 0; nt < kMmaN; ++nt) {
+            const int c0 = n_base + nt * 8 + 2 * c_lane;
+            const int c1 = c0 + 1;
+            const float sw0  = sm.sm_wmeta4[cur_stage][c0][0];
+            const float rwe0 = sm.sm_wmeta4[cur_stage][c0][1];
+            const float rwh0 = sm.sm_wmeta4[cur_stage][c0][2];
+            const float sw1  = sm.sm_wmeta4[cur_stage][c1][0];
+            const float rwe1 = sm.sm_wmeta4[cur_stage][c1][1];
+            const float rwh1 = sm.sm_wmeta4[cur_stage][c1][2];
+
+            cert2_accum_group_interval(
+                dot_i32[nt][0], sx0, nx0, ne0, sw0, rwe0, rwh0, ub_acc[nt][0], lb_acc[nt][0]
+            );
+            cert2_accum_group_interval(
+                dot_i32[nt][1], sx0, nx0, ne0, sw1, rwe1, rwh1, ub_acc[nt][1], lb_acc[nt][1]
+            );
+            cert2_accum_group_interval(
+                dot_i32[nt][2], sx1, nx1, ne1, sw0, rwe0, rwh0, ub_acc[nt][2], lb_acc[nt][2]
+            );
+            cert2_accum_group_interval(
+                dot_i32[nt][3], sx1, nx1, ne1, sw1, rwe1, rwh1, ub_acc[nt][3], lb_acc[nt][3]
+            );
+        }
+
+        tma_fence_view_async_shared();
+        __syncwarp();
+        math_warps_sync_256();
+        if (tid == 0) {
+            mbarrier_arrive_u64(&sm.mbar_empty[cur_stage]);
+        }
+    }
+
+    const int gm0 = m0 + r0;
+    const int gm1 = m0 + r1;
+    float best_lb0 = -INFINITY;
+    float best_lb1 = -INFINITY;
+
+    #pragma unroll
+    for (int nt = 0; nt < kMmaN; ++nt) {
+        const int gn0 = n0 + n_base + nt * 8 + 2 * c_lane;
+        const int gn1 = gn0 + 1;
+
+        if (gm0 < M && sm.sm_mode[r0] != kCert2ModeInactive) {
+            const int32_t mode0 = sm.sm_mode[r0];
+            const float temp0 = sm.sm_temp[r0];
+            const uint32_t wseed0 = sm.sm_wseed[r0];
+            if (gn0 < N_valid) {
+                float u0 = __fadd_ru(ub_acc[nt][0], kSubnormSlackF32);
+                float l0 = __fsub_rd(lb_acc[nt][0], kSubnormSlackF32);
+                if (mode0 == kCert2ModeCoupledGumbel) {
+                    const float g_noise = cert2_gumbel_noise_f32(
+                        cert2_randint32(wseed0, vocab_start + gn0)
+                    );
+                    u0 = cert2_coupled_gumbel_hi(u0, temp0, g_noise);
+                    l0 = cert2_coupled_gumbel_lo(l0, temp0, g_noise);
+                }
+                ub_out[static_cast<size_t>(gm0) * N + gn0] = u0;
+                best_lb0 = fmaxf(best_lb0, l0);
+            }
+            if (gn1 < N_valid) {
+                float u1 = __fadd_ru(ub_acc[nt][1], kSubnormSlackF32);
+                float l1 = __fsub_rd(lb_acc[nt][1], kSubnormSlackF32);
+                if (mode0 == kCert2ModeCoupledGumbel) {
+                    const float g_noise = cert2_gumbel_noise_f32(
+                        cert2_randint32(wseed0, vocab_start + gn1)
+                    );
+                    u1 = cert2_coupled_gumbel_hi(u1, temp0, g_noise);
+                    l1 = cert2_coupled_gumbel_lo(l1, temp0, g_noise);
+                }
+                ub_out[static_cast<size_t>(gm0) * N + gn1] = u1;
+                best_lb0 = fmaxf(best_lb0, l1);
+            }
+        }
+
+        if (gm1 < M && sm.sm_mode[r1] != kCert2ModeInactive) {
+            const int32_t mode1 = sm.sm_mode[r1];
+            const float temp1 = sm.sm_temp[r1];
+            const uint32_t wseed1 = sm.sm_wseed[r1];
+            if (gn0 < N_valid) {
+                float u2 = __fadd_ru(ub_acc[nt][2], kSubnormSlackF32);
+                float l2 = __fsub_rd(lb_acc[nt][2], kSubnormSlackF32);
+                if (mode1 == kCert2ModeCoupledGumbel) {
+                    const float g_noise = cert2_gumbel_noise_f32(
+                        cert2_randint32(wseed1, vocab_start + gn0)
+                    );
+                    u2 = cert2_coupled_gumbel_hi(u2, temp1, g_noise);
+                    l2 = cert2_coupled_gumbel_lo(l2, temp1, g_noise);
+                }
+                ub_out[static_cast<size_t>(gm1) * N + gn0] = u2;
+                best_lb1 = fmaxf(best_lb1, l2);
+            }
+            if (gn1 < N_valid) {
+                float u3 = __fadd_ru(ub_acc[nt][3], kSubnormSlackF32);
+                float l3 = __fsub_rd(lb_acc[nt][3], kSubnormSlackF32);
+                if (mode1 == kCert2ModeCoupledGumbel) {
+                    const float g_noise = cert2_gumbel_noise_f32(
+                        cert2_randint32(wseed1, vocab_start + gn1)
+                    );
+                    u3 = cert2_coupled_gumbel_hi(u3, temp1, g_noise);
+                    l3 = cert2_coupled_gumbel_lo(l3, temp1, g_noise);
+                }
+                ub_out[static_cast<size_t>(gm1) * N + gn1] = u3;
+                best_lb1 = fmaxf(best_lb1, l3);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 2; off > 0; off >>= 1) {
+        best_lb0 = fmaxf(best_lb0, __shfl_xor_sync(~0u, best_lb0, off));
+        best_lb1 = fmaxf(best_lb1, __shfl_xor_sync(~0u, best_lb1, off));
+    }
+
+    if (c_lane == 0) {
+        sm.sm_lb[r0][warp_n] = best_lb0;
+        sm.sm_lb[r1][warp_n] = best_lb1;
+    }
+    math_warps_sync_256();
+
+    if (tid < BM && (m0 + tid) < M) {
+        float best = -INFINITY;
+        #pragma unroll
+        for (int wn = 0; wn < kWarpsN; ++wn) {
+            best = fmaxf(best, sm.sm_lb[tid][wn]);
+        }
+        if (best > -INFINITY) {
+            atomic_max_float(local_lb_max + (m0 + tid), best);
+        }
+    }
+#endif
+}
+
+__global__ __launch_bounds__(128, 4) void cert2_zero_i32_kernel(int32_t* buf, int n) {
+    for (int i = static_cast<int>(threadIdx.x); i < n; i += static_cast<int>(blockDim.x)) {
+        buf[i] = 0;
+    }
+}
+
+// Unbounded-shard greedy (`T = 0`) survivor compaction into `greedy_survivor_rows[M, row_stride]`
+// (`row_stride >= N_valid`, `P(overflow) === 0` unconditionally even on uniform `x = 0` or `NaN`/`Inf`).
+// Also initializes `local_argmax_out[m] = (-INFINITY, 0xFFFFFFFFu)` at `blockIdx.x == 0, threadIdx.x == 0`
+// so zero extra launches are required before `cert2_eval_bf12_survivors_local_argmax_kernel`.
+__global__ __launch_bounds__(256, 4) void cert2_select_survivors_unbounded_kernel(
+    const float* __restrict__ ub_in,
+    const float* __restrict__ lb_in,
+    int lb_tp_size,
+    const void* __restrict__ expanded_idx_mapping,
+    int idx_mapping_is_i32,
+    int32_t* __restrict__ greedy_survivor_rows,
+    int32_t* __restrict__ survivor_counts,
+    int64_t* __restrict__ local_argmax_out,
+    int M,
+    int N,
+    int N_valid,
+    int row_stride,
+    int is_draft
+) {
+    const int m = static_cast<int>(blockIdx.y);
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (m >= M) return;
+
+    if (blockIdx.x == 0 && threadIdx.x == 0 && local_argmax_out != nullptr) {
+        constexpr uint64_t kEmptyPacked = (0xFF800000ull << 32) | 0xFFFFFFFFull;
+        local_argmax_out[m] = static_cast<int64_t>(kEmptyPacked);
+    }
+    if (i >= N_valid) return;
+
+    if (is_draft != 0 && expanded_idx_mapping != nullptr) {
+        if (cert2_read_idx(expanded_idx_mapping, idx_mapping_is_i32, m) < 0) {
+            return;
+        }
+    }
+
+    float lb_star = lb_in[m];
+    for (int r = 1; r < lb_tp_size; ++r) {
+        const float v = lb_in[r * M + m];
+        if (isnan(v)) {
+            lb_star = v;
+        } else if (!isnan(lb_star)) {
+            lb_star = fmaxf(lb_star, v);
+        }
+    }
+
+    const float ub = ub_in[static_cast<size_t>(m) * N + i];
+    const bool survives = (ub >= lb_star) || isnan(ub) || isnan(lb_star);
+    if (survives) {
+        const int slot = atomicAdd(survivor_counts + m, 1);
+        if (slot < row_stride) {
+            greedy_survivor_rows[static_cast<size_t>(m) * row_stride + slot] = i;
+        }
+    }
+}
+
+// Multi-CTA `0-ULP` BF12+CSR local survivor evaluator & local argmax reducer:
+// Evaluates all `survivor_counts[m]` local survivors on rank `r` and reduces locally under strict
+// total order `(val_a > val_b) || (val_a == val_b && gid_a < gid_b)` into 1 packed `int64`
+// `(val_bits << 32) | gid` per row `m` (`M * 8 B` = `32 B` at `M = 4`!).
+__global__ __launch_bounds__(256, 3) void cert2_eval_bf12_survivors_local_argmax_kernel(
+    const uint16_t* __restrict__ x_bf16,
+    const int32_t* __restrict__ greedy_survivor_rows,
+    const int32_t* __restrict__ survivor_counts,
+    const uint8_t* __restrict__ packed_dense,
+    const int32_t* __restrict__ csr_row_ptr,
+    const uint32_t* __restrict__ csr_col_val,
+    uint32_t lut0,
+    uint32_t lut1,
+    uint32_t lut2,
+    uint32_t lut3,
+    int64_t* __restrict__ local_argmax_out,
+    int M,
+    int K,
+    int KC,
+    int vocab_start,
+    int row_stride
+) {
+    const int m = static_cast<int>(blockIdx.y);
+    if (m >= M) return;
+
+    const int raw_count = survivor_counts[m];
+    const int count = min(max(raw_count, 0), row_stride);
+    const int cta_slot0 = static_cast<int>(blockIdx.x) * 8;
+    if (count <= 0 || cta_slot0 >= count) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_in_cta = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ __align__(16) uint16_t sm_x[MAX_GROUPS * GROUP_K];
+    __shared__ float sm_val[8];
+    __shared__ uint32_t sm_gid[8];
+
+    const uint16_t* x_row = x_bf16 + static_cast<size_t>(m) * K;
+    const bool use_sm_x = (K > 0 && K <= MAX_GROUPS * GROUP_K);
+    if (use_sm_x) {
+        if ((reinterpret_cast<uintptr_t>(x_row) & 15u) == 0u && (K & 7) == 0) {
+            const uint4* src_v4 = reinterpret_cast<const uint4*>(x_row);
+            uint4* dst_v4 = reinterpret_cast<uint4*>(sm_x);
+            const int n_vec = K >> 3;
+            for (int idx = tid; idx < n_vec; idx += 256) {
+                dst_v4[idx] = __ldg(src_v4 + idx);
+            }
+        } else {
+            for (int idx = tid; idx < K; idx += 256) {
+                sm_x[idx] = __ldg(x_row + idx);
+            }
+        }
+        __syncthreads();
+    }
+
+    float warp_best_val = -INFINITY;
+    uint32_t warp_best_gid = 0xFFFFFFFFu;
+    const int slot_stride = static_cast<int>(gridDim.x) * 8;
+
+    for (int slot = cta_slot0 + warp_in_cta; slot < count; slot += slot_stride) {
+        const int row = greedy_survivor_rows[static_cast<size_t>(m) * row_stride + slot];
+        const int nt_idx = row >> 4;
+        const int half = (row >> 3) & 1;
+        const int r8 = row & 7;
+
+        float acc = 0.0f;
+        for (int kc_idx = 0; kc_idx < KC; ++kc_idx) {
+            const uint8_t* tile =
+                packed_dense + (static_cast<size_t>(nt_idx) * KC + kc_idx) * 3072;
+            const uint8_t* sm_base = tile + half * 1024 + r8 * 128;
+            const uint8_t* exp_base = tile + 2048 + r8 * 128 + half * 16;
+
+            #pragma unroll
+            for (int quad = 0; quad < 4; ++quad) {
+                const int c = quad * 32 + lane;
+                const uint8_t sm_byte = __ldg(sm_base + c);
+                const uint8_t exp_byte = __ldg(exp_base + quad * 32 + (lane >> 1));
+                const uint32_t code = (lane & 1) ? ((exp_byte >> 4) & 0xFu) : (exp_byte & 0xFu);
+                const uint32_t lo4 = __byte_perm(lut0, lut1, code & 7u);
+                const uint32_t hi4 = __byte_perm(lut2, lut3, code & 7u);
+                const uint16_t exp_u8 = static_cast<uint16_t>(((code & 8u) ? hi4 : lo4) & 0xFFu);
+                const uint16_t bf16_u16 =
+                    (static_cast<uint16_t>(sm_byte & 0x80u) << 8) |
+                    (exp_u8 << 7) |
+                    static_cast<uint16_t>(sm_byte & 0x7Fu);
+                const float w_f = bf16_u16_to_f32(bf16_u16);
+                const int x_col = kc_idx * 128 + c;
+                const uint16_t x_u16 = use_sm_x ? sm_x[x_col] : __ldg(x_row + x_col);
+                const float x_f = bf16_u16_to_f32(x_u16);
+                acc += x_f * w_f;
+            }
+        }
+
+        const int32_t p_start = __ldg(csr_row_ptr + row);
+        const int32_t p_end = __ldg(csr_row_ptr + row + 1);
+        for (int32_t p = p_start + lane; p < p_end; p += 32) {
+            const uint32_t cv = __ldg(csr_col_val + p);
+            const uint32_t col = cv & 0xFFFFu;
+            const uint16_t bf16_u16 = static_cast<uint16_t>(cv >> 16);
+            const uint16_t x_u16 = use_sm_x ? sm_x[col] : __ldg(x_row + col);
+            acc += bf16_u16_to_f32(x_u16) * bf16_u16_to_f32(bf16_u16);
+        }
+
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(~0u, acc, off);
+        }
+
+        if (lane == 0 && !isnan(acc)) {
+            const uint32_t gid = static_cast<uint32_t>(vocab_start + row);
+            if (
+                warp_best_gid == 0xFFFFFFFFu
+                || (acc > warp_best_val)
+                || (acc == warp_best_val && gid < warp_best_gid)
+            ) {
+                warp_best_val = acc;
+                warp_best_gid = gid;
+            }
+        }
+    }
+
+    if (lane == 0) {
+        sm_val[warp_in_cta] = warp_best_val;
+        sm_gid[warp_in_cta] = warp_best_gid;
+    }
+    __syncthreads();
+
+    if (warp_in_cta == 0) {
+        float v = (lane < 8) ? sm_val[lane] : -INFINITY;
+        uint32_t g = (lane < 8) ? sm_gid[lane] : 0xFFFFFFFFu;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(~0u, v, off);
+            const uint32_t og = __shfl_down_sync(~0u, g, off);
+            if (og != 0xFFFFFFFFu) {
+                if (
+                    g == 0xFFFFFFFFu
+                    || (ov > v)
+                    || (ov == v && og < g)
+                ) {
+                    v = ov;
+                    g = og;
+                }
+            }
+        }
+        if (lane == 0 && g != 0xFFFFFFFFu) {
+            const uint64_t new_packed =
+                (static_cast<uint64_t>(__float_as_uint(v)) << 32)
+                | static_cast<uint64_t>(g);
+            if (count <= 8) {
+                // Only `blockIdx.x == 0` is active when `count <= 8`: single plain 64-bit store (0 atomics!).
+                local_argmax_out[m] = static_cast<int64_t>(new_packed);
+            } else {
+                unsigned long long* addr_ull =
+                    reinterpret_cast<unsigned long long*>(local_argmax_out + m);
+                unsigned long long old_ull = *addr_ull;
+                while (true) {
+                    const uint32_t old_gid = static_cast<uint32_t>(old_ull & 0xFFFFFFFFull);
+                    const float old_val = __uint_as_float(static_cast<uint32_t>(old_ull >> 32));
+                    const bool better = (old_gid == 0xFFFFFFFFu)
+                        || (v > old_val)
+                        || (v == old_val && g < old_gid);
+                    if (!better) break;
+                    const unsigned long long prev = cert2_atomic_cas_u64(
+                        addr_ull,
+                        old_ull,
+                        static_cast<unsigned long long>(new_packed)
+                    );
+                    if (prev == old_ull) break;
+                    old_ull = prev;
+                }
+            }
+        }
+    }
+}
+
+// Cross-rank reducer over `TP * M * 8 B` (`96 B` on `TP=3, M=4`) gathered local argmax winners
+// with exact `(val_a > val_b) || (val_a == val_b && gid_a < gid_b)` lowest-`gid` tie-break
+// and row-0 fallback on all-NaN inputs (`0` overflow, `0` host stream drains).
+__global__ __launch_bounds__(256, 4) void cert2_reduce_rank_argmax_kernel(
+    const int64_t* __restrict__ gathered_local_argmax,
+    const void* __restrict__ idx_mapping,
+    int idx_mapping_is_i32,
+    int64_t* __restrict__ argmax_out,
+    float* __restrict__ max_logit_out,
+    int tp_size,
+    int M,
+    int org_vocab_size,
+    int is_draft
+) {
+    if (blockIdx.x != 0) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int m = tid; m < M; m += 256) {
+        if (is_draft != 0 && idx_mapping != nullptr) {
+            if (cert2_read_idx(idx_mapping, idx_mapping_is_i32, m) < 0) {
+                argmax_out[m] = 0;
+                if (max_logit_out != nullptr) {
+                    max_logit_out[m] = 0.0f;
+                }
+                continue;
+            }
+        }
+
+        float best_val = -INFINITY;
+        uint32_t best_gid = 0xFFFFFFFFu;
+        for (int r = 0; r < tp_size; ++r) {
+            const uint64_t entry = static_cast<uint64_t>(
+                gathered_local_argmax[static_cast<size_t>(r) * M + m]
+            );
+            const uint32_t gid = static_cast<uint32_t>(entry & 0xFFFFFFFFull);
+            const float val = __uint_as_float(static_cast<uint32_t>(entry >> 32));
+            if (gid < static_cast<uint32_t>(org_vocab_size) && !isnan(val)) {
+                if (
+                    best_gid == 0xFFFFFFFFu
+                    || (val > best_val)
+                    || (val == best_val && gid < best_gid)
+                ) {
+                    best_val = val;
+                    best_gid = gid;
+                }
+            }
+        }
+
+        if (best_gid == 0xFFFFFFFFu) {
+            argmax_out[m] = 0;
+            if (max_logit_out != nullptr) {
+                max_logit_out[m] = (is_draft != 0) ? 0.0f : NAN;
+            }
+        } else {
+            argmax_out[m] = static_cast<int64_t>(best_gid);
+            if (max_logit_out != nullptr) {
+                max_logit_out[m] = best_val;
+            }
+        }
+    }
+}
+
+void ensure_cert2_v4_smem_carveout() {
+#ifdef CUDART_VERSION
+    static std::atomic<uint32_t> s_cert2_v4_carveout_mask{0u};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+        return;
+    }
+    const uint32_t dev_bit = 1u << static_cast<uint32_t>(dev);
+    if ((s_cert2_v4_carveout_mask.load(std::memory_order_relaxed) & dev_bit) != 0u) {
+        return;
+    }
+    (void)cudaFuncSetAttribute(
+        cert2_screen_tc_s8_tma_kernel<16, 64>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        cert2_screen_tc_s8_tma_kernel<32, 64>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        cert2_screen_tc_s8_tma_kernel<64, 64>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        cert2_eval_bf12_survivors_local_argmax_kernel,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaGetLastError();
+    s_cert2_v4_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
+#endif
+}
+
 }  // namespace
 
 extern "C" int cert2_abi_version() {
-    return 3;
+    return 4;
+}
+
+extern "C" int cert2_has_sm121_tma() {
+    return cert2_compiled_with_sm121_tma();
+}
+
+extern "C" int cert2_last_screen_used_tma() {
+    return g_last_screen_used_tma.load(std::memory_order_relaxed);
+}
+
+extern "C" size_t cert2_screen_tma_smem_bytes(int bm) {
+    return cert2_query_tma_smem_bytes(bm);
+}
+
+extern "C" int cert2_pack_weights_v4(
+    const void* w_bf16,
+    int N,
+    int K,
+    int8_t* q_w,
+    float* s_w,
+    float* rw_err,
+    float* rw_hat_norm,
+    float* wmeta4,
+    void* stream
+) {
+    if (N <= 0 || K <= 0 || (K % GROUP_K) != 0 || (K / GROUP_K) > MAX_GROUPS) {
+        return -2;
+    }
+    const int G = K / GROUP_K;
+    const double u_fp32 = 1.1920928955078125e-7;  // exact 2^-23 (FLT_EPSILON)
+    const double ku = static_cast<double>(K) * u_fp32;
+    const double gamma_k = ku / (1.0 - ku);
+
+    const int total_warps = N * G;
+    const int warps_per_cta = 8;
+    const int blocks = (total_warps + warps_per_cta - 1) / warps_per_cta;
+    cert2_pack_weights_kernel<<<blocks, warps_per_cta * 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(w_bf16),
+        N,
+        K,
+        G,
+        gamma_k,
+        q_w,
+        s_w,
+        rw_err,
+        rw_hat_norm,
+        reinterpret_cast<float4*>(wmeta4)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int cert2_pack_wmeta4_from_planar(
+    const float* s_w,
+    const float* rw_err,
+    const float* rw_hat_norm,
+    float* wmeta4,
+    int N,
+    int G,
+    void* stream
+) {
+    if (N <= 0 || G <= 0 || G > MAX_GROUPS || s_w == nullptr || rw_err == nullptr || rw_hat_norm == nullptr || wmeta4 == nullptr) {
+        return -2;
+    }
+    const size_t total = static_cast<size_t>(N) * static_cast<size_t>(G);
+    const unsigned int blocks = static_cast<unsigned int>((total + 255u) / 256u);
+    cert2_pack_wmeta4_from_planar_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        s_w,
+        rw_err,
+        rw_hat_norm,
+        reinterpret_cast<float4*>(wmeta4),
+        total
+    );
+    return static_cast<int>(cudaGetLastError());
 }
 
 extern "C" int cert2_pack_weights(
@@ -3190,7 +4301,8 @@ extern "C" int cert2_pack_weights(
         q_w,
         s_w,
         rw_err,
-        rw_hat_norm
+        rw_hat_norm,
+        nullptr
     );
     return static_cast<int>(cudaGetLastError());
 }
@@ -3568,7 +4680,8 @@ extern "C" int cert2_quant_act_and_screen_v3(
                     cta_lb_buf, cta_arrival_cnt, packet_out,
                     expanded_idx_mapping, idx_mapping_is_i32,
                     temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
-                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    nullptr, nullptr
                 );
             } else if (M == 2) {
                 cert2_screen_gemv_inline_quant_v3_kernel<2, 48><<<192, 256, 0, st>>>(
@@ -3576,7 +4689,8 @@ extern "C" int cert2_quant_act_and_screen_v3(
                     cta_lb_buf, cta_arrival_cnt, packet_out,
                     expanded_idx_mapping, idx_mapping_is_i32,
                     temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
-                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    nullptr, nullptr
                 );
             } else if (M == 3) {
                 cert2_screen_gemv_inline_quant_v3_kernel<3, 48><<<192, 256, 0, st>>>(
@@ -3584,7 +4698,8 @@ extern "C" int cert2_quant_act_and_screen_v3(
                     cta_lb_buf, cta_arrival_cnt, packet_out,
                     expanded_idx_mapping, idx_mapping_is_i32,
                     temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
-                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    nullptr, nullptr
                 );
             } else {
                 cert2_screen_gemv_inline_quant_v3_kernel<4, 48><<<144, 256, 0, st>>>(
@@ -3592,7 +4707,8 @@ extern "C" int cert2_quant_act_and_screen_v3(
                     cta_lb_buf, cta_arrival_cnt, packet_out,
                     expanded_idx_mapping, idx_mapping_is_i32,
                     temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
-                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    nullptr, nullptr
                 );
             }
         } else {
@@ -3602,7 +4718,8 @@ extern "C" int cert2_quant_act_and_screen_v3(
                     cta_lb_buf, cta_arrival_cnt, packet_out,
                     expanded_idx_mapping, idx_mapping_is_i32,
                     temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
-                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    nullptr, nullptr
                 );
             } else if (M == 2) {
                 cert2_screen_gemv_inline_quant_v3_kernel<2, 64><<<192, 256, 0, st>>>(
@@ -3610,7 +4727,8 @@ extern "C" int cert2_quant_act_and_screen_v3(
                     cta_lb_buf, cta_arrival_cnt, packet_out,
                     expanded_idx_mapping, idx_mapping_is_i32,
                     temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
-                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    nullptr, nullptr
                 );
             } else if (M == 3) {
                 cert2_screen_gemv_inline_quant_v3_kernel<3, 64><<<144, 256, 0, st>>>(
@@ -3618,7 +4736,8 @@ extern "C" int cert2_quant_act_and_screen_v3(
                     cta_lb_buf, cta_arrival_cnt, packet_out,
                     expanded_idx_mapping, idx_mapping_is_i32,
                     temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
-                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    nullptr, nullptr
                 );
             } else {
                 cert2_screen_gemv_inline_quant_v3_kernel<4, 64><<<144, 256, 0, st>>>(
@@ -3626,7 +4745,8 @@ extern "C" int cert2_quant_act_and_screen_v3(
                     cta_lb_buf, cta_arrival_cnt, packet_out,
                     expanded_idx_mapping, idx_mapping_is_i32,
                     temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
-                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    nullptr, nullptr
                 );
             }
         }
@@ -3656,7 +4776,9 @@ extern "C" int cert2_quant_act_and_screen_v3(
         packet_out,
         idx_mapping_is_i32,
         pos_is_i32,
-        is_draft
+        is_draft,
+        nullptr,
+        nullptr
     );
 
     if (N_valid <= 0) {
@@ -3670,28 +4792,28 @@ extern "C" int cert2_quant_act_and_screen_v3(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    expanded_idx_mapping, idx_mapping_is_i32, is_draft
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, nullptr
                 );
             } else if (M == 2) {
                 cert2_screen_gemv_v2_kernel<2, 48><<<192, 256, 0, st>>>(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    expanded_idx_mapping, idx_mapping_is_i32, is_draft
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, nullptr
                 );
             } else if (M == 3) {
                 cert2_screen_gemv_v2_kernel<3, 48><<<192, 256, 0, st>>>(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    expanded_idx_mapping, idx_mapping_is_i32, is_draft
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, nullptr
                 );
             } else {
                 cert2_screen_gemv_v2_kernel<4, 48><<<144, 256, 0, st>>>(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    expanded_idx_mapping, idx_mapping_is_i32, is_draft
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, nullptr
                 );
             }
         } else {
@@ -3700,28 +4822,28 @@ extern "C" int cert2_quant_act_and_screen_v3(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    expanded_idx_mapping, idx_mapping_is_i32, is_draft
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, nullptr
                 );
             } else if (M == 2) {
                 cert2_screen_gemv_v2_kernel<2, 64><<<192, 256, 0, st>>>(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    expanded_idx_mapping, idx_mapping_is_i32, is_draft
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, nullptr
                 );
             } else if (M == 3) {
                 cert2_screen_gemv_v2_kernel<3, 64><<<144, 256, 0, st>>>(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    expanded_idx_mapping, idx_mapping_is_i32, is_draft
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, nullptr
                 );
             } else {
                 cert2_screen_gemv_v2_kernel<4, 64><<<144, 256, 0, st>>>(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
-                    expanded_idx_mapping, idx_mapping_is_i32, is_draft
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, nullptr
                 );
             }
         }
@@ -4139,12 +5261,452 @@ extern "C" int cert2_mtp_advance_step(
     return static_cast<int>(cudaGetLastError());
 }
 
+extern "C" int cert2_quant_act_and_screen_v4(
+    const void* x_bf16,
+    const int8_t* q_w,
+    const float* s_w,
+    const float* rw_err,
+    const float* rw_hat_norm,
+    const float* wmeta4,
+    int8_t* q_x,
+    float* s_x,
+    float* norm_x,
+    float* norm_err_x,
+    float* xmeta4,
+    float* ub_out,
+    float* local_lb_max,
+    float* cta_lb_buf,
+    int32_t* cta_arrival_cnt,
+    int64_t* packet_out,
+    int32_t* survivor_counts_to_zero,
+    const void* expanded_idx_mapping,
+    int idx_mapping_is_i32,
+    const float* temp_gpu,
+    const float* min_p_gpu,
+    const int64_t* seeds_gpu,
+    const void* pos_gpu,
+    int pos_is_i32,
+    int32_t* row_mode_buf,
+    float* row_temp_buf,
+    uint32_t* row_word_seed_buf,
+    int M,
+    int N,
+    int N_valid,
+    int K,
+    int vocab_start,
+    int max_num_reqs,
+    int is_draft,
+    int use_inline_gemv_quant,
+    void* stream
+) {
+    if (M <= 0 || N <= 0 || K <= 0 || (K % GROUP_K) != 0 || (K / GROUP_K) > MAX_GROUPS) {
+        return -2;
+    }
+    const int G = K / GROUP_K;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    ensure_cert2_all_smem_carveout();
+    ensure_cert2_v3_smem_carveout();
+    ensure_cert2_v4_smem_carveout();
+
+    const float4* wmeta4_aligned = (
+        wmeta4 != nullptr && (reinterpret_cast<uintptr_t>(wmeta4) & 15u) == 0u
+    )
+        ? reinterpret_cast<const float4*>(wmeta4)
+        : nullptr;
+    float4* xmeta4_aligned = (
+        xmeta4 != nullptr && (reinterpret_cast<uintptr_t>(xmeta4) & 15u) == 0u
+    )
+        ? reinterpret_cast<float4*>(xmeta4)
+        : nullptr;
+
+    if (
+        M <= 4
+        && N_valid > 0
+        && use_inline_gemv_quant != 0
+        && cta_lb_buf != nullptr
+        && cta_arrival_cnt != nullptr
+        && (wmeta4_aligned != nullptr || (s_w != nullptr && rw_err != nullptr && rw_hat_norm != nullptr))
+    ) {
+        g_last_screen_used_tma.store(0, std::memory_order_relaxed);
+        const uint16_t* x_u16 = static_cast<const uint16_t*>(x_bf16);
+        if (G <= 48) {
+            if (M == 1) {
+                cert2_screen_gemv_inline_quant_v3_kernel<1, 48><<<288, 256, 0, st>>>(
+                    x_u16, q_w, s_w, rw_err, rw_hat_norm, ub_out, local_lb_max,
+                    cta_lb_buf, cta_arrival_cnt, packet_out,
+                    expanded_idx_mapping, idx_mapping_is_i32,
+                    temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    wmeta4_aligned, survivor_counts_to_zero
+                );
+            } else if (M == 2) {
+                cert2_screen_gemv_inline_quant_v3_kernel<2, 48><<<192, 256, 0, st>>>(
+                    x_u16, q_w, s_w, rw_err, rw_hat_norm, ub_out, local_lb_max,
+                    cta_lb_buf, cta_arrival_cnt, packet_out,
+                    expanded_idx_mapping, idx_mapping_is_i32,
+                    temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    wmeta4_aligned, survivor_counts_to_zero
+                );
+            } else if (M == 3) {
+                cert2_screen_gemv_inline_quant_v3_kernel<3, 48><<<192, 256, 0, st>>>(
+                    x_u16, q_w, s_w, rw_err, rw_hat_norm, ub_out, local_lb_max,
+                    cta_lb_buf, cta_arrival_cnt, packet_out,
+                    expanded_idx_mapping, idx_mapping_is_i32,
+                    temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    wmeta4_aligned, survivor_counts_to_zero
+                );
+            } else {
+                cert2_screen_gemv_inline_quant_v3_kernel<4, 48><<<144, 256, 0, st>>>(
+                    x_u16, q_w, s_w, rw_err, rw_hat_norm, ub_out, local_lb_max,
+                    cta_lb_buf, cta_arrival_cnt, packet_out,
+                    expanded_idx_mapping, idx_mapping_is_i32,
+                    temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    wmeta4_aligned, survivor_counts_to_zero
+                );
+            }
+        } else {
+            if (M == 1) {
+                cert2_screen_gemv_inline_quant_v3_kernel<1, 64><<<288, 256, 0, st>>>(
+                    x_u16, q_w, s_w, rw_err, rw_hat_norm, ub_out, local_lb_max,
+                    cta_lb_buf, cta_arrival_cnt, packet_out,
+                    expanded_idx_mapping, idx_mapping_is_i32,
+                    temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    wmeta4_aligned, survivor_counts_to_zero
+                );
+            } else if (M == 2) {
+                cert2_screen_gemv_inline_quant_v3_kernel<2, 64><<<192, 256, 0, st>>>(
+                    x_u16, q_w, s_w, rw_err, rw_hat_norm, ub_out, local_lb_max,
+                    cta_lb_buf, cta_arrival_cnt, packet_out,
+                    expanded_idx_mapping, idx_mapping_is_i32,
+                    temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    wmeta4_aligned, survivor_counts_to_zero
+                );
+            } else if (M == 3) {
+                cert2_screen_gemv_inline_quant_v3_kernel<3, 64><<<144, 256, 0, st>>>(
+                    x_u16, q_w, s_w, rw_err, rw_hat_norm, ub_out, local_lb_max,
+                    cta_lb_buf, cta_arrival_cnt, packet_out,
+                    expanded_idx_mapping, idx_mapping_is_i32,
+                    temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    wmeta4_aligned, survivor_counts_to_zero
+                );
+            } else {
+                cert2_screen_gemv_inline_quant_v3_kernel<4, 64><<<144, 256, 0, st>>>(
+                    x_u16, q_w, s_w, rw_err, rw_hat_norm, ub_out, local_lb_max,
+                    cta_lb_buf, cta_arrival_cnt, packet_out,
+                    expanded_idx_mapping, idx_mapping_is_i32,
+                    temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
+                    row_mode_buf, M, N, N_valid, K, G, vocab_start, max_num_reqs, is_draft,
+                    wmeta4_aligned, survivor_counts_to_zero
+                );
+            }
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+
+    const int g_blocks = (G + 7) / 8;
+    cert2_prologue_quant_act_kernel<<<dim3(g_blocks, M), 256, 0, st>>>(
+        static_cast<const uint16_t*>(x_bf16),
+        M,
+        K,
+        G,
+        q_x,
+        s_x,
+        norm_x,
+        norm_err_x,
+        local_lb_max,
+        expanded_idx_mapping,
+        temp_gpu,
+        min_p_gpu,
+        seeds_gpu,
+        pos_gpu,
+        max_num_reqs,
+        row_mode_buf,
+        row_temp_buf,
+        row_word_seed_buf,
+        packet_out,
+        idx_mapping_is_i32,
+        pos_is_i32,
+        is_draft,
+        xmeta4_aligned,
+        survivor_counts_to_zero
+    );
+
+    if (N_valid <= 0) {
+        g_last_screen_used_tma.store(0, std::memory_order_relaxed);
+        return static_cast<int>(cudaGetLastError());
+    }
+
+    if (M <= 4) {
+        g_last_screen_used_tma.store(0, std::memory_order_relaxed);
+        if (G <= 48) {
+            if (M == 1) {
+                cert2_screen_gemv_v2_kernel<1, 48><<<288, 256, 0, st>>>(
+                    q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                    row_mode_buf, row_temp_buf, row_word_seed_buf,
+                    ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, wmeta4_aligned
+                );
+            } else if (M == 2) {
+                cert2_screen_gemv_v2_kernel<2, 48><<<192, 256, 0, st>>>(
+                    q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                    row_mode_buf, row_temp_buf, row_word_seed_buf,
+                    ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, wmeta4_aligned
+                );
+            } else if (M == 3) {
+                cert2_screen_gemv_v2_kernel<3, 48><<<192, 256, 0, st>>>(
+                    q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                    row_mode_buf, row_temp_buf, row_word_seed_buf,
+                    ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, wmeta4_aligned
+                );
+            } else {
+                cert2_screen_gemv_v2_kernel<4, 48><<<144, 256, 0, st>>>(
+                    q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                    row_mode_buf, row_temp_buf, row_word_seed_buf,
+                    ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, wmeta4_aligned
+                );
+            }
+        } else {
+            if (M == 1) {
+                cert2_screen_gemv_v2_kernel<1, 64><<<288, 256, 0, st>>>(
+                    q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                    row_mode_buf, row_temp_buf, row_word_seed_buf,
+                    ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, wmeta4_aligned
+                );
+            } else if (M == 2) {
+                cert2_screen_gemv_v2_kernel<2, 64><<<192, 256, 0, st>>>(
+                    q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                    row_mode_buf, row_temp_buf, row_word_seed_buf,
+                    ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, wmeta4_aligned
+                );
+            } else if (M == 3) {
+                cert2_screen_gemv_v2_kernel<3, 64><<<144, 256, 0, st>>>(
+                    q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                    row_mode_buf, row_temp_buf, row_word_seed_buf,
+                    ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, wmeta4_aligned
+                );
+            } else {
+                cert2_screen_gemv_v2_kernel<4, 64><<<144, 256, 0, st>>>(
+                    q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                    row_mode_buf, row_temp_buf, row_word_seed_buf,
+                    ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start,
+                    expanded_idx_mapping, idx_mapping_is_i32, is_draft, wmeta4_aligned
+                );
+            }
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+
+    const bool can_use_tma =
+        (cert2_compiled_with_sm121_tma() != 0)
+        && cert2_is_tma_enabled()
+        && (wmeta4_aligned != nullptr)
+        && (xmeta4_aligned != nullptr)
+        && (q_w != nullptr)
+        && (q_x != nullptr)
+        && ((reinterpret_cast<uintptr_t>(q_w) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(q_x) & 15u) == 0u);
+
+    const int n_tiles = (N_valid + 63) / 64;
+    if (can_use_tma) {
+        g_last_screen_used_tma.store(1, std::memory_order_relaxed);
+        if (M <= 16) {
+            cert2_screen_tc_s8_tma_kernel<16, 64><<<dim3(n_tiles, 1), 288, 0, st>>>(
+                q_w, wmeta4, q_x, xmeta4,
+                row_mode_buf, row_temp_buf, row_word_seed_buf,
+                ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start,
+                expanded_idx_mapping, idx_mapping_is_i32, is_draft
+            );
+        } else if (M <= 32) {
+            cert2_screen_tc_s8_tma_kernel<32, 64><<<dim3(n_tiles, 1), 288, 0, st>>>(
+                q_w, wmeta4, q_x, xmeta4,
+                row_mode_buf, row_temp_buf, row_word_seed_buf,
+                ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start,
+                expanded_idx_mapping, idx_mapping_is_i32, is_draft
+            );
+        } else {
+            const int m_tiles = (M + 63) / 64;
+            cert2_screen_tc_s8_tma_kernel<64, 64><<<dim3(n_tiles, m_tiles), 288, 0, st>>>(
+                q_w, wmeta4, q_x, xmeta4,
+                row_mode_buf, row_temp_buf, row_word_seed_buf,
+                ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start,
+                expanded_idx_mapping, idx_mapping_is_i32, is_draft
+            );
+        }
+    } else {
+        g_last_screen_used_tma.store(0, std::memory_order_relaxed);
+        if (M <= 16) {
+            cert2_screen_tc_s8_kernel<16, 64><<<dim3(n_tiles, 1), 256, 0, st>>>(
+                q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                row_mode_buf, row_temp_buf, row_word_seed_buf,
+                ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start,
+                expanded_idx_mapping, idx_mapping_is_i32, is_draft
+            );
+        } else if (M <= 32) {
+            cert2_screen_tc_s8_kernel<32, 64><<<dim3(n_tiles, 1), 256, 0, st>>>(
+                q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                row_mode_buf, row_temp_buf, row_word_seed_buf,
+                ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start,
+                expanded_idx_mapping, idx_mapping_is_i32, is_draft
+            );
+        } else {
+            const int m_tiles = (M + 63) / 64;
+            cert2_screen_tc_s8_kernel<64, 64><<<dim3(n_tiles, m_tiles), 256, 0, st>>>(
+                q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                row_mode_buf, row_temp_buf, row_word_seed_buf,
+                ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start,
+                expanded_idx_mapping, idx_mapping_is_i32, is_draft
+            );
+        }
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int cert2_local_argmax_bf12_v4(
+    const void* x_bf16,
+    const float* ub_in,
+    const float* lb_in,
+    int lb_tp_size,
+    const void* expanded_idx_mapping,
+    int idx_mapping_is_i32,
+    int32_t* greedy_survivor_rows,
+    int32_t* survivor_counts,
+    const uint8_t* bf12_packed_dense,
+    const int32_t* bf12_csr_row_ptr,
+    const uint32_t* bf12_csr_col_val,
+    uint32_t lut0,
+    uint32_t lut1,
+    uint32_t lut2,
+    uint32_t lut3,
+    int64_t* local_argmax_out,
+    int M,
+    int N,
+    int N_valid,
+    int K,
+    int vocab_start,
+    int row_stride,
+    int is_draft,
+    int skip_count_init,
+    void* stream
+) {
+    if (
+        M <= 0
+        || N <= 0
+        || N_valid < 0
+        || N_valid > N
+        || row_stride < N_valid
+        || K <= 0
+        || (K % GROUP_K) != 0
+        || (K / GROUP_K) > MAX_GROUPS
+        || lb_tp_size <= 0
+        || greedy_survivor_rows == nullptr
+        || survivor_counts == nullptr
+        || local_argmax_out == nullptr
+    ) {
+        return -2;
+    }
+    ensure_cert2_all_smem_carveout();
+    ensure_cert2_v4_smem_carveout();
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+
+    if (skip_count_init == 0) {
+        cert2_zero_i32_kernel<<<1, 128, 0, st>>>(survivor_counts, M);
+    }
+
+    const int sel_blocks = (max(1, N_valid) + 255) / 256;
+    cert2_select_survivors_unbounded_kernel<<<dim3(sel_blocks, M), 256, 0, st>>>(
+        ub_in,
+        lb_in,
+        lb_tp_size,
+        expanded_idx_mapping,
+        idx_mapping_is_i32,
+        greedy_survivor_rows,
+        survivor_counts,
+        local_argmax_out,
+        M,
+        N,
+        N_valid,
+        row_stride,
+        is_draft
+    );
+
+    if (N_valid > 0) {
+        const int ctas_per_row = min(32, max(1, 96 / M));
+        cert2_eval_bf12_survivors_local_argmax_kernel<<<dim3(ctas_per_row, M), 256, 0, st>>>(
+            static_cast<const uint16_t*>(x_bf16),
+            greedy_survivor_rows,
+            survivor_counts,
+            bf12_packed_dense,
+            bf12_csr_row_ptr,
+            bf12_csr_col_val,
+            lut0,
+            lut1,
+            lut2,
+            lut3,
+            local_argmax_out,
+            M,
+            K,
+            K / GROUP_K,
+            vocab_start,
+            row_stride
+        );
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int cert2_reduce_rank_argmax_v4(
+    const int64_t* gathered_local_argmax,
+    const void* idx_mapping,
+    int idx_mapping_is_i32,
+    int64_t* argmax_out,
+    float* max_logit_out,
+    int tp_size,
+    int M,
+    int org_vocab_size,
+    int is_draft,
+    void* stream
+) {
+    if (
+        M <= 0
+        || tp_size <= 0
+        || org_vocab_size <= 0
+        || gathered_local_argmax == nullptr
+        || argmax_out == nullptr
+    ) {
+        return -2;
+    }
+    cert2_reduce_rank_argmax_kernel<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        gathered_local_argmax,
+        idx_mapping,
+        idx_mapping_is_i32,
+        argmax_out,
+        max_logit_out,
+        tp_size,
+        M,
+        org_vocab_size,
+        is_draft
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
 #else  // !defined(__CUDACC__)
 
 // ---------------------------------------------------------------------------
-// Bit-Accurate Pure-C++17 (`-ffp-contract=off`) Host Implementation of ABI v2 + v3
+// Bit-Accurate Pure-C++17 (`-ffp-contract=off`) Host Implementation of ABI v2 + v3 + v4
 // Enables offline `0-ULP` execution of all `cert2_*` & `mtp_advance_step` C symbols
-// on non-CUDA hosts (e.g., Apple Silicon M3 Ultra).
+// (including `wmeta4`, 2-stage `mbarrier` `Cert2TcTmaSmem<BM, 64>` TMA ring simulation,
+// and unbounded `local_argmax -> reduce_rank_argmax`) on non-CUDA hosts (e.g., Apple Silicon M3 Ultra).
 // ---------------------------------------------------------------------------
 #include <algorithm>
 #include <cstring>
@@ -4364,6 +5926,164 @@ inline uint8_t host_lut_byte(uint32_t lut0, uint32_t lut1, uint32_t lut2, uint32
     return static_cast<uint8_t>((word >> ((idx & 3u) * 8u)) & 0xFFu);
 }
 
+inline int32_t host_dp4a_u32(uint32_t a, uint32_t b, int32_t acc) {
+    int8_t pa[4], pb[4];
+    std::memcpy(pa, &a, sizeof(uint32_t));
+    std::memcpy(pb, &b, sizeof(uint32_t));
+    return acc
+        + static_cast<int32_t>(pa[0]) * static_cast<int32_t>(pb[0])
+        + static_cast<int32_t>(pa[1]) * static_cast<int32_t>(pb[1])
+        + static_cast<int32_t>(pa[2]) * static_cast<int32_t>(pb[2])
+        + static_cast<int32_t>(pa[3]) * static_cast<int32_t>(pb[3]);
+}
+
+template <int BM>
+void host_screen_tc_s8_tma_grid(
+    const int8_t* q_w,
+    const float* wmeta4,
+    const int8_t* q_x,
+    const float* xmeta4,
+    const std::vector<int32_t>& modes,
+    const std::vector<float>& temps,
+    const std::vector<uint32_t>& wseeds,
+    float* ub_out,
+    float* local_lb_max,
+    int M,
+    int N,
+    int N_valid,
+    int K,
+    int G,
+    int vocab_start
+) {
+    constexpr int BN = 64;
+    const int n_tiles = (N_valid + BN - 1) / BN;
+    const int m_tiles = (M + BM - 1) / BM;
+
+    for (int by = 0; by < m_tiles; ++by) {
+        const int m0 = by * BM;
+        const int valid_m = std::min(BM, std::max(0, M - m0));
+        for (int bx = 0; bx < n_tiles; ++bx) {
+            const int n0 = bx * BN;
+            const int valid_n = std::min(BN, std::max(0, N_valid - n0));
+            if (valid_m <= 0 || valid_n <= 0) continue;
+
+            alignas(16) Cert2TcTmaSmem<BM, BN> sm{};
+            mbarrier_init_u64(&sm.mbar_full[0], 1u);
+            mbarrier_init_u64(&sm.mbar_full[1], 1u);
+            mbarrier_init_u64(&sm.mbar_empty[0], 1u);
+            mbarrier_init_u64(&sm.mbar_empty[1], 1u);
+
+            const uint32_t stage_tx_bytes =
+                static_cast<uint32_t>(valid_n + valid_m) * 144u;
+
+            auto produce_stage = [&](int gp) {
+                const int stp = gp & 1;
+                if (gp >= 2) {
+                    const uint32_t empty_parity = static_cast<uint32_t>(((gp - 2) >> 1) & 1);
+                    mbarrier_wait_parity(&sm.mbar_empty[stp], empty_parity);
+                }
+                mbarrier_expect_tx_only(&sm.mbar_full[stp], stage_tx_bytes);
+                for (int bn = 0; bn < valid_n; ++bn) {
+                    const size_t gn = static_cast<size_t>(n0 + bn);
+                    cp_async_bulk_g2s_evict_first(
+                        &sm.sm_qw[stp][bn][0],
+                        q_w + gn * static_cast<size_t>(K) + static_cast<size_t>(gp * GROUP_K),
+                        128u,
+                        &sm.mbar_full[stp]
+                    );
+                    cp_async_bulk_g2s_evict_first(
+                        &sm.sm_wmeta4[stp][bn][0],
+                        wmeta4 + (gn * static_cast<size_t>(G) + static_cast<size_t>(gp)) * 4u,
+                        16u,
+                        &sm.mbar_full[stp]
+                    );
+                }
+                for (int bm = 0; bm < valid_m; ++bm) {
+                    const size_t gm = static_cast<size_t>(m0 + bm);
+                    cp_async_bulk_g2s(
+                        &sm.sm_qx[stp][bm][0],
+                        q_x + gm * static_cast<size_t>(K) + static_cast<size_t>(gp * GROUP_K),
+                        128u,
+                        &sm.mbar_full[stp]
+                    );
+                    cp_async_bulk_g2s(
+                        &sm.sm_xmeta4[stp][bm][0],
+                        xmeta4 + (gm * static_cast<size_t>(G) + static_cast<size_t>(gp)) * 4u,
+                        16u,
+                        &sm.mbar_full[stp]
+                    );
+                }
+                tma_fence_acq_rel_cta();
+                mbarrier_arrive_u64(&sm.mbar_full[stp]);
+            };
+
+            float tile_ub[BM][BN]{};
+            float tile_lb[BM][BN]{};
+
+            // Prime stage 0 (`g = 0`) and overlap prefetch of `g + 1` into `st ^ 1` before consuming `st`:
+            produce_stage(0);
+            for (int g = 0; g < G; ++g) {
+                if (g + 1 < G) {
+                    produce_stage(g + 1);
+                }
+                const int cur_stage = g & 1;
+                const uint32_t full_parity = static_cast<uint32_t>((g >> 1) & 1);
+                mbarrier_wait_parity(&sm.mbar_full[cur_stage], full_parity);
+
+                for (int bm = 0; bm < valid_m; ++bm) {
+                    const float sx = sm.sm_xmeta4[cur_stage][bm][0];
+                    const float nx = sm.sm_xmeta4[cur_stage][bm][1];
+                    const float ne = sm.sm_xmeta4[cur_stage][bm][2];
+                    for (int bn = 0; bn < valid_n; ++bn) {
+                        int32_t dot = 0;
+                        for (int w = 0; w < 32; ++w) {
+                            dot = host_dp4a_u32(
+                                sm.sm_qx[cur_stage][bm][w],
+                                sm.sm_qw[cur_stage][bn][w],
+                                dot
+                            );
+                        }
+                        host_accum_group_interval(
+                            dot,
+                            sx, nx, ne,
+                            sm.sm_wmeta4[cur_stage][bn][0],
+                            sm.sm_wmeta4[cur_stage][bn][1],
+                            sm.sm_wmeta4[cur_stage][bn][2],
+                            tile_ub[bm][bn],
+                            tile_lb[bm][bn]
+                        );
+                    }
+                }
+
+                tma_fence_view_async_shared();
+                math_warps_sync_256();
+                mbarrier_arrive_u64(&sm.mbar_empty[cur_stage]);
+            }
+
+            for (int bm = 0; bm < valid_m; ++bm) {
+                const int gm = m0 + bm;
+                if (modes[gm] == kCert2ModeInactive) continue;
+                float best_lb = local_lb_max[gm];
+                for (int bn = 0; bn < valid_n; ++bn) {
+                    const int gn = n0 + bn;
+                    float ub_fin = host_fadd_ru(tile_ub[bm][bn], kSubnormSlackF32);
+                    float lb_fin = host_fsub_rd(tile_lb[bm][bn], kSubnormSlackF32);
+                    if (modes[gm] == kCert2ModeCoupledGumbel) {
+                        const float g_noise = host_gumbel_noise_f32(
+                            host_randint32(wseeds[gm], vocab_start + gn)
+                        );
+                        ub_fin = host_coupled_gumbel_hi(ub_fin, temps[gm], g_noise);
+                        lb_fin = host_coupled_gumbel_lo(lb_fin, temps[gm], g_noise);
+                    }
+                    ub_out[static_cast<size_t>(gm) * N + gn] = ub_fin;
+                    best_lb = std::fmax(best_lb, lb_fin);
+                }
+                local_lb_max[gm] = best_lb;
+            }
+        }
+    }
+}
+
 int host_quant_act_and_screen_impl(
     const void* x_bf16,
     const int8_t* q_w,
@@ -4393,7 +6113,11 @@ int host_quant_act_and_screen_impl(
     int K,
     int vocab_start,
     int max_num_reqs,
-    int is_draft
+    int is_draft,
+    const float* wmeta4 = nullptr,
+    float* xmeta4 = nullptr,
+    int32_t* survivor_counts_to_zero = nullptr,
+    bool allow_tma_sim = false
 ) {
     if (M <= 0 || N <= 0 || K <= 0 || (K % GROUP_K) != 0 || (K / GROUP_K) > MAX_GROUPS) {
         return -2;
@@ -4404,6 +6128,11 @@ int host_quant_act_and_screen_impl(
     if (packet_out != nullptr) {
         for (int i = 0; i <= M; ++i) {
             packet_out[i] = 0;
+        }
+    }
+    if (survivor_counts_to_zero != nullptr) {
+        for (int i = 0; i < M; ++i) {
+            survivor_counts_to_zero[i] = 0;
         }
     }
 
@@ -4455,9 +6184,16 @@ int host_quant_act_and_screen_impl(
             std::memset(q_x + static_cast<size_t>(m) * K, 0, static_cast<size_t>(K));
             for (int g = 0; g < G; ++g) {
                 const size_t idx = static_cast<size_t>(m) * G + g;
-                s_x[idx] = host_u32_to_f32(0x04800000u);
+                const float min_sc = host_u32_to_f32(0x04800000u);
+                s_x[idx] = min_sc;
                 norm_x[idx] = 0.0f;
                 norm_err_x[idx] = 0.0f;
+                if (xmeta4 != nullptr) {
+                    xmeta4[idx * 4u + 0u] = min_sc;
+                    xmeta4[idx * 4u + 1u] = 0.0f;
+                    xmeta4[idx * 4u + 2u] = 0.0f;
+                    xmeta4[idx * 4u + 3u] = 0.0f;
+                }
             }
             continue;
         }
@@ -4493,14 +6229,62 @@ int host_quant_act_and_screen_impl(
                 }
             }
             const size_t idx = static_cast<size_t>(m) * G + g;
+            const float nx_f = host_fsqrt_ru(lane_nx2[0]);
+            const float ne_f = host_fsqrt_ru(lane_ne2[0]);
             s_x[idx] = scale;
-            norm_x[idx] = host_fsqrt_ru(lane_nx2[0]);
-            norm_err_x[idx] = host_fsqrt_ru(lane_ne2[0]);
+            norm_x[idx] = nx_f;
+            norm_err_x[idx] = ne_f;
+            if (xmeta4 != nullptr) {
+                xmeta4[idx * 4u + 0u] = scale;
+                xmeta4[idx * 4u + 1u] = nx_f;
+                xmeta4[idx * 4u + 2u] = ne_f;
+                xmeta4[idx * 4u + 3u] = 0.0f;
+            }
         }
     }
 
-    if (N_valid <= 0) return 0;
+    if (N_valid <= 0) {
+        g_last_screen_used_tma.store(0, std::memory_order_relaxed);
+        return 0;
+    }
 
+    const bool use_wmeta4 = (
+        wmeta4 != nullptr && (reinterpret_cast<uintptr_t>(wmeta4) & 15u) == 0u
+    );
+    const bool can_use_tma =
+        allow_tma_sim
+        && (M >= 5)
+        && (cert2_compiled_with_sm121_tma() != 0)
+        && cert2_is_tma_enabled()
+        && use_wmeta4
+        && (xmeta4 != nullptr)
+        && ((reinterpret_cast<uintptr_t>(xmeta4) & 15u) == 0u)
+        && (q_w != nullptr)
+        && ((reinterpret_cast<uintptr_t>(q_w) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(q_x) & 15u) == 0u);
+
+    if (can_use_tma) {
+        g_last_screen_used_tma.store(1, std::memory_order_relaxed);
+        if (M <= 16) {
+            host_screen_tc_s8_tma_grid<16>(
+                q_w, wmeta4, q_x, xmeta4, modes, temps, wseeds,
+                ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start
+            );
+        } else if (M <= 32) {
+            host_screen_tc_s8_tma_grid<32>(
+                q_w, wmeta4, q_x, xmeta4, modes, temps, wseeds,
+                ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start
+            );
+        } else {
+            host_screen_tc_s8_tma_grid<64>(
+                q_w, wmeta4, q_x, xmeta4, modes, temps, wseeds,
+                ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start
+            );
+        }
+        return 0;
+    }
+
+    g_last_screen_used_tma.store(0, std::memory_order_relaxed);
     for (int m = 0; m < M; ++m) {
         if (modes[m] == kCert2ModeInactive) continue;
         float best_lb = -std::numeric_limits<float>::infinity();
@@ -4521,9 +6305,12 @@ int host_quant_act_and_screen_impl(
                     }
                     const size_t xm = static_cast<size_t>(m) * G + g;
                     const size_t wm = static_cast<size_t>(row) * G + g;
+                    const float sw  = use_wmeta4 ? wmeta4[wm * 4u + 0u] : s_w[wm];
+                    const float rwe = use_wmeta4 ? wmeta4[wm * 4u + 1u] : rw_err[wm];
+                    const float rwh = use_wmeta4 ? wmeta4[wm * 4u + 2u] : rw_hat_norm[wm];
                     host_accum_group_interval(
                         dot, s_x[xm], norm_x[xm], norm_err_x[xm],
-                        s_w[wm], rw_err[wm], rw_hat_norm[wm],
+                        sw, rwe, rwh,
                         ub_part[sub_g], lb_part[sub_g]
                     );
                 }
@@ -4546,9 +6333,12 @@ int host_quant_act_and_screen_impl(
                     }
                     const size_t xm = static_cast<size_t>(m) * G + g;
                     const size_t wm = static_cast<size_t>(row) * G + g;
+                    const float sw  = use_wmeta4 ? wmeta4[wm * 4u + 0u] : s_w[wm];
+                    const float rwe = use_wmeta4 ? wmeta4[wm * 4u + 1u] : rw_err[wm];
+                    const float rwh = use_wmeta4 ? wmeta4[wm * 4u + 2u] : rw_hat_norm[wm];
                     host_accum_group_interval(
                         dot, s_x[xm], norm_x[xm], norm_err_x[xm],
-                        s_w[wm], rw_err[wm], rw_hat_norm[wm],
+                        sw, rwe, rwh,
                         ub_acc, lb_acc
                     );
                 }
@@ -4744,7 +6534,113 @@ int host_compact_and_eval_bf12_impl(
 }  // namespace
 
 extern "C" int cert2_abi_version() {
-    return 3;
+    return 4;
+}
+
+extern "C" int cert2_has_sm121_tma() {
+    return cert2_compiled_with_sm121_tma();
+}
+
+extern "C" int cert2_last_screen_used_tma() {
+    return g_last_screen_used_tma.load(std::memory_order_relaxed);
+}
+
+extern "C" size_t cert2_screen_tma_smem_bytes(int bm) {
+    return cert2_query_tma_smem_bytes(bm);
+}
+
+extern "C" int cert2_pack_weights_v4(
+    const void* w_bf16,
+    int N,
+    int K,
+    int8_t* q_w,
+    float* s_w,
+    float* rw_err,
+    float* rw_hat_norm,
+    float* wmeta4,
+    void* stream
+) {
+    (void)stream;
+    if (N <= 0 || K <= 0 || (K % GROUP_K) != 0 || (K / GROUP_K) > MAX_GROUPS) {
+        return -2;
+    }
+    const int G = K / GROUP_K;
+    const double u_fp32 = 1.1920928955078125e-7;
+    const double ku = static_cast<double>(K) * u_fp32;
+    const double gamma_k = ku / (1.0 - ku);
+    const uint16_t* w_u16 = static_cast<const uint16_t*>(w_bf16);
+
+    for (int row = 0; row < N; ++row) {
+        for (int g = 0; g < G; ++g) {
+            const size_t base = static_cast<size_t>(row) * K + g * GROUP_K;
+            float amax = 0.0f;
+            for (int c = 0; c < GROUP_K; ++c) {
+                amax = std::fmax(amax, std::fabs(host_bf16_u16_to_f32(w_u16[base + c])));
+            }
+            const float scale = host_trunc16_ru(host_fdiv_ru(amax, 127.0f));
+            double lane_w2[32] = {0.0};
+            double lane_err2[32] = {0.0};
+            double lane_what2[32] = {0.0};
+            for (int lane = 0; lane < 32; ++lane) {
+                for (int j = 0; j < 4; ++j) {
+                    const float v = host_bf16_u16_to_f32(w_u16[base + lane * 4 + j]);
+                    const int8_t q = host_quant_i8_rn(v, scale);
+                    q_w[base + lane * 4 + j] = q;
+                    const float w_hat = scale * static_cast<float>(q);
+                    const double wd = static_cast<double>(v);
+                    const double whd = static_cast<double>(w_hat);
+                    const double ed = wd - whd;
+                    lane_w2[lane] += wd * wd;
+                    lane_err2[lane] += ed * ed;
+                    lane_what2[lane] += whd * whd;
+                }
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                for (int l = 0; l < off; ++l) {
+                    lane_w2[l] += lane_w2[l + off];
+                    lane_err2[l] += lane_err2[l + off];
+                    lane_what2[l] += lane_what2[l + off];
+                }
+            }
+            const size_t idx = static_cast<size_t>(row) * G + g;
+            const double err_bound = std::sqrt(lane_err2[0]) + gamma_k * std::sqrt(lane_w2[0]);
+            const float rwe_f = host_d2f_ru(err_bound);
+            const float rwh_f = host_d2f_ru(std::sqrt(lane_what2[0]));
+            if (s_w != nullptr) s_w[idx] = scale;
+            if (rw_err != nullptr) rw_err[idx] = rwe_f;
+            if (rw_hat_norm != nullptr) rw_hat_norm[idx] = rwh_f;
+            if (wmeta4 != nullptr) {
+                wmeta4[idx * 4u + 0u] = scale;
+                wmeta4[idx * 4u + 1u] = rwe_f;
+                wmeta4[idx * 4u + 2u] = rwh_f;
+                wmeta4[idx * 4u + 3u] = 0.0f;
+            }
+        }
+    }
+    return 0;
+}
+
+extern "C" int cert2_pack_wmeta4_from_planar(
+    const float* s_w,
+    const float* rw_err,
+    const float* rw_hat_norm,
+    float* wmeta4,
+    int N,
+    int G,
+    void* stream
+) {
+    (void)stream;
+    if (N <= 0 || G <= 0 || G > MAX_GROUPS || s_w == nullptr || rw_err == nullptr || rw_hat_norm == nullptr || wmeta4 == nullptr) {
+        return -2;
+    }
+    const size_t total = static_cast<size_t>(N) * static_cast<size_t>(G);
+    for (size_t idx = 0; idx < total; ++idx) {
+        wmeta4[idx * 4u + 0u] = s_w[idx];
+        wmeta4[idx * 4u + 1u] = rw_err[idx];
+        wmeta4[idx * 4u + 2u] = rw_hat_norm[idx];
+        wmeta4[idx * 4u + 3u] = 0.0f;
+    }
+    return 0;
 }
 
 extern "C" int cert2_pack_weights(
@@ -5507,6 +7403,302 @@ extern "C" int cert2_mtp_advance_step(
                     }
                 }
                 decode_slot_mappings[g * slot_mappings_stride0 + m] = slot;
+            }
+        }
+    }
+    return 0;
+}
+
+extern "C" int cert2_quant_act_and_screen_v4(
+    const void* x_bf16,
+    const int8_t* q_w,
+    const float* s_w,
+    const float* rw_err,
+    const float* rw_hat_norm,
+    const float* wmeta4,
+    int8_t* q_x,
+    float* s_x,
+    float* norm_x,
+    float* norm_err_x,
+    float* xmeta4,
+    float* ub_out,
+    float* local_lb_max,
+    float* cta_lb_buf,
+    int32_t* cta_arrival_cnt,
+    int64_t* packet_out,
+    int32_t* survivor_counts_to_zero,
+    const void* expanded_idx_mapping,
+    int idx_mapping_is_i32,
+    const float* temp_gpu,
+    const float* min_p_gpu,
+    const int64_t* seeds_gpu,
+    const void* pos_gpu,
+    int pos_is_i32,
+    int32_t* row_mode_buf,
+    float* row_temp_buf,
+    uint32_t* row_word_seed_buf,
+    int M,
+    int N,
+    int N_valid,
+    int K,
+    int vocab_start,
+    int max_num_reqs,
+    int is_draft,
+    int use_inline_gemv_quant,
+    void* stream
+) {
+    (void)cta_lb_buf;
+    (void)use_inline_gemv_quant;
+    (void)stream;
+    if (cta_arrival_cnt != nullptr) {
+        *cta_arrival_cnt = 0;
+    }
+    return host_quant_act_and_screen_impl(
+        x_bf16, q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+        ub_out, local_lb_max, packet_out, expanded_idx_mapping, idx_mapping_is_i32,
+        temp_gpu, min_p_gpu, seeds_gpu, pos_gpu, pos_is_i32,
+        row_mode_buf, row_temp_buf, row_word_seed_buf,
+        M, N, N_valid, K, vocab_start, max_num_reqs, is_draft,
+        wmeta4, xmeta4, survivor_counts_to_zero, true
+    );
+}
+
+extern "C" int cert2_local_argmax_bf12_v4(
+    const void* x_bf16,
+    const float* ub_in,
+    const float* lb_in,
+    int lb_tp_size,
+    const void* expanded_idx_mapping,
+    int idx_mapping_is_i32,
+    int32_t* greedy_survivor_rows,
+    int32_t* survivor_counts,
+    const uint8_t* bf12_packed_dense,
+    const int32_t* bf12_csr_row_ptr,
+    const uint32_t* bf12_csr_col_val,
+    uint32_t lut0,
+    uint32_t lut1,
+    uint32_t lut2,
+    uint32_t lut3,
+    int64_t* local_argmax_out,
+    int M,
+    int N,
+    int N_valid,
+    int K,
+    int vocab_start,
+    int row_stride,
+    int is_draft,
+    int skip_count_init,
+    void* stream
+) {
+    (void)stream;
+    if (
+        M <= 0
+        || N <= 0
+        || N_valid < 0
+        || N_valid > N
+        || row_stride < N_valid
+        || K <= 0
+        || (K % GROUP_K) != 0
+        || (K / GROUP_K) > MAX_GROUPS
+        || lb_tp_size <= 0
+        || greedy_survivor_rows == nullptr
+        || survivor_counts == nullptr
+        || local_argmax_out == nullptr
+    ) {
+        return -2;
+    }
+
+    if (skip_count_init == 0) {
+        for (int m = 0; m < M; ++m) {
+            survivor_counts[m] = 0;
+        }
+    }
+
+    constexpr uint64_t kEmptyPacked = (0xFF800000ull << 32) | 0xFFFFFFFFull;
+    for (int m = 0; m < M; ++m) {
+        local_argmax_out[m] = static_cast<int64_t>(kEmptyPacked);
+        if (is_draft != 0 && expanded_idx_mapping != nullptr) {
+            if (host_read_idx(expanded_idx_mapping, idx_mapping_is_i32, m) < 0) {
+                continue;
+            }
+        }
+        if (N_valid <= 0) continue;
+
+        float lb_star = lb_in[m];
+        for (int r = 1; r < lb_tp_size; ++r) {
+            const float v = lb_in[r * M + m];
+            if (std::isnan(v)) {
+                lb_star = v;
+            } else if (!std::isnan(lb_star)) {
+                lb_star = std::fmax(lb_star, v);
+            }
+        }
+
+        int cnt = survivor_counts[m];
+        for (int i = 0; i < N_valid; ++i) {
+            const float ub = ub_in[static_cast<size_t>(m) * N + i];
+            const bool survives = (ub >= lb_star) || std::isnan(ub) || std::isnan(lb_star);
+            if (survives) {
+                if (cnt < row_stride) {
+                    greedy_survivor_rows[static_cast<size_t>(m) * row_stride + cnt] = i;
+                }
+                ++cnt;
+            }
+        }
+        survivor_counts[m] = cnt;
+    }
+
+    if (N_valid <= 0) return 0;
+
+    const uint16_t* x_u16 = static_cast<const uint16_t*>(x_bf16);
+    const int KC = K / GROUP_K;
+    for (int m = 0; m < M; ++m) {
+        const int cnt = std::min(std::max(survivor_counts[m], 0), row_stride);
+        if (cnt <= 0) continue;
+
+        const uint16_t* x_row = x_u16 + static_cast<size_t>(m) * K;
+        float best_val = -std::numeric_limits<float>::infinity();
+        uint32_t best_gid = 0xFFFFFFFFu;
+
+        for (int slot = 0; slot < cnt; ++slot) {
+            const int row = greedy_survivor_rows[static_cast<size_t>(m) * row_stride + slot];
+            const int nt_idx = row >> 4;
+            const int half = (row >> 3) & 1;
+            const int r8 = row & 7;
+            float lane_acc[32];
+            for (int l = 0; l < 32; ++l) lane_acc[l] = 0.0f;
+
+            for (int kc_idx = 0; kc_idx < KC; ++kc_idx) {
+                const uint8_t* tile =
+                    bf12_packed_dense + (static_cast<size_t>(nt_idx) * KC + kc_idx) * 3072;
+                const uint8_t* sm_base = tile + half * 1024 + r8 * 128;
+                const uint8_t* exp_base = tile + 2048 + r8 * 128 + half * 16;
+                for (int quad = 0; quad < 4; ++quad) {
+                    for (int lane = 0; lane < 32; ++lane) {
+                        const int c = quad * 32 + lane;
+                        const uint8_t sm_byte = sm_base[c];
+                        const uint8_t exp_byte = exp_base[quad * 32 + (lane >> 1)];
+                        const uint32_t code = (lane & 1) ? ((exp_byte >> 4) & 0xFu) : (exp_byte & 0xFu);
+                        const uint16_t exp_u8 = static_cast<uint16_t>(
+                            host_lut_byte(lut0, lut1, lut2, lut3, code)
+                        );
+                        const uint16_t bf16_u16 =
+                            (static_cast<uint16_t>(sm_byte & 0x80u) << 8) |
+                            (exp_u8 << 7) |
+                            static_cast<uint16_t>(sm_byte & 0x7Fu);
+                        const float w_f = host_bf16_u16_to_f32(bf16_u16);
+                        const float x_f = host_bf16_u16_to_f32(x_row[kc_idx * 128 + c]);
+                        lane_acc[lane] += x_f * w_f;
+                    }
+                }
+            }
+
+            const int32_t p_start = bf12_csr_row_ptr[row];
+            const int32_t p_end = bf12_csr_row_ptr[row + 1];
+            for (int lane = 0; lane < 32; ++lane) {
+                for (int32_t p = p_start + lane; p < p_end; p += 32) {
+                    const uint32_t cv = bf12_csr_col_val[p];
+                    const uint32_t col = cv & 0xFFFFu;
+                    const uint16_t bf16_u16 = static_cast<uint16_t>(cv >> 16);
+                    lane_acc[lane] += host_bf16_u16_to_f32(x_row[col]) * host_bf16_u16_to_f32(bf16_u16);
+                }
+            }
+
+            for (int off = 16; off > 0; off >>= 1) {
+                for (int l = 0; l < off; ++l) {
+                    lane_acc[l] += lane_acc[l + off];
+                }
+            }
+
+            const float val = lane_acc[0];
+            const uint32_t gid = static_cast<uint32_t>(vocab_start + row);
+            if (!std::isnan(val)) {
+                if (
+                    best_gid == 0xFFFFFFFFu
+                    || (val > best_val)
+                    || (val == best_val && gid < best_gid)
+                ) {
+                    best_val = val;
+                    best_gid = gid;
+                }
+            }
+        }
+
+        if (best_gid != 0xFFFFFFFFu) {
+            const uint32_t val_bits = host_f32_to_u32(best_val);
+            const uint64_t packed =
+                (static_cast<uint64_t>(val_bits) << 32) | static_cast<uint64_t>(best_gid);
+            local_argmax_out[m] = static_cast<int64_t>(packed);
+        }
+    }
+    return 0;
+}
+
+extern "C" int cert2_reduce_rank_argmax_v4(
+    const int64_t* gathered_local_argmax,
+    const void* idx_mapping,
+    int idx_mapping_is_i32,
+    int64_t* argmax_out,
+    float* max_logit_out,
+    int tp_size,
+    int M,
+    int org_vocab_size,
+    int is_draft,
+    void* stream
+) {
+    (void)stream;
+    if (
+        M <= 0
+        || tp_size <= 0
+        || org_vocab_size <= 0
+        || gathered_local_argmax == nullptr
+        || argmax_out == nullptr
+    ) {
+        return -2;
+    }
+
+    for (int m = 0; m < M; ++m) {
+        if (is_draft != 0 && idx_mapping != nullptr) {
+            if (host_read_idx(idx_mapping, idx_mapping_is_i32, m) < 0) {
+                argmax_out[m] = 0;
+                if (max_logit_out != nullptr) {
+                    max_logit_out[m] = 0.0f;
+                }
+                continue;
+            }
+        }
+
+        float best_val = -std::numeric_limits<float>::infinity();
+        uint32_t best_gid = 0xFFFFFFFFu;
+        for (int r = 0; r < tp_size; ++r) {
+            const uint64_t entry = static_cast<uint64_t>(
+                gathered_local_argmax[static_cast<size_t>(r) * M + m]
+            );
+            const uint32_t gid = static_cast<uint32_t>(entry & 0xFFFFFFFFull);
+            const float val = host_u32_to_f32(static_cast<uint32_t>(entry >> 32));
+            if (gid < static_cast<uint32_t>(org_vocab_size) && !std::isnan(val)) {
+                if (
+                    best_gid == 0xFFFFFFFFu
+                    || (val > best_val)
+                    || (val == best_val && gid < best_gid)
+                ) {
+                    best_val = val;
+                    best_gid = gid;
+                }
+            }
+        }
+
+        if (best_gid == 0xFFFFFFFFu) {
+            argmax_out[m] = 0;
+            if (max_logit_out != nullptr) {
+                max_logit_out[m] = (is_draft != 0)
+                    ? 0.0f
+                    : std::numeric_limits<float>::quiet_NaN();
+            }
+        } else {
+            argmax_out[m] = static_cast<int64_t>(best_gid);
+            if (max_logit_out != nullptr) {
+                max_logit_out[m] = best_val;
             }
         }
     }
