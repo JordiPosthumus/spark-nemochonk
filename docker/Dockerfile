@@ -203,6 +203,8 @@ COPY scripts/probe_sm121_wave5.py /workspace/probe_sm121_wave5.py
 COPY scripts/probe_sm121_wave5.py /opt/spark-nemochonk/probe_sm121_wave5.py
 COPY scripts/probe_sm121_wave6.py /workspace/probe_sm121_wave6.py
 COPY scripts/probe_sm121_wave6.py /opt/spark-nemochonk/probe_sm121_wave6.py
+COPY scripts/probe_sm121_wave8.py /workspace/probe_sm121_wave8.py
+COPY scripts/probe_sm121_wave8.py /opt/spark-nemochonk/probe_sm121_wave8.py
 RUN chmod 0755 \
       /workspace/probe_sm121_wave1.py \
       /opt/spark-nemochonk/probe_sm121_wave1.py \
@@ -215,7 +217,9 @@ RUN chmod 0755 \
       /workspace/probe_sm121_wave5.py \
       /opt/spark-nemochonk/probe_sm121_wave5.py \
       /workspace/probe_sm121_wave6.py \
-      /opt/spark-nemochonk/probe_sm121_wave6.py
+      /opt/spark-nemochonk/probe_sm121_wave6.py \
+      /workspace/probe_sm121_wave8.py \
+      /opt/spark-nemochonk/probe_sm121_wave8.py
 RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/tilelang-wheels \
     --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/sparknet-wheels \
     --mount=type=bind,from=spark-nemochonk-builder,source=/opt/spark-nemochonk-wheels,target=/tmp/nemochonk-wheels \

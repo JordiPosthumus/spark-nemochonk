@@ -1048,16 +1048,22 @@ def _hook_speculator_propose(spec_cls: Any) -> None:
             self._nemochonk_draft_all_greedy = False
             return _call_base_propose(self, *args, **kwargs)
         self._nemochonk_draft_all_greedy = all_greedy
-        if not draft_ctx.is_draft:
-            draft_ctx = Cert2SamplingContext(
-                expanded_idx_mapping=draft_ctx.expanded_idx_mapping,
-                temperature_gpu=draft_ctx.temperature_gpu,
-                min_p_gpu=draft_ctx.min_p_gpu,
-                num_logit_rows=draft_ctx.num_logit_rows,
-                seeds_gpu=draft_ctx.seeds_gpu,
-                pos_gpu=draft_ctx.pos_gpu,
-                is_draft=True,
-            )
+        if isinstance(draft_ctx, Cert2SamplingContext):
+            if not draft_ctx.is_draft:
+                draft_ctx = Cert2SamplingContext(
+                    expanded_idx_mapping=draft_ctx.expanded_idx_mapping,
+                    temperature_gpu=draft_ctx.temperature_gpu,
+                    min_p_gpu=draft_ctx.min_p_gpu,
+                    num_logit_rows=draft_ctx.num_logit_rows,
+                    seeds_gpu=draft_ctx.seeds_gpu,
+                    pos_gpu=draft_ctx.pos_gpu,
+                    is_draft=True,
+                )
+        elif not getattr(draft_ctx, "is_draft", False):
+            try:
+                draft_ctx.is_draft = True
+            except AttributeError:
+                pass
         tok = _ACTIVE_CERT2_CTX.set(draft_ctx)
         try:
             return _call_base_propose(self, *args, **kwargs)

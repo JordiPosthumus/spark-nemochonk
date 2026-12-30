@@ -78,6 +78,7 @@ constexpr int kHeadKDim = 128;     // 8 key_lanes * 16 contiguous FP32 state ele
 constexpr int kHeadVDim = 64;      // 64 V-rows
 constexpr int kMaxHouseholder = 4; // NemoChonk uses num_householder = 3 (supports 1..4)
 constexpr int kMaxVecSlots = 16;   // 16 warps normalize up to 16 vectors (4 tokens x (1+3)) at once
+constexpr int kMaxSeqTokens = kMaxVecSlots / 2;  // chunk_cap <= 16 / (1 + 1) = 8 tokens/chunk
 static_assert(kRecThreads == kHeadVDim * 8, "Kernel B requires 64 V-rows x 8 K-lanes = 512 threads");
 
 struct PrepSharedMem {
@@ -87,6 +88,8 @@ struct PrepSharedMem {
 struct RecurrentSharedMem {
     float qk_vecs[kMaxVecSlots][kHeadKDim];
     float norm_sq[kHeadVDim];
+    float dec_mul[kMaxSeqTokens];
+    float b_beta[kMaxSeqTokens][kMaxHouseholder];
     float rstd_val;
 };
 
@@ -188,12 +191,66 @@ SGDP_HD void unpack_u32_to_bf16x2_f32(uint32_t w, float& lo, float& hi) {
     hi = bf16_to_f32(static_cast<uint16_t>(w >> 16));
 }
 
+// Vectorized 64-bit (`uint2` = 4 x BF16) read-only load with unaligned scalar fallback.
+SGDP_HD void load_bf16x4_f32_ldg(
+    const uint16_t* ptr,
+    float& f0,
+    float& f1,
+    float& f2,
+    float& f3
+) {
+#ifdef __CUDA_ARCH__
+    if ((reinterpret_cast<uintptr_t>(ptr) & 7u) == 0u) {
+        const uint2 v = __ldg(reinterpret_cast<const uint2*>(ptr));
+        unpack_u32_to_bf16x2_f32(v.x, f0, f1);
+        unpack_u32_to_bf16x2_f32(v.y, f2, f3);
+        return;
+    }
+    f0 = bf16_to_f32(__ldg(ptr + 0));
+    f1 = bf16_to_f32(__ldg(ptr + 1));
+    f2 = bf16_to_f32(__ldg(ptr + 2));
+    f3 = bf16_to_f32(__ldg(ptr + 3));
+#else
+    if ((reinterpret_cast<uintptr_t>(ptr) & 7u) == 0u) {
+        uint32_t w01 = 0u;
+        uint32_t w23 = 0u;
+        std::memcpy(&w01, ptr + 0, sizeof(uint32_t));
+        std::memcpy(&w23, ptr + 2, sizeof(uint32_t));
+        unpack_u32_to_bf16x2_f32(w01, f0, f1);
+        unpack_u32_to_bf16x2_f32(w23, f2, f3);
+        return;
+    }
+    f0 = bf16_to_f32(ptr[0]);
+    f1 = bf16_to_f32(ptr[1]);
+    f2 = bf16_to_f32(ptr[2]);
+    f3 = bf16_to_f32(ptr[3]);
+#endif
+}
+
 SGDP_HD float load_scalar_param_f32(const void* ptr, int64_t idx, int is_bf16) {
     if (is_bf16 != 0) {
         return bf16_to_f32(static_cast<const uint16_t*>(ptr)[idx]);
     }
     return static_cast<const float*>(ptr)[idx];
 }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+SGDP_DEV uint4 ld_stream_weight_u4(const uint16_t* ptr) {
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr));
+    return v;
+}
+
+SGDP_DEV uint32_t ld_stream_weight_u32(const uint32_t* ptr) {
+    uint32_t v;
+    asm("ld.global.cs.u32 %0, [%1];"
+        : "=r"(v)
+        : "l"(ptr));
+    return v;
+}
+#endif
 
 // Pack 8 BF16 values starting at `base + col` into 4 x uint32_t (zero-padded past `limit`).
 SGDP_HD void load_bf16x8_packed(
@@ -205,7 +262,7 @@ SGDP_HD void load_bf16x8_packed(
     if (col + 8 <= limit) {
 #ifdef __CUDA_ARCH__
         if ((reinterpret_cast<uintptr_t>(base + col) & 15u) == 0u) {
-            const uint4 v = *reinterpret_cast<const uint4*>(base + col);
+            const uint4 v = __ldg(reinterpret_cast<const uint4*>(base + col));
             out_w[0] = v.x;
             out_w[1] = v.y;
             out_w[2] = v.z;
@@ -231,6 +288,39 @@ SGDP_HD void load_bf16x8_packed(
             : 0u;
         out_w[w_i] = lo | (hi << 16);
     }
+}
+
+// Stream 8 cold `w_decay_beta` BF16 weights (`24.6 MiB` across 40 GDP layers) via `ld.global.cs.v4.u32`
+// (`L2::evict_first`) so single-use weight sweeps do not evict hot activations from GB10's 24 MiB L2.
+SGDP_HD void load_bf16x8_packed_stream_cs(
+    const uint16_t* base,
+    int col,
+    int limit,
+    uint32_t out_w[4]
+) {
+    if (col + 8 <= limit) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        if ((reinterpret_cast<uintptr_t>(base + col) & 15u) == 0u) {
+            const uint4 v = ld_stream_weight_u4(base + col);
+            out_w[0] = v.x;
+            out_w[1] = v.y;
+            out_w[2] = v.z;
+            out_w[3] = v.w;
+            return;
+        }
+        if ((reinterpret_cast<uintptr_t>(base + col) & 3u) == 0u) {
+            const uint32_t* p32 = reinterpret_cast<const uint32_t*>(base + col);
+            out_w[0] = ld_stream_weight_u32(p32 + 0);
+            out_w[1] = ld_stream_weight_u32(p32 + 1);
+            out_w[2] = ld_stream_weight_u32(p32 + 2);
+            out_w[3] = ld_stream_weight_u32(p32 + 3);
+            return;
+        }
+#endif
+        load_bf16x8_packed(base, col, limit, out_w);
+        return;
+    }
+    load_bf16x8_packed(base, col, limit, out_w);
 }
 
 SGDP_HD void unpack_bf16x8_f32(const uint32_t w[4], float out_f[8]) {
@@ -436,10 +526,11 @@ SGDP_HD void prep_conv_channel_exec(
     }
 
     const int64_t w_off = static_cast<int64_t>(c) * 4;
-    const float w0 = bf16_to_f32(conv_weight[w_off + 0]);
-    const float w1 = bf16_to_f32(conv_weight[w_off + 1]);
-    const float w2 = bf16_to_f32(conv_weight[w_off + 2]);
-    const float w3 = bf16_to_f32(conv_weight[w_off + 3]);
+    float w0 = 0.0f;
+    float w1 = 0.0f;
+    float w2 = 0.0f;
+    float w3 = 0.0f;
+    load_bf16x4_f32_ldg(conv_weight + w_off, w0, w1, w2, w3);
 
     uint16_t* cs_base = conv_state
         + slot * stride_cs_slot
@@ -520,7 +611,7 @@ SGDP_HD void prep_accum_k_tile_thread(
     float acc[kPrepBM]
 ) {
     uint32_t ww[4];
-    load_bf16x8_packed(
+    load_bf16x8_packed_stream_cs(
         w_decay_beta + static_cast<int64_t>(row) * stride_weight_row,
         k_tile_base + lane * 8,
         hidden_size,
@@ -565,6 +656,10 @@ SGDP_HD float compute_token_decay_factor(
         log_decay = decay_lower_bound;
     }
     return fp32_exp(log_decay);
+}
+
+SGDP_HD float compute_token_beta_factor(float raw_beta) {
+    return fp32_div(1.0f, fp32_add(1.0f, fp32_exp(-raw_beta)));
 }
 
 SGDP_HD float compute_rmsnorm_gated_row_pre(
@@ -907,10 +1002,11 @@ __global__ __launch_bounds__(kRecThreads, 1) void sm121_gdp_recurrent_gated_norm
                 : (k_ptr + tok * stride_k_tok + static_cast<int64_t>(head) * stride_k_h
                    + static_cast<int64_t>(v_kind - 1) * stride_k_u);
             const int col4 = warp_lane * 4;
-            float x0 = bf16_to_f32(src_vec[col4 + 0]);
-            float x1 = bf16_to_f32(src_vec[col4 + 1]);
-            float x2 = bf16_to_f32(src_vec[col4 + 2]);
-            float x3 = bf16_to_f32(src_vec[col4 + 3]);
+            float x0 = 0.0f;
+            float x1 = 0.0f;
+            float x2 = 0.0f;
+            float x3 = 0.0f;
+            load_bf16x4_f32_ldg(src_vec + col4, x0, x1, x2, x3);
 
             if (use_qk_l2norm != 0) {
                 const float s01 = fp32_add(fp32_mul(x0, x0), fp32_mul(x1, x1));
@@ -933,6 +1029,32 @@ __global__ __launch_bounds__(kRecThreads, 1) void sm121_gdp_recurrent_gated_norm
             smem.qk_vecs[warp_id][col4 + 2] = x2;
             smem.qk_vecs[warp_id][col4 + 3] = x3;
         }
+        // Warp 0 (`tid < c_len * vecs_per_tok <= 16`) precomputes uniform per-(token, u)
+        // `dec_mul` & `b_beta` ONCE into shared memory before the existing barrier
+        // (0 extra `__syncthreads()`, -99.8% SFU `expf`/`logf`/`fdiv` ops, 100% 0-ULP):
+        if (tid < c_len * vecs_per_tok) {
+            const int p_s = tid / vecs_per_tok;
+            const int v_s = tid % vecs_per_tok;
+            const int64_t tok_s = bos + c0 + p_s;
+            if (v_s == 0) {
+                const float raw_dec = load_scalar_param_f32(
+                    decay_ptr,
+                    tok_s * stride_g_tok + static_cast<int64_t>(head) * stride_g_hv,
+                    gate_logits_are_bf16
+                );
+                smem.dec_mul[p_s] = compute_token_decay_factor(
+                    raw_dec, a_exp, dt_b, has_decay_lower_bound, decay_lower_bound
+                );
+            } else {
+                const int u_s = v_s - 1;
+                const float raw_beta = load_scalar_param_f32(
+                    beta_ptr,
+                    tok_s * stride_b_tok + static_cast<int64_t>(head) * stride_b_hv + u_s * stride_b_u,
+                    gate_logits_are_bf16
+                );
+                smem.b_beta[p_s][u_s] = compute_token_beta_factor(raw_beta);
+            }
+        }
         __syncthreads();
 
         // Phase 2: Sequential token updates in FP32 registers + fused RMSNormGated epilogue.
@@ -940,12 +1062,7 @@ __global__ __launch_bounds__(kRecThreads, 1) void sm121_gdp_recurrent_gated_norm
             const int64_t pos = c0 + p_local;
             const int64_t tok = bos + pos;
 
-            const float raw_dec = load_scalar_param_f32(
-                decay_ptr, tok * stride_g_tok + static_cast<int64_t>(head) * stride_g_hv, gate_logits_are_bf16
-            );
-            const float dec_mul = compute_token_decay_factor(
-                raw_dec, a_exp, dt_b, has_decay_lower_bound, decay_lower_bound
-            );
+            const float dec_mul = smem.dec_mul[p_local];
             #pragma unroll
             for (int i = 0; i < 16; ++i) {
                 h_reg[i] = fp32_mul(h_reg[i], dec_mul);
@@ -963,12 +1080,7 @@ __global__ __launch_bounds__(kRecThreads, 1) void sm121_gdp_recurrent_gated_norm
                 const float b_v = bf16_to_f32(
                     v_ptr[tok * stride_v_tok + static_cast<int64_t>(head) * stride_v_hv + u * stride_v_u + row]
                 );
-                const float raw_beta = load_scalar_param_f32(
-                    beta_ptr,
-                    tok * stride_b_tok + static_cast<int64_t>(head) * stride_b_hv + u * stride_b_u,
-                    gate_logits_are_bf16
-                );
-                const float b_beta = fp32_div(1.0f, fp32_add(1.0f, fp32_exp(-raw_beta)));
+                const float b_beta = smem.b_beta[p_local][u];
                 const float b_delta = fp32_mul(fp32_sub(b_v, dot_hk), b_beta);
 
                 #pragma unroll
@@ -1365,10 +1477,13 @@ inline void host_run_recurrent_gated_norm_grid(
                     float lane_sq[32];
                     for (int wl = 0; wl < 32; ++wl) {
                         const int col4 = wl * 4;
-                        x_vals[wl][0] = bf16_to_f32(src_vec[col4 + 0]);
-                        x_vals[wl][1] = bf16_to_f32(src_vec[col4 + 1]);
-                        x_vals[wl][2] = bf16_to_f32(src_vec[col4 + 2]);
-                        x_vals[wl][3] = bf16_to_f32(src_vec[col4 + 3]);
+                        load_bf16x4_f32_ldg(
+                            src_vec + col4,
+                            x_vals[wl][0],
+                            x_vals[wl][1],
+                            x_vals[wl][2],
+                            x_vals[wl][3]
+                        );
                         const float s01 = fp32_add(
                             fp32_mul(x_vals[wl][0], x_vals[wl][0]),
                             fp32_mul(x_vals[wl][1], x_vals[wl][1])
@@ -1398,19 +1513,37 @@ inline void host_run_recurrent_gated_norm_grid(
                     }
                 }
 
+                // Warp 0 (`tid < c_len * vecs_per_tok`) precomputes uniform `dec_mul` & `b_beta` into `smem`:
+                for (int tid = 0; tid < c_len * vecs_per_tok; ++tid) {
+                    const int p_s = tid / vecs_per_tok;
+                    const int v_s = tid % vecs_per_tok;
+                    const int64_t tok_s = bos + c0 + p_s;
+                    if (v_s == 0) {
+                        const float raw_dec = load_scalar_param_f32(
+                            decay_ptr,
+                            tok_s * stride_g_tok + static_cast<int64_t>(head) * stride_g_hv,
+                            gate_logits_are_bf16
+                        );
+                        smem.dec_mul[p_s] = compute_token_decay_factor(
+                            raw_dec, a_exp, dt_b, has_decay_lower_bound, decay_lower_bound
+                        );
+                    } else {
+                        const int u_s = v_s - 1;
+                        const float raw_beta = load_scalar_param_f32(
+                            beta_ptr,
+                            tok_s * stride_b_tok + static_cast<int64_t>(head) * stride_b_hv + u_s * stride_b_u,
+                            gate_logits_are_bf16
+                        );
+                        smem.b_beta[p_s][u_s] = compute_token_beta_factor(raw_beta);
+                    }
+                }
+
                 // Phase 2: Sequential token recurrence + fused RMSNormGated epilogue.
                 for (int p_local = 0; p_local < c_len; ++p_local) {
                     const int64_t pos = c0 + p_local;
                     const int64_t tok = bos + pos;
 
-                    const float raw_dec = load_scalar_param_f32(
-                        decay_ptr,
-                        tok * stride_g_tok + static_cast<int64_t>(head) * stride_g_hv,
-                        gate_logits_are_bf16
-                    );
-                    const float dec_mul = compute_token_decay_factor(
-                        raw_dec, a_exp, dt_b, has_decay_lower_bound, decay_lower_bound
-                    );
+                    const float dec_mul = smem.dec_mul[p_local];
                     for (int row = 0; row < kHeadVDim; ++row) {
                         for (int kl = 0; kl < 8; ++kl) {
                             for (int i = 0; i < 16; ++i) {
@@ -1420,12 +1553,7 @@ inline void host_run_recurrent_gated_norm_grid(
                     }
 
                     for (int u = 0; u < num_householder; ++u) {
-                        const float raw_beta = load_scalar_param_f32(
-                            beta_ptr,
-                            tok * stride_b_tok + static_cast<int64_t>(head) * stride_b_hv + u * stride_b_u,
-                            gate_logits_are_bf16
-                        );
-                        const float b_beta = fp32_div(1.0f, fp32_add(1.0f, fp32_exp(-raw_beta)));
+                        const float b_beta = smem.b_beta[p_local][u];
 
                         for (int row = 0; row < kHeadVDim; ++row) {
                             float kl_dots[8];
@@ -1521,6 +1649,130 @@ inline void host_run_recurrent_gated_norm_grid(
 
 extern "C" int sm121_gdp_abi_version() {
     return 1;
+}
+
+// Host C++17 0-ULP proof entrypoint: verifies that warp-0 SMEM-precomputed `dec_mul` &
+// `b_beta` produce bit-for-bit identical IEEE-754 `uint32_t` float bits across all 512
+// CTA threads and all `c_len` tokens (`0-ULP`, `-99.8%` SFU ops).
+extern "C" int sm121_gdp_verify_uniform_sfu_dedup(
+    const void* decay_ptr,
+    int64_t stride_g_tok,
+    int64_t stride_g_hv,
+    const void* beta_ptr,
+    int64_t stride_b_tok,
+    int64_t stride_b_hv,
+    int64_t stride_b_u,
+    int gate_logits_are_bf16,
+    const void* a_log_ptr,
+    int a_log_is_bf16,
+    const void* dt_bias_ptr,
+    int dt_bias_is_bf16,
+    int num_tokens,
+    int local_v_heads,
+    int n_valid_heads,
+    int num_householder,
+    int has_decay_lower_bound,
+    float decay_lower_bound,
+    int64_t* out_legacy_sfu_ops,
+    int64_t* out_dedup_sfu_ops
+) {
+    if (
+        num_tokens <= 0
+        || local_v_heads <= 0
+        || n_valid_heads < 0
+        || n_valid_heads > local_v_heads
+        || num_householder <= 0
+        || num_householder > kMaxHouseholder
+    ) {
+        return -2;
+    }
+    const int vecs_per_tok = 1 + num_householder;
+    const int chunk_cap = kMaxVecSlots / vecs_per_tok;
+    int64_t legacy_ops = 0;
+    int64_t dedup_ops = 0;
+
+    for (int head = 0; head < n_valid_heads; ++head) {
+        const float a_exp = fp32_exp(load_scalar_param_f32(a_log_ptr, head, a_log_is_bf16));
+        const float dt_b = load_scalar_param_f32(dt_bias_ptr, head, dt_bias_is_bf16);
+
+        for (int c0 = 0; c0 < num_tokens; c0 += chunk_cap) {
+            const int c_len = (num_tokens - c0 < chunk_cap) ? (num_tokens - c0) : chunk_cap;
+            RecurrentSharedMem smem{};
+
+            for (int tid = 0; tid < c_len * vecs_per_tok; ++tid) {
+                const int p_s = tid / vecs_per_tok;
+                const int v_s = tid % vecs_per_tok;
+                const int64_t tok_s = c0 + p_s;
+                if (v_s == 0) {
+                    const float raw_dec = load_scalar_param_f32(
+                        decay_ptr,
+                        tok_s * stride_g_tok + static_cast<int64_t>(head) * stride_g_hv,
+                        gate_logits_are_bf16
+                    );
+                    smem.dec_mul[p_s] = compute_token_decay_factor(
+                        raw_dec, a_exp, dt_b, has_decay_lower_bound, decay_lower_bound
+                    );
+                    // 2x expf + 1x logf (worst-case x_dec <= 20)
+                    dedup_ops += 3;
+                } else {
+                    const int u_s = v_s - 1;
+                    const float raw_beta = load_scalar_param_f32(
+                        beta_ptr,
+                        tok_s * stride_b_tok + static_cast<int64_t>(head) * stride_b_hv + u_s * stride_b_u,
+                        gate_logits_are_bf16
+                    );
+                    smem.b_beta[p_s][u_s] = compute_token_beta_factor(raw_beta);
+                    // 1x expf + 1x fdiv
+                    dedup_ops += 2;
+                }
+            }
+
+            for (int p_local = 0; p_local < c_len; ++p_local) {
+                const int64_t tok = c0 + p_local;
+                uint32_t smem_dec_bits = 0u;
+                std::memcpy(&smem_dec_bits, &smem.dec_mul[p_local], sizeof(uint32_t));
+                uint32_t smem_beta_bits[kMaxHouseholder] = {};
+                for (int u = 0; u < num_householder; ++u) {
+                    std::memcpy(&smem_beta_bits[u], &smem.b_beta[p_local][u], sizeof(uint32_t));
+                }
+
+                for (int tid = 0; tid < kRecThreads; ++tid) {
+                    const float raw_dec = load_scalar_param_f32(
+                        decay_ptr,
+                        tok * stride_g_tok + static_cast<int64_t>(head) * stride_g_hv,
+                        gate_logits_are_bf16
+                    );
+                    const float leg_dec = compute_token_decay_factor(
+                        raw_dec, a_exp, dt_b, has_decay_lower_bound, decay_lower_bound
+                    );
+                    legacy_ops += 3;
+                    uint32_t leg_dec_bits = 0u;
+                    std::memcpy(&leg_dec_bits, &leg_dec, sizeof(uint32_t));
+                    if (leg_dec_bits != smem_dec_bits) {
+                        return 1;
+                    }
+
+                    for (int u = 0; u < num_householder; ++u) {
+                        const float raw_beta = load_scalar_param_f32(
+                            beta_ptr,
+                            tok * stride_b_tok + static_cast<int64_t>(head) * stride_b_hv + u * stride_b_u,
+                            gate_logits_are_bf16
+                        );
+                        const float leg_beta = fp32_div(1.0f, fp32_add(1.0f, fp32_exp(-raw_beta)));
+                        legacy_ops += 2;
+                        uint32_t leg_beta_bits = 0u;
+                        std::memcpy(&leg_beta_bits, &leg_beta, sizeof(uint32_t));
+                        if (leg_beta_bits != smem_beta_bits[u]) {
+                            return 2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (out_legacy_sfu_ops != nullptr) *out_legacy_sfu_ops = legacy_ops;
+    if (out_dedup_sfu_ops != nullptr) *out_dedup_sfu_ops = dedup_ops;
+    return 0;
 }
 
 extern "C" int sm121_gdp_prep_launch(

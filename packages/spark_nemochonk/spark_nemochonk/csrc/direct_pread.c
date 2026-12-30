@@ -46,6 +46,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__aarch64__) && (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+#include <arm_neon.h>
+#endif
+
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<linux/io_uring.h>) && __has_include(<sys/syscall.h>)
 #include <linux/io_uring.h>
@@ -74,6 +78,8 @@
 
 #define DP_CUDA_MEMCPY_HOST_TO_DEVICE 1
 #define DP_CUDA_STREAM_NON_BLOCKING 1U
+#define DP_CUDA_EVENT_DISABLE_TIMING 2U
+#define DP_DMA_PIPELINE_WINDOW 4U
 
 typedef int (*cuda_set_device_fn)(int);
 typedef int (*cuda_get_device_fn)(int*);
@@ -82,6 +88,10 @@ typedef int (*cuda_host_unregister_fn)(void*);
 typedef int (*cuda_stream_create_flags_fn)(void**, unsigned int);
 typedef int (*cuda_stream_destroy_fn)(void*);
 typedef int (*cuda_stream_sync_fn)(void*);
+typedef int (*cuda_event_create_flags_fn)(void**, unsigned int);
+typedef int (*cuda_event_destroy_fn)(void*);
+typedef int (*cuda_event_record_fn)(void*, void*);
+typedef int (*cuda_event_sync_fn)(void*);
 typedef int (*cuda_memcpy_async_fn)(void*, const void*, size_t, int, void*);
 typedef int (*cuda_memcpy_2d_async_fn)(
     void*, size_t, const void*, size_t, size_t, size_t, int, void*
@@ -96,6 +106,10 @@ typedef struct {
     cuda_stream_create_flags_fn fn_stream_create;
     cuda_stream_destroy_fn fn_stream_destroy;
     cuda_stream_sync_fn fn_stream_sync;
+    cuda_event_create_flags_fn fn_event_create;
+    cuda_event_destroy_fn fn_event_destroy;
+    cuda_event_record_fn fn_event_record;
+    cuda_event_sync_fn fn_event_sync;
     cuda_memcpy_async_fn fn_memcpy_async;
     cuda_memcpy_2d_async_fn fn_memcpy_2d_async;
 } dp_cudart_t;
@@ -121,6 +135,11 @@ static void dp_load_cudart(dp_cudart_t* rt) {
         (cuda_stream_create_flags_fn)dlsym(rt->handle, "cudaStreamCreateWithFlags");
     rt->fn_stream_destroy = (cuda_stream_destroy_fn)dlsym(rt->handle, "cudaStreamDestroy");
     rt->fn_stream_sync = (cuda_stream_sync_fn)dlsym(rt->handle, "cudaStreamSynchronize");
+    rt->fn_event_create =
+        (cuda_event_create_flags_fn)dlsym(rt->handle, "cudaEventCreateWithFlags");
+    rt->fn_event_destroy = (cuda_event_destroy_fn)dlsym(rt->handle, "cudaEventDestroy");
+    rt->fn_event_record = (cuda_event_record_fn)dlsym(rt->handle, "cudaEventRecord");
+    rt->fn_event_sync = (cuda_event_sync_fn)dlsym(rt->handle, "cudaEventSynchronize");
     rt->fn_memcpy_async = (cuda_memcpy_async_fn)dlsym(rt->handle, "cudaMemcpyAsync");
     rt->fn_memcpy_2d_async =
         (cuda_memcpy_2d_async_fn)dlsym(rt->handle, "cudaMemcpy2DAsync");
@@ -858,6 +877,10 @@ typedef struct {
 
     dp_cudart_t cudart;
     void* cuda_stream;
+    void* slot_events[DP_BOUNCE_SLOTS];
+    bool has_slot_events;
+    uint64_t event_syncs;
+    uint64_t stream_syncs;
 
 #ifdef DP_HAVE_LINUX_IO_URING
     dp_uring_t uring;
@@ -923,14 +946,71 @@ typedef struct {
     double execution_seconds;
 } dp_bounce_stats_t;
 
+/* Vectorized reverse in-place BF16 -> IEEE-754 FP32 (`(uint32_t)bf16 << 16`) expansion:
+ * - AArch64 NEON (`vshll_n_u16` / `vshll_high_n_u16`) on Grace ARMv9 & Apple Silicon M-series
+ * - 64-bit 4-element SWAR fallback on little-endian non-AArch64 hosts + exact scalar tail. */
 static void expand_bf16_inplace(char* destination, int64_t bytes) {
-    for (int64_t i = bytes / 2; i > 0;) {
+    int64_t i = bytes / 2;
+    if (i <= 0) return;
+
+#if defined(__aarch64__) && (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+    if (((uintptr_t)destination & 3U) == 0U) {
+        while ((i & 3) != 0) {
+            --i;
+            uint16_t bf16;
+            memcpy(&bf16, destination + 2 * i, sizeof(bf16));
+            uint32_t fp32 = (uint32_t)bf16 << 16;
+            memcpy(destination + 4 * i, &fp32, sizeof(fp32));
+        }
+        while (i >= 8) {
+            i -= 8;
+            const uint16x8_t v16 =
+                vld1q_u16((const uint16_t*)(const void*)(destination + 2 * i));
+            const uint32x4_t lo32 = vshll_n_u16(vget_low_u16(v16), 16);
+            const uint32x4_t hi32 = vshll_high_n_u16(v16, 16);
+            vst1q_u32((uint32_t*)(void*)(destination + 4 * i), lo32);
+            vst1q_u32((uint32_t*)(void*)(destination + 4 * (i + 4)), hi32);
+        }
+        if (i >= 4) {
+            i -= 4;
+            const uint16x4_t v16_4 =
+                vld1_u16((const uint16_t*)(const void*)(destination + 2 * i));
+            const uint32x4_t v32_4 = vshll_n_u16(v16_4, 16);
+            vst1q_u32((uint32_t*)(void*)(destination + 4 * i), v32_4);
+        }
+    }
+#endif
+
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    while (i >= 4) {
+        i -= 4;
+        uint64_t raw64 = 0ULL;
+        memcpy(&raw64, destination + 2 * i, sizeof(raw64));
+        const uint64_t out_lo =
+            ((raw64 & 0x0000FFFFULL) << 16) | ((raw64 & 0xFFFF0000ULL) << 32);
+        const uint64_t hi32 = raw64 >> 32;
+        const uint64_t out_hi =
+            ((hi32 & 0x0000FFFFULL) << 16) | ((hi32 & 0xFFFF0000ULL) << 32);
+        memcpy(destination + 4 * i, &out_lo, sizeof(out_lo));
+        memcpy(destination + 4 * (i + 2), &out_hi, sizeof(out_hi));
+    }
+#endif
+
+    while (i > 0) {
         --i;
         uint16_t bf16;
         memcpy(&bf16, destination + 2 * i, sizeof(bf16));
         uint32_t fp32 = (uint32_t)bf16 << 16;
         memcpy(destination + 4 * i, &fp32, sizeof(fp32));
     }
+}
+
+int dp_expand_bf16_inplace(void* destination, int64_t bf16_bytes) {
+    if (!destination || bf16_bytes < 0 || (bf16_bytes & 1) != 0) {
+        return -EINVAL;
+    }
+    expand_bf16_inplace((char*)destination, bf16_bytes);
+    return 0;
 }
 
 static void* dp_bounce_read_worker(void* opaque) {
@@ -1012,12 +1092,194 @@ static void* dp_bounce_read_worker(void* opaque) {
     }
 }
 
+typedef struct {
+    unsigned slot_idx;
+    uint64_t payload;
+    bool is_strided;
+} dp_inflight_dma_t;
+
+static int dp_copy_one_slot(
+    dp_bounce_t* ring,
+    unsigned idx,
+    const dp_bounce_slot_t* slot,
+    bool* out_queued_cuda
+) {
+    *out_queued_cuda = false;
+    char* buffer = (char*)ring->buffers + (size_t)idx * DP_BOUNCE_SLOT_BYTES;
+    char* source = buffer + slot->delta;
+    size_t width = slot->row_bytes;
+    size_t spitch = (slot->rows > 1) ? slot->src_pitch : width;
+
+    if (slot->expand_bf16) {
+        for (int64_t r = 0; r < slot->rows; ++r) {
+            memmove(
+                buffer + (size_t)r * width,
+                source + (size_t)r * spitch,
+                width
+            );
+        }
+        expand_bf16_inplace(buffer, slot->rows * (int64_t)width);
+        source = buffer;
+        width *= 2;
+        spitch = width;
+    }
+
+    size_t dpitch = (slot->rows > 1) ? slot->dst_pitch : width;
+    if (slot->dst_is_cuda) {
+        if (!ring->cuda_stream || !ring->cudart.fn_memcpy_2d_async ||
+            !ring->cudart.fn_memcpy_async) {
+            return -ENODEV;
+        }
+        int crc = 0;
+        if (slot->rows == 1 || (spitch == width && dpitch == width)) {
+            crc = ring->cudart.fn_memcpy_async(
+                slot->dst,
+                source,
+                width * (size_t)slot->rows,
+                DP_CUDA_MEMCPY_HOST_TO_DEVICE,
+                ring->cuda_stream
+            );
+        } else {
+            crc = ring->cudart.fn_memcpy_2d_async(
+                slot->dst,
+                dpitch,
+                source,
+                spitch,
+                width,
+                (size_t)slot->rows,
+                DP_CUDA_MEMCPY_HOST_TO_DEVICE,
+                ring->cuda_stream
+            );
+        }
+        if (crc != 0) {
+            return -EIO;
+        }
+        *out_queued_cuda = true;
+        return 0;
+    }
+
+    if (slot->rows == 1 || (spitch == width && dpitch == width)) {
+        memcpy(slot->dst, source, width * (size_t)slot->rows);
+    } else {
+        for (int64_t r = 0; r < slot->rows; ++r) {
+            memcpy(
+                slot->dst + (size_t)r * dpitch,
+                source + (size_t)r * spitch,
+                width
+            );
+        }
+    }
+    return 0;
+}
+
 static void* dp_bounce_copy_worker(void* opaque) {
     dp_bounce_t* ring = (dp_bounce_t*)opaque;
     if (ring->device >= 0 && ring->cudart.fn_set_device) {
         (void)ring->cudart.fn_set_device(ring->device);
     }
 
+    if (ring->has_slot_events) {
+        dp_inflight_dma_t dma_q[DP_DMA_PIPELINE_WINDOW];
+        unsigned dma_head = 0U;
+        unsigned dma_count = 0U;
+
+        pthread_mutex_lock(&ring->mtx);
+        for (;;) {
+            /* Retire oldest per-slot CUDA event when the 4-slot DMA window is full,
+             * when draining the tail (`ready_count == 0`), or on error. */
+            if (dma_count >= DP_DMA_PIPELINE_WINDOW ||
+                (dma_count > 0U && (ring->ready_count == 0U || ring->copy_err != 0))) {
+                dp_inflight_dma_t oldest = dma_q[dma_head];
+                dma_head = (dma_head + 1U) % DP_DMA_PIPELINE_WINDOW;
+                dma_count--;
+                pthread_mutex_unlock(&ring->mtx);
+
+                int sync_rc = ring->cudart.fn_event_sync(ring->slot_events[oldest.slot_idx]);
+
+                pthread_mutex_lock(&ring->mtx);
+                ring->event_syncs++;
+                if (sync_rc != 0 && ring->copy_err == 0) {
+                    ring->copy_err = -EIO;
+                } else if (sync_rc == 0) {
+                    ring->bounced_bytes += oldest.payload;
+                    if (oldest.is_strided) ring->strided_bytes += oldest.payload;
+                }
+                ring->free_slots[ring->free_count++] = oldest.slot_idx;
+                ring->in_flight--;
+                pthread_cond_broadcast(&ring->cv_avail);
+                if (ring->in_flight == 0U) {
+                    pthread_cond_signal(&ring->cv_drained);
+                }
+                continue;
+            }
+
+            while (ring->ready_count == 0U && !ring->stopping) {
+                pthread_cond_wait(&ring->cv_ready, &ring->mtx);
+            }
+            if (ring->ready_count == 0U && ring->stopping) {
+                break;
+            }
+
+            unsigned idx = ring->ready_slots[ring->ready_head++ % DP_BOUNCE_SLOTS];
+            ring->ready_count--;
+            dp_bounce_slot_t slot = ring->slots[idx];
+            int prior_err = ring->copy_err;
+            pthread_mutex_unlock(&ring->mtx);
+
+            if (prior_err != 0) {
+                pthread_mutex_lock(&ring->mtx);
+                ring->free_slots[ring->free_count++] = idx;
+                ring->in_flight--;
+                pthread_cond_broadcast(&ring->cv_avail);
+                if (ring->in_flight == 0U) {
+                    pthread_cond_signal(&ring->cv_drained);
+                }
+                continue;
+            }
+
+            bool queued_cuda = false;
+            int crc = dp_copy_one_slot(ring, idx, &slot, &queued_cuda);
+            if (crc == 0 && queued_cuda) {
+                if (ring->cudart.fn_event_record(ring->slot_events[idx], ring->cuda_stream) != 0) {
+                    crc = -EIO;
+                    if (ring->cudart.fn_stream_sync) {
+                        (void)ring->cudart.fn_stream_sync(ring->cuda_stream);
+                    }
+                }
+            }
+
+            uint64_t payload = (uint64_t)slot.rows * (uint64_t)slot.row_bytes;
+            pthread_mutex_lock(&ring->mtx);
+            if (crc != 0) {
+                if (ring->copy_err == 0) ring->copy_err = crc;
+                ring->free_slots[ring->free_count++] = idx;
+                ring->in_flight--;
+                pthread_cond_broadcast(&ring->cv_avail);
+                if (ring->in_flight == 0U) {
+                    pthread_cond_signal(&ring->cv_drained);
+                }
+            } else if (queued_cuda) {
+                unsigned tail_pos = (dma_head + dma_count) % DP_DMA_PIPELINE_WINDOW;
+                dma_q[tail_pos].slot_idx = idx;
+                dma_q[tail_pos].payload = payload;
+                dma_q[tail_pos].is_strided = (slot.rows > 1);
+                dma_count++;
+            } else {
+                ring->bounced_bytes += payload;
+                if (slot.rows > 1) ring->strided_bytes += payload;
+                ring->free_slots[ring->free_count++] = idx;
+                ring->in_flight--;
+                pthread_cond_broadcast(&ring->cv_avail);
+                if (ring->in_flight == 0U) {
+                    pthread_cond_signal(&ring->cv_drained);
+                }
+            }
+        }
+        pthread_mutex_unlock(&ring->mtx);
+        return NULL;
+    }
+
+    /* Fallback path when `cudaEvent*` symbols are absent (e.g. CPU mode or minimal mock CUDART): */
     pthread_mutex_lock(&ring->mtx);
     for (;;) {
         while (ring->ready_count == 0 && !ring->stopping) {
@@ -1046,77 +1308,19 @@ static void* dp_bounce_copy_worker(void* opaque) {
 
         for (unsigned b = 0; b < batch_count; ++b) {
             if (local_err != 0) break;
-            unsigned idx = batch_indices[b];
-            dp_bounce_slot_t slot = batch_slots[b];
-            char* buffer = (char*)ring->buffers + (size_t)idx * DP_BOUNCE_SLOT_BYTES;
-            char* source = buffer + slot.delta;
-            size_t width = slot.row_bytes;
-            size_t spitch = (slot.rows > 1) ? slot.src_pitch : width;
-
-            if (slot.expand_bf16) {
-                for (int64_t r = 0; r < slot.rows; ++r) {
-                    memmove(
-                        buffer + (size_t)r * width,
-                        source + (size_t)r * spitch,
-                        width
-                    );
-                }
-                expand_bf16_inplace(buffer, slot.rows * (int64_t)width);
-                source = buffer;
-                width *= 2;
-                spitch = width;
+            bool queued_cuda = false;
+            int crc = dp_copy_one_slot(ring, batch_indices[b], &batch_slots[b], &queued_cuda);
+            if (crc != 0) {
+                local_err = crc;
+                break;
             }
-
-            size_t dpitch = (slot.rows > 1) ? slot.dst_pitch : width;
-            if (slot.dst_is_cuda) {
-                if (!ring->cuda_stream || !ring->cudart.fn_memcpy_2d_async ||
-                    !ring->cudart.fn_memcpy_async) {
-                    local_err = -ENODEV;
-                    break;
-                }
-                int crc = 0;
-                if (slot.rows == 1 || (spitch == width && dpitch == width)) {
-                    crc = ring->cudart.fn_memcpy_async(
-                        slot.dst,
-                        source,
-                        width * (size_t)slot.rows,
-                        DP_CUDA_MEMCPY_HOST_TO_DEVICE,
-                        ring->cuda_stream
-                    );
-                } else {
-                    crc = ring->cudart.fn_memcpy_2d_async(
-                        slot.dst,
-                        dpitch,
-                        source,
-                        spitch,
-                        width,
-                        (size_t)slot.rows,
-                        DP_CUDA_MEMCPY_HOST_TO_DEVICE,
-                        ring->cuda_stream
-                    );
-                }
-                if (crc != 0) {
-                    local_err = -EIO;
-                    break;
-                }
+            if (queued_cuda) {
                 used_cuda_stream = true;
-            } else {
-                if (slot.rows == 1 || (spitch == width && dpitch == width)) {
-                    memcpy(slot.dst, source, width * (size_t)slot.rows);
-                } else {
-                    for (int64_t r = 0; r < slot.rows; ++r) {
-                        memcpy(
-                            slot.dst + (size_t)r * dpitch,
-                            source + (size_t)r * spitch,
-                            width
-                        );
-                    }
-                }
             }
-
-            uint64_t payload = (uint64_t)slot.rows * (uint64_t)slot.row_bytes;
+            uint64_t payload =
+                (uint64_t)batch_slots[b].rows * (uint64_t)batch_slots[b].row_bytes;
             bounced += payload;
-            if (slot.rows > 1) strided += payload;
+            if (batch_slots[b].rows > 1) strided += payload;
         }
 
         if (used_cuda_stream && ring->cudart.fn_stream_sync) {
@@ -1126,6 +1330,9 @@ static void* dp_bounce_copy_worker(void* opaque) {
         }
 
         pthread_mutex_lock(&ring->mtx);
+        if (used_cuda_stream && ring->cudart.fn_stream_sync) {
+            ring->stream_syncs++;
+        }
         if (local_err != 0 && ring->copy_err == 0) {
             ring->copy_err = local_err;
         }
@@ -1174,6 +1381,17 @@ void dp_bounce_destroy(void* ring_ptr) {
     }
     if (ring->cuda_stream) {
         if (ring->cudart.fn_stream_sync) (void)ring->cudart.fn_stream_sync(ring->cuda_stream);
+    }
+    if (ring->cudart.fn_event_destroy) {
+        for (unsigned i = 0; i < DP_BOUNCE_SLOTS; ++i) {
+            if (ring->slot_events[i]) {
+                (void)ring->cudart.fn_event_destroy(ring->slot_events[i]);
+                ring->slot_events[i] = NULL;
+            }
+        }
+    }
+    ring->has_slot_events = false;
+    if (ring->cuda_stream) {
         if (ring->cudart.fn_stream_destroy) (void)ring->cudart.fn_stream_destroy(ring->cuda_stream);
         ring->cuda_stream = NULL;
     }
@@ -1260,6 +1478,32 @@ void* dp_bounce_create(int device, int io_threads, int prefer_uring) {
                 void* st = NULL;
                 if (ring->cudart.fn_stream_create(&st, DP_CUDA_STREAM_NON_BLOCKING) == 0) {
                     ring->cuda_stream = st;
+                }
+            }
+            if (ring->cuda_stream &&
+                ring->cudart.fn_event_create &&
+                ring->cudart.fn_event_destroy &&
+                ring->cudart.fn_event_record &&
+                ring->cudart.fn_event_sync) {
+                bool events_ok = true;
+                for (unsigned i = 0; i < DP_BOUNCE_SLOTS; ++i) {
+                    void* ev = NULL;
+                    if (ring->cudart.fn_event_create(&ev, DP_CUDA_EVENT_DISABLE_TIMING) != 0 ||
+                        ev == NULL) {
+                        events_ok = false;
+                        break;
+                    }
+                    ring->slot_events[i] = ev;
+                }
+                if (events_ok) {
+                    ring->has_slot_events = true;
+                } else {
+                    for (unsigned i = 0; i < DP_BOUNCE_SLOTS; ++i) {
+                        if (ring->slot_events[i]) {
+                            (void)ring->cudart.fn_event_destroy(ring->slot_events[i]);
+                            ring->slot_events[i] = NULL;
+                        }
+                    }
                 }
             }
         }
@@ -2007,4 +2251,27 @@ int dp_bounce_get_stats(void* ring_ptr, dp_bounce_stats_t* out_stats) {
     pthread_mutex_unlock(&ring->mtx);
     pthread_mutex_unlock(&ring->exec_mtx);
     return 0;
+}
+
+int dp_bounce_has_slot_events(void* ring_ptr) {
+    if (!ring_ptr) return 0;
+    return ((dp_bounce_t*)ring_ptr)->has_slot_events ? 1 : 0;
+}
+
+uint64_t dp_bounce_get_event_syncs(void* ring_ptr) {
+    if (!ring_ptr) return 0ULL;
+    dp_bounce_t* ring = (dp_bounce_t*)ring_ptr;
+    pthread_mutex_lock(&ring->mtx);
+    uint64_t v = ring->event_syncs;
+    pthread_mutex_unlock(&ring->mtx);
+    return v;
+}
+
+uint64_t dp_bounce_get_stream_syncs(void* ring_ptr) {
+    if (!ring_ptr) return 0ULL;
+    dp_bounce_t* ring = (dp_bounce_t*)ring_ptr;
+    pthread_mutex_lock(&ring->mtx);
+    uint64_t v = ring->stream_syncs;
+    pthread_mutex_unlock(&ring->mtx);
+    return v;
 }

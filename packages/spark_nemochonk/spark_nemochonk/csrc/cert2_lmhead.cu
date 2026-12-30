@@ -1178,7 +1178,8 @@ __global__ void cert2_select_survivors_kernel(
 }
 
 // 1 warp (32 lanes) evaluates one surviving (token m, local_row) directly from packed BF12+CSR
-// using register `__byte_perm` (`prmt.b32`) LUT extraction (zero local-memory spills).
+// using register `__byte_perm` (`prmt.b32`) LUT extraction (zero local-memory spills) and
+// CTA-shared `sm_x` (`<= 16 KiB`, 100% SMEM carveout) eliminating 4x redundant global `x_row` reads.
 __global__ void cert2_eval_bf12_survivors_kernel(
     const uint16_t* __restrict__ x_bf16,
     const int32_t* __restrict__ survivor_rows,
@@ -1196,21 +1197,43 @@ __global__ void cert2_eval_bf12_survivors_kernel(
     int vocab_start,
     int s_cap
 ) {
-    const int warp_in_cta = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int slot = blockIdx.x * 4 + warp_in_cta;
-    const int m = blockIdx.y;
-    if (m >= M || slot >= s_cap) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_in_cta = tid >> 5;
+    const int lane = tid & 31;
+    const int cta_slot0 = static_cast<int>(blockIdx.x) * 4;
+    const int slot = cta_slot0 + warp_in_cta;
+    const int m = static_cast<int>(blockIdx.y);
+    if (m >= M || cta_slot0 >= s_cap) return;
 
     if (*reinterpret_cast<const int*>(packet_out) != 0) return;
     const int count = *reinterpret_cast<const int*>(packet_out + 1 + m);
-    if (slot >= count) return;
+    if (cta_slot0 >= count) return;
+
+    __shared__ __align__(16) uint16_t sm_x[MAX_GROUPS * GROUP_K];
+    const uint16_t* x_row = x_bf16 + static_cast<size_t>(m) * K;
+    const bool use_sm_x = (K > 0 && K <= MAX_GROUPS * GROUP_K);
+    if (use_sm_x) {
+        if ((reinterpret_cast<uintptr_t>(x_row) & 15u) == 0u && (K & 7) == 0) {
+            const uint4* src_v4 = reinterpret_cast<const uint4*>(x_row);
+            uint4* dst_v4 = reinterpret_cast<uint4*>(sm_x);
+            const int n_vec = K >> 3;
+            for (int idx = tid; idx < n_vec; idx += 128) {
+                dst_v4[idx] = __ldg(src_v4 + idx);
+            }
+        } else {
+            for (int idx = tid; idx < K; idx += 128) {
+                sm_x[idx] = __ldg(x_row + idx);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (slot >= s_cap || slot >= count) return;
 
     const int row = survivor_rows[m * s_cap + slot];
     const int nt_idx = row >> 4;
     const int half = (row >> 3) & 1;
     const int r8 = row & 7;
-    const uint16_t* x_row = x_bf16 + static_cast<size_t>(m) * K;
 
     float acc = 0.0f;
     for (int kc_idx = 0; kc_idx < KC; ++kc_idx) {
@@ -1233,7 +1256,9 @@ __global__ void cert2_eval_bf12_survivors_kernel(
                 (exp_u8 << 7) |
                 static_cast<uint16_t>(sm_byte & 0x7Fu);
             const float w_f = bf16_u16_to_f32(bf16_u16);
-            const float x_f = bf16_u16_to_f32(__ldg(x_row + kc_idx * 128 + c));
+            const int x_col = kc_idx * 128 + c;
+            const uint16_t x_u16 = use_sm_x ? sm_x[x_col] : __ldg(x_row + x_col);
+            const float x_f = bf16_u16_to_f32(x_u16);
             acc += x_f * w_f;
         }
     }
@@ -1244,7 +1269,8 @@ __global__ void cert2_eval_bf12_survivors_kernel(
         const uint32_t cv = __ldg(csr_col_val + p);
         const uint32_t col = cv & 0xFFFFu;
         const uint16_t bf16_u16 = static_cast<uint16_t>(cv >> 16);
-        acc += bf16_u16_to_f32(__ldg(x_row + col)) * bf16_u16_to_f32(bf16_u16);
+        const uint16_t x_u16 = use_sm_x ? sm_x[col] : __ldg(x_row + col);
+        acc += bf16_u16_to_f32(x_u16) * bf16_u16_to_f32(bf16_u16);
     }
 
     #pragma unroll
@@ -1508,6 +1534,84 @@ __global__ void cert2_packet_argmax_kernel(
     }
 }
 
+void ensure_cert2_all_smem_carveout() {
+#ifdef CUDART_VERSION
+    static std::atomic<uint32_t> s_cert2_all_carveout_mask{0u};
+    std::atomic<uint32_t>& s_gemv_carveout_mask = s_cert2_all_carveout_mask;
+    (void)s_gemv_carveout_mask;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+        return;
+    }
+    const uint32_t dev_bit = 1u << static_cast<uint32_t>(dev);
+    if ((s_cert2_all_carveout_mask.load(std::memory_order_relaxed) & dev_bit) != 0u) {
+        return;
+    }
+    (void)cudaFuncSetAttribute(
+        cert2_screen_gemv_v2_kernel<1, 48>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        cert2_screen_gemv_v2_kernel<2, 48>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        cert2_screen_gemv_v2_kernel<3, 48>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        cert2_screen_gemv_v2_kernel<4, 48>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        cert2_screen_gemv_v2_kernel<1, 64>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        cert2_screen_gemv_v2_kernel<2, 64>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        cert2_screen_gemv_v2_kernel<3, 64>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        cert2_screen_gemv_v2_kernel<4, 64>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        cert2_screen_tc_s8_kernel<16, 64>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        cert2_screen_tc_s8_kernel<32, 64>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        cert2_screen_tc_s8_kernel<64, 64>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        cert2_eval_bf12_survivors_kernel,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaGetLastError();
+    s_cert2_all_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
+#endif
+}
+
 int launch_cert2_quant_act_and_screen_impl(
     const void* x_bf16,
     const int8_t* q_w,
@@ -1568,41 +1672,13 @@ int launch_cert2_quant_act_and_screen_impl(
         return static_cast<int>(cudaGetLastError());
     }
 
+    ensure_cert2_all_smem_carveout();
+
     if (M <= 4) {
-        // Keep ultra-low-latency persistent SIMT `128-bit int4` (`4x __dp4a`) path for `M <= 4`.
-        // Request 100% SMEM carveout (`99 KiB/SM`) once per device so `<4, 48>` (`28,160 B/CTA`)
-        // schedules 3 CTAs/SM (`24 warps/SM`) on every `M = 2..4` MTP verify step instead of 1 CTA/SM!
-#ifdef CUDART_VERSION
-        static std::atomic<uint32_t> s_gemv_carveout_mask{0u};
-        int dev = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 32) {
-            const uint32_t dev_bit = 1u << static_cast<uint32_t>(dev);
-            if ((s_gemv_carveout_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
-                (void)cudaFuncSetAttribute(
-                    cert2_screen_gemv_v2_kernel<1, 48>,
-                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                    100
-                );
-                (void)cudaFuncSetAttribute(
-                    cert2_screen_gemv_v2_kernel<4, 48>,
-                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                    100
-                );
-                (void)cudaFuncSetAttribute(
-                    cert2_screen_gemv_v2_kernel<1, 64>,
-                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                    100
-                );
-                (void)cudaFuncSetAttribute(
-                    cert2_screen_gemv_v2_kernel<4, 64>,
-                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                    100
-                );
-                (void)cudaGetLastError();
-                s_gemv_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
-            }
-        }
-#endif
+        // Ultra-low-latency persistent SIMT `128-bit int4` (`4x __dp4a`) path for `M = 1..4`
+        // with specialized `BM in {1, 2, 3, 4}` (0 wasted `__dp4a` ops on dummy rows, 100% SMEM
+        // carveout -> 6 CTAs/SM at M=1, 4 CTAs/SM = 192 CTAs at M=2,3, and 144 CTAs = 1 exact
+        // 3-CTA/SM wave across 48 SMs at M=4).
         if (G <= 48) {
             if (M == 1) {
                 cert2_screen_gemv_v2_kernel<1, 48><<<288, 256, 0, st>>>(
@@ -1610,8 +1686,20 @@ int launch_cert2_quant_act_and_screen_impl(
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start
                 );
+            } else if (M == 2) {
+                cert2_screen_gemv_v2_kernel<2, 48><<<192, 256, 0, st>>>(
+                    q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                    row_mode_buf, row_temp_buf, row_word_seed_buf,
+                    ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start
+                );
+            } else if (M == 3) {
+                cert2_screen_gemv_v2_kernel<3, 48><<<192, 256, 0, st>>>(
+                    q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                    row_mode_buf, row_temp_buf, row_word_seed_buf,
+                    ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start
+                );
             } else {
-                cert2_screen_gemv_v2_kernel<4, 48><<<192, 256, 0, st>>>(
+                cert2_screen_gemv_v2_kernel<4, 48><<<144, 256, 0, st>>>(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start
@@ -1620,6 +1708,18 @@ int launch_cert2_quant_act_and_screen_impl(
         } else {
             if (M == 1) {
                 cert2_screen_gemv_v2_kernel<1, 64><<<288, 256, 0, st>>>(
+                    q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                    row_mode_buf, row_temp_buf, row_word_seed_buf,
+                    ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start
+                );
+            } else if (M == 2) {
+                cert2_screen_gemv_v2_kernel<2, 64><<<192, 256, 0, st>>>(
+                    q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
+                    row_mode_buf, row_temp_buf, row_word_seed_buf,
+                    ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start
+                );
+            } else if (M == 3) {
+                cert2_screen_gemv_v2_kernel<3, 64><<<144, 256, 0, st>>>(
                     q_w, s_w, rw_err, rw_hat_norm, q_x, s_x, norm_x, norm_err_x,
                     row_mode_buf, row_temp_buf, row_word_seed_buf,
                     ub_out, local_lb_max, M, N, N_valid, K, G, 0, vocab_start
@@ -1633,33 +1733,6 @@ int launch_cert2_quant_act_and_screen_impl(
             }
         }
     } else if (M <= 16) {
-        // On SM121 (GB10), default L1/SMEM carveout caps static SMEM to 48 KiB/SM (1 CTA/SM).
-        // Requesting 100% SMEM carveout once per device unlocks 99 KiB/SM so `<16, 64>` (24.9 KiB)
-        // and `<32, 64>` (30.1 KiB) schedule 3 CTAs/SM (24 warps/SM) and `<64, 64>` (39.5 KiB)
-        // schedules 2 CTAs/SM (16 warps/SM).
-        static std::atomic<uint32_t> s_tc_carveout_mask{0u};
-        int dev = 0;
-        cudaGetDevice(&dev);
-        const uint32_t dev_bit = 1u << (static_cast<uint32_t>(dev) & 31u);
-        if ((s_tc_carveout_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
-            (void)cudaFuncSetAttribute(
-                cert2_screen_tc_s8_kernel<16, 64>,
-                cudaFuncAttributePreferredSharedMemoryCarveout,
-                100
-            );
-            (void)cudaFuncSetAttribute(
-                cert2_screen_tc_s8_kernel<32, 64>,
-                cudaFuncAttributePreferredSharedMemoryCarveout,
-                100
-            );
-            (void)cudaFuncSetAttribute(
-                cert2_screen_tc_s8_kernel<64, 64>,
-                cudaFuncAttributePreferredSharedMemoryCarveout,
-                100
-            );
-            (void)cudaGetLastError();
-            s_tc_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
-        }
         // `5 <= M <= 16`: SM121 Tensor-Core `m16n8k32` `s8` (`BM=16, BN=64, BK=128`, 24.9 KiB/CTA -> 3 CTAs/SM).
         const int n_tiles = (N_valid + 63) / 64;
         cert2_screen_tc_s8_kernel<16, 64><<<dim3(n_tiles, 1), 256, 0, st>>>(
@@ -1668,24 +1741,6 @@ int launch_cert2_quant_act_and_screen_impl(
             ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start
         );
     } else if (M <= 32) {
-        static std::atomic<uint32_t> s_tc32_carveout_mask{0u};
-        int dev = 0;
-        cudaGetDevice(&dev);
-        const uint32_t dev_bit = 1u << (static_cast<uint32_t>(dev) & 31u);
-        if ((s_tc32_carveout_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
-            (void)cudaFuncSetAttribute(
-                cert2_screen_tc_s8_kernel<32, 64>,
-                cudaFuncAttributePreferredSharedMemoryCarveout,
-                100
-            );
-            (void)cudaFuncSetAttribute(
-                cert2_screen_tc_s8_kernel<64, 64>,
-                cudaFuncAttributePreferredSharedMemoryCarveout,
-                100
-            );
-            (void)cudaGetLastError();
-            s_tc32_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
-        }
         // `17 <= M <= 32`: SM121 Tensor-Core `m16n8k32` `s8` (`BM=32, BN=64, BK=128`, 30.1 KiB/CTA -> 3 CTAs/SM).
         const int n_tiles = (N_valid + 63) / 64;
         cert2_screen_tc_s8_kernel<32, 64><<<dim3(n_tiles, 1), 256, 0, st>>>(
@@ -1694,19 +1749,6 @@ int launch_cert2_quant_act_and_screen_impl(
             ub_out, local_lb_max, M, N, N_valid, K, G, vocab_start
         );
     } else {
-        static std::atomic<uint32_t> s_tc64_carveout_mask{0u};
-        int dev = 0;
-        cudaGetDevice(&dev);
-        const uint32_t dev_bit = 1u << (static_cast<uint32_t>(dev) & 31u);
-        if ((s_tc64_carveout_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
-            (void)cudaFuncSetAttribute(
-                cert2_screen_tc_s8_kernel<64, 64>,
-                cudaFuncAttributePreferredSharedMemoryCarveout,
-                100
-            );
-            (void)cudaGetLastError();
-            s_tc64_carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
-        }
         // `33 <= M <= 64` (and safe grid-Y generalization above 64):
         // SM121 Tensor-Core `m16n8k32` `s8` (`BM=64, BN=64, BK=128`, 39.5 KiB/CTA -> 2 CTAs/SM).
         const int n_tiles = (N_valid + 63) / 64;
@@ -1746,9 +1788,18 @@ int launch_cert2_compact_and_eval_bf12_impl(
     int max_num_reqs,
     void* stream
 ) {
-    if (M <= 0 || N <= 0 || (K % GROUP_K) != 0 || s_cap <= 0 || max_num_reqs <= 0) {
+    if (
+        M <= 0
+        || N <= 0
+        || K <= 0
+        || (K % GROUP_K) != 0
+        || (K / GROUP_K) > MAX_GROUPS
+        || s_cap <= 0
+        || max_num_reqs <= 0
+    ) {
         return -2;
     }
+    ensure_cert2_all_smem_carveout();
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     cert2_init_packet_header_kernel<<<1, 128, 0, st>>>(packet_out, M);
 
