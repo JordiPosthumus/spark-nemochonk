@@ -202,6 +202,7 @@ constexpr int NT_PAIRS = K / TR_PAIR; // 3 (used by both sparse_w2 and fc2_share
 constexpr int KT1 = K / 128;          // 12
 constexpr int MR = 4;
 constexpr int MAX_SLOTS = 2048;
+constexpr int MAX_P = 16;             // max column partitions P across DISPATCH_N (N = 7168 -> P = 16)
 constexpr size_t COLB = K / 2;        // 768
 
 struct Slot {
@@ -360,17 +361,43 @@ ZS_HD uint32_t bf2(float lo, float hi) {
 #endif
 }
 
+[[maybe_unused]] ZS_HD float fadd_rn_f32(float a, float b) {
+#if defined(__CUDA_ARCH__) && defined(__NVCC__)
+    return __fadd_rn(a, b);
+#else
+    volatile float sum = a + b;
+    return sum;
+#endif
+}
+
+[[maybe_unused]] ZS_HD float fmul_rn_f32(float a, float b) {
+#if defined(__CUDA_ARCH__) && defined(__NVCC__)
+    return __fmul_rn(a, b);
+#else
+    volatile float prod = a * b;
+    return prod;
+#endif
+}
+
+[[maybe_unused]] ZS_HD float fma_rn_f32(float a, float b, float c) {
+#if defined(__CUDA_ARCH__) && defined(__NVCC__)
+    return __fmaf_rn(a, b, c);
+#else
+    return std::fmaf(a, b, c);
+#endif
+}
+
 // Exact Mistral/Humming CLAMPED_RELU2_NO_MUL: bf16(bf16(s * tanhf(x / s))^2).
 ZS_HD float relu2(float x, float s, float is) {
     if (!(x > 0.f)) return 0.f;
-    const float c = u32_as_f32(bf2(s * ::tanhf(x * is), 0.f) << 16);
-    return u32_as_f32(bf2(c * c, 0.f) << 16);
+    const float c = u32_as_f32(bf2(fmul_rn_f32(s, ::tanhf(fmul_rn_f32(x, is))), 0.f) << 16);
+    return u32_as_f32(bf2(fmul_rn_f32(c, c), 0.f) << 16);
 }
 
 ZS_HD uint16_t relu2_bf16_u16(float x, float s, float is) {
     if (!(x > 0.f)) return 0u;
-    const float c = u32_as_f32(bf2(s * ::tanhf(x * is), 0.f) << 16);
-    return static_cast<uint16_t>(bf2(c * c, 0.f) & 0xFFFFu);
+    const float c = u32_as_f32(bf2(fmul_rn_f32(s, ::tanhf(fmul_rn_f32(x, is))), 0.f) << 16);
+    return static_cast<uint16_t>(bf2(fmul_rn_f32(c, c), 0.f) & 0xFFFFu);
 }
 
 [[maybe_unused]] ZS_HD float bf16_u16_to_f32(uint16_t b) {
@@ -378,13 +405,7 @@ ZS_HD uint16_t relu2_bf16_u16(float x, float s, float is) {
 }
 
 [[maybe_unused]] ZS_HD float fadd_fmul_rn_f32(float acc, float a, float b) {
-#if defined(__CUDA_ARCH__) && defined(__NVCC__)
-    return __fadd_rn(acc, __fmul_rn(a, b));
-#else
-    volatile float prod = a * b;
-    volatile float sum = acc + prod;
-    return sum;
-#endif
+    return fadd_rn_f32(acc, fmul_rn_f32(a, b));
 }
 
 // Bank-conflict-free 16-word `uint4` SMEM swizzle for `[BM, 128]` BF16 activation staging.
@@ -893,8 +914,12 @@ __global__ void group_slots(const ID* ids, Slot* slots, int rt, int E) {
     }
 }
 
-// Deterministic router-slot reduction (`j = 0 .. topk - 1`) over per-slot `sum[rt, K]`.
-__global__ void finish_sums_slots(float* sum, uint32_t* out, int m_tokens, int topk) {
+// Deterministic two-level `(j = 0 .. topk - 1, part = 0 .. P - 1)` reduction over
+// disjoint per-partition slots `sum[(r * P + part), K]` (`0` cross-CTA `atomicAdd` races).
+template <int P>
+__global__ __launch_bounds__(256, 2) void finish_sums_slots(
+    float* sum, uint32_t* out, int m_tokens, int topk
+) {
     constexpr int kWordsPerRow = K / 2;
     const int total_words = m_tokens * kWordsPerRow;
     float2* sum2 = reinterpret_cast<float2*>(sum);
@@ -907,11 +932,21 @@ __global__ void finish_sums_slots(float* sum, uint32_t* out, int m_tokens, int t
         float sy = 0.0f;
         const size_t base_r = static_cast<size_t>(tok) * static_cast<size_t>(topk);
         for (int j = 0; j < topk; ++j) {
-            float2* p = &sum2[(base_r + static_cast<size_t>(j)) * kWordsPerRow + col2];
-            const float2 v = *p;
-            sx += v.x;
-            sy += v.y;
-            *p = make_float2(0.0f, 0.0f);
+            const size_t r_base = (base_r + static_cast<size_t>(j)) * static_cast<size_t>(P);
+            float rx = 0.0f;
+            float ry = 0.0f;
+            #pragma unroll
+            for (int part = 0; part < P; ++part) {
+                float2* p = &sum2[(r_base + static_cast<size_t>(part)) * kWordsPerRow + col2];
+                const float2 v = *p;
+                rx = fadd_rn_f32(rx, v.x);
+                ry = fadd_rn_f32(ry, v.y);
+                if ((f32_as_u32(v.x) | f32_as_u32(v.y)) != 0u) {
+                    *p = make_float2(0.0f, 0.0f);
+                }
+            }
+            sx = fadd_rn_f32(sx, rx);
+            sy = fadd_rn_f32(sy, ry);
         }
         out[idx] = bf2(sx, sy);
     }
@@ -1152,10 +1187,14 @@ __global__ void sparse_w2(
                 dec4(v[u].y >> 16,     a1[4], a1[5], a1[6], a1[7]);
                 #pragma unroll
                 for (int j = 0; j < 4; j++) {
-                    acc[j]      += a0[j]     * (x * u32_as_f32(((s4.x >> (8 * j)) & 0xFFu) << 23));
-                    acc[4 + j]  += a0[4 + j] * (x * u32_as_f32(((s4.y >> (8 * j)) & 0xFFu) << 23));
-                    acc[8 + j]  += a1[j]     * (x * u32_as_f32(((s4.z >> (8 * j)) & 0xFFu) << 23));
-                    acc[12 + j] += a1[4 + j] * (x * u32_as_f32(((s4.w >> (8 * j)) & 0xFFu) << 23));
+                    const float xs0 = fmul_rn_f32(x, u32_as_f32(((s4.x >> (8 * j)) & 0xFFu) << 23));
+                    const float xs1 = fmul_rn_f32(x, u32_as_f32(((s4.y >> (8 * j)) & 0xFFu) << 23));
+                    const float xs2 = fmul_rn_f32(x, u32_as_f32(((s4.z >> (8 * j)) & 0xFFu) << 23));
+                    const float xs3 = fmul_rn_f32(x, u32_as_f32(((s4.w >> (8 * j)) & 0xFFu) << 23));
+                    acc[j]      = fma_rn_f32(a0[j],     xs0, acc[j]);
+                    acc[4 + j]  = fma_rn_f32(a0[4 + j], xs1, acc[4 + j]);
+                    acc[8 + j]  = fma_rn_f32(a1[j],     xs2, acc[8 + j]);
+                    acc[12 + j] = fma_rn_f32(a1[4 + j], xs3, acc[12 + j]);
                 }
             }
         }
@@ -1164,11 +1203,15 @@ __global__ void sparse_w2(
     for (int j = 0; j < 16; j++) red[w][swiz512(l, j)] = acc[j];
     __syncthreads();
     const float r_weight = rw[r];
+    const size_t base_out =
+        (static_cast<size_t>(r) * static_cast<size_t>(P) + static_cast<size_t>(part)) * K +
+        static_cast<size_t>(tile_pair * TR_PAIR);
     for (int i = t; i < TR_PAIR; i += NW * 32) {
         const int si = swiz512_idx(i);
         float p = 0.0f;
-        for (int k = 0; k < NW; k++) p += red[k][si];
-        atomicAdd(&out[size_t(r) * K + tile_pair * TR_PAIR + i], p * r_weight);
+        #pragma unroll
+        for (int k = 0; k < NW; k++) p = fadd_rn_f32(p, red[k][si]);
+        out[base_out + static_cast<size_t>(i)] = fmul_rn_f32(p, r_weight);
     }
 }
 
@@ -1252,10 +1295,15 @@ __device__ __forceinline__ void first_shared(
                 const float sc_val = u32_as_f32(((sv[u][v] >> (8 * k)) & 0xFFu) << 23);
                 #pragma unroll
                 for (int m = 0; m < M; m++) {
-                    acc[m][v] += sc_val * (
-                        b[0] * x[m][0].x + b[1] * x[m][0].y + b[2] * x[m][0].z + b[3] * x[m][0].w +
-                        b[4] * x[m][1].x + b[5] * x[m][1].y + b[6] * x[m][1].z + b[7] * x[m][1].w
-                    );
+                    float dot = fmul_rn_f32(b[0], x[m][0].x);
+                    dot = fma_rn_f32(b[1], x[m][0].y, dot);
+                    dot = fma_rn_f32(b[2], x[m][0].z, dot);
+                    dot = fma_rn_f32(b[3], x[m][0].w, dot);
+                    dot = fma_rn_f32(b[4], x[m][1].x, dot);
+                    dot = fma_rn_f32(b[5], x[m][1].y, dot);
+                    dot = fma_rn_f32(b[6], x[m][1].z, dot);
+                    dot = fma_rn_f32(b[7], x[m][1].w, dot);
+                    acc[m][v] = fma_rn_f32(sc_val, dot, acc[m][v]);
                 }
             }
         }
@@ -1265,8 +1313,8 @@ __device__ __forceinline__ void first_shared(
         #pragma unroll
         for (int v = 0; v < 4; v++) {
             float y = acc[m][v];
-            y += __shfl_xor_sync(~0u, y, 1);
-            y += __shfl_xor_sync(~0u, y, 2);
+            y = fadd_rn_f32(y, __shfl_xor_sync(~0u, y, 1));
+            y = fadd_rn_f32(y, __shfl_xor_sync(~0u, y, 2));
             if (!cg) {
                 float* o = inter + size_t(q.r[m]) * N + nt * 256 + n8c * 32 + v * 8 + r8;
                 if constexpr (P == 1) {
@@ -1322,11 +1370,11 @@ __global__ void fc1_m1_direct(
 // v3 `second_shared`: upgraded to `TR_PAIR = 512`, `NT_PAIRS = 3`, 64-bit `uint2` (`256 B/warp`)
 // `ld_stream_u2` loads + `uint4` register scale cache `s4` + static-quarter warp column order,
 // matching `sparse_w2` bit-for-bit (`0-ULP` batch invariance across `M = 1..48`).
-template <int M, int NW, int U, int NP, int GP>
+template <int M, int NW, int U, int NP, int GP, int P>
 __device__ __forceinline__ void second_shared(
     const Slot& q, const uint8_t* C, int T_w, const float (*act)[NP],
     const uint16_t (*list_w)[NP / 4], const uint32_t (*sc)[TR_PAIR / 4],
-    float (*red)[MR][TR_PAIR], const float* rw, float* out, int tile_pair
+    float (*red)[MR][TR_PAIR], const float* rw, float* out, int tile_pair, int part
 ) {
     const int t = threadIdx.x, w = t >> 5, l = t & 31;
     float acc[M][16] = {};
@@ -1361,10 +1409,14 @@ __device__ __forceinline__ void second_shared(
                     if (x != 0.f) {
                         #pragma unroll
                         for (int j = 0; j < 4; j++) {
-                            acc[m][j]      += a0[j]     * (x * u32_as_f32(((s4.x >> (8 * j)) & 0xFFu) << 23));
-                            acc[m][4 + j]  += a0[4 + j] * (x * u32_as_f32(((s4.y >> (8 * j)) & 0xFFu) << 23));
-                            acc[m][8 + j]  += a1[j]     * (x * u32_as_f32(((s4.z >> (8 * j)) & 0xFFu) << 23));
-                            acc[m][12 + j] += a1[4 + j] * (x * u32_as_f32(((s4.w >> (8 * j)) & 0xFFu) << 23));
+                            const float xs0 = fmul_rn_f32(x, u32_as_f32(((s4.x >> (8 * j)) & 0xFFu) << 23));
+                            const float xs1 = fmul_rn_f32(x, u32_as_f32(((s4.y >> (8 * j)) & 0xFFu) << 23));
+                            const float xs2 = fmul_rn_f32(x, u32_as_f32(((s4.z >> (8 * j)) & 0xFFu) << 23));
+                            const float xs3 = fmul_rn_f32(x, u32_as_f32(((s4.w >> (8 * j)) & 0xFFu) << 23));
+                            acc[m][j]      = fma_rn_f32(a0[j],     xs0, acc[m][j]);
+                            acc[m][4 + j]  = fma_rn_f32(a0[4 + j], xs1, acc[m][4 + j]);
+                            acc[m][8 + j]  = fma_rn_f32(a1[j],     xs2, acc[m][8 + j]);
+                            acc[m][12 + j] = fma_rn_f32(a1[4 + j], xs3, acc[m][12 + j]);
                         }
                     }
                 }
@@ -1383,12 +1435,15 @@ __device__ __forceinline__ void second_shared(
     for (int m = 0; m < M; m++) {
         const int r = q.r[m];
         const float r_weight = rw[r];
+        const size_t base_out =
+            (static_cast<size_t>(r) * static_cast<size_t>(P) + static_cast<size_t>(part)) * K +
+            static_cast<size_t>(tile_pair * TR_PAIR);
         for (int i = t; i < TR_PAIR; i += NW * 32) {
             const int si = swiz512_idx(i);
             float p = 0.0f;
             #pragma unroll
-            for (int k = 0; k < NW; k++) p += red[k][m][si];
-            atomicAdd(&out[size_t(r) * K + tile_pair * TR_PAIR + i], p * r_weight);
+            for (int k = 0; k < NW; k++) p = fadd_rn_f32(p, red[k][m][si]);
+            out[base_out + static_cast<size_t>(i)] = fmul_rn_f32(p, r_weight);
         }
     }
 }
@@ -1475,10 +1530,10 @@ __global__ __launch_bounds__(128, 3) void fc2_shared(
     __syncthreads();
 
     const uint8_t* C = W + size_t(q.id) * WB + size_t(c0) * COLB + tile_pair * (TR_PAIR / 2) + l * 8;
-    if (q.n == 1) second_shared<1, NW, U, NP, GP>(q, C, T_w, smem.in.act, smem.in.list_w, smem.in.sc, smem.red, rw, out, tile_pair);
-    else if (q.n == 2) second_shared<2, NW, U, NP, GP>(q, C, T_w, smem.in.act, smem.in.list_w, smem.in.sc, smem.red, rw, out, tile_pair);
-    else if (q.n == 3) second_shared<3, NW, U, NP, GP>(q, C, T_w, smem.in.act, smem.in.list_w, smem.in.sc, smem.red, rw, out, tile_pair);
-    else second_shared<4, NW, U, NP, GP>(q, C, T_w, smem.in.act, smem.in.list_w, smem.in.sc, smem.red, rw, out, tile_pair);
+    if (q.n == 1) second_shared<1, NW, U, NP, GP, P>(q, C, T_w, smem.in.act, smem.in.list_w, smem.in.sc, smem.red, rw, out, tile_pair, part);
+    else if (q.n == 2) second_shared<2, NW, U, NP, GP, P>(q, C, T_w, smem.in.act, smem.in.list_w, smem.in.sc, smem.red, rw, out, tile_pair, part);
+    else if (q.n == 3) second_shared<3, NW, U, NP, GP, P>(q, C, T_w, smem.in.act, smem.in.list_w, smem.in.sc, smem.red, rw, out, tile_pair, part);
+    else second_shared<4, NW, U, NP, GP, P>(q, C, T_w, smem.in.act, smem.in.list_w, smem.in.sc, smem.red, rw, out, tile_pair, part);
 }
 
 // ---------------------------------------------------------------------------
@@ -2675,7 +2730,7 @@ struct Ops {
         }
         const int m_tokens = rt / topk;
         const int words = m_tokens * (K / 2);
-        finish_sums_slots<<<(words + 255) / 256, 256, 0, st>>>(
+        finish_sums_slots<P><<<(words + 255) / 256, 256, 0, st>>>(
             (float*)sum, (uint32_t*)out, m_tokens, topk
         );
         return int(cudaGetLastError());
@@ -2793,7 +2848,7 @@ struct Ops {
         }
         const int m_tokens = rt / topk;
         const int words = m_tokens * (K / 2);
-        finish_sums_slots<<<(words + 255) / 256, 256, 0, st>>>(
+        finish_sums_slots<P><<<(words + 255) / 256, 256, 0, st>>>(
             (float*)sum, (uint32_t*)out, m_tokens, topk
         );
         return int(cudaGetLastError());
@@ -3128,7 +3183,12 @@ static void zs_instantiate_tma_kernels_for_n() {
 }
 
 [[maybe_unused]] static void zs_force_device_kernel_instantiations() {
-    (void)&finish_sums_slots;
+    (void)&finish_sums_slots<3>;
+    (void)&finish_sums_slots<4>;
+    (void)&finish_sums_slots<5>;
+    (void)&finish_sums_slots<6>;
+    (void)&finish_sums_slots<8>;
+    (void)&finish_sums_slots<16>;
     (void)&zero_u32_words_kernel;
     zs_instantiate_tma_kernels_for_n<7168>();
     zs_instantiate_tma_kernels_for_n<3584>();
@@ -3240,19 +3300,32 @@ static void host_group_slots(const void* ids, int id64, Slot* slots, int rt, int
     }
 }
 
+template <int P>
 static void host_finish_sums_slots(float* sum, uint32_t* out, int m_tokens, int topk) {
     ++g_host_kernel_launches;
     constexpr int kWordsPerRow = K / 2;
     for (int tok = 0; tok < m_tokens; ++tok) {
+        const size_t base_r = static_cast<size_t>(tok) * static_cast<size_t>(topk);
         for (int col2 = 0; col2 < kWordsPerRow; ++col2) {
             float sx = 0.0f;
             float sy = 0.0f;
             for (int j = 0; j < topk; ++j) {
-                float* p = sum + (static_cast<size_t>(tok) * topk + j) * K + col2 * 2;
-                sx += p[0];
-                sy += p[1];
-                p[0] = 0.0f;
-                p[1] = 0.0f;
+                const size_t r_base = (base_r + static_cast<size_t>(j)) * static_cast<size_t>(P);
+                float rx = 0.0f;
+                float ry = 0.0f;
+                for (int part = 0; part < P; ++part) {
+                    float* p = sum + (r_base + static_cast<size_t>(part)) * K + col2 * 2;
+                    const float vx = p[0];
+                    const float vy = p[1];
+                    rx = fadd_rn_f32(rx, vx);
+                    ry = fadd_rn_f32(ry, vy);
+                    if ((f32_as_u32(vx) | f32_as_u32(vy)) != 0u) {
+                        p[0] = 0.0f;
+                        p[1] = 0.0f;
+                    }
+                }
+                sx = fadd_rn_f32(sx, rx);
+                sy = fadd_rn_f32(sy, ry);
             }
             if (g_host_f32_tap != nullptr) {
                 g_host_f32_tap[static_cast<size_t>(tok) * K + col2 * 2 + 0] = sx;
@@ -3467,10 +3540,15 @@ struct HostOps {
                             const int x_base = (k0 + u) * 128 + k * 32 + cg * 8;
                             for (int m = 0; m < q.n; ++m) {
                                 const float* xp = &sx[m][x_base];
-                                cg_acc[t][m][v] += sc_val * (
-                                    b[0] * xp[0] + b[1] * xp[1] + b[2] * xp[2] + b[3] * xp[3] +
-                                    b[4] * xp[4] + b[5] * xp[5] + b[6] * xp[6] + b[7] * xp[7]
-                                );
+                                float dot = fmul_rn_f32(b[0], xp[0]);
+                                dot = fma_rn_f32(b[1], xp[1], dot);
+                                dot = fma_rn_f32(b[2], xp[2], dot);
+                                dot = fma_rn_f32(b[3], xp[3], dot);
+                                dot = fma_rn_f32(b[4], xp[4], dot);
+                                dot = fma_rn_f32(b[5], xp[5], dot);
+                                dot = fma_rn_f32(b[6], xp[6], dot);
+                                dot = fma_rn_f32(b[7], xp[7], dot);
+                                cg_acc[t][m][v] = fma_rn_f32(sc_val, dot, cg_acc[t][m][v]);
                             }
                         }
                     }
@@ -3484,9 +3562,9 @@ struct HostOps {
             const int r8 = (base_t >> 2) & 7;
             for (int m = 0; m < q.n; ++m) {
                 for (int v = 0; v < 4; ++v) {
-                    const float y01 = cg_acc[base_t + 0][m][v] + cg_acc[base_t + 1][m][v];
-                    const float y23 = cg_acc[base_t + 2][m][v] + cg_acc[base_t + 3][m][v];
-                    const float y = y01 + y23;
+                    const float y01 = fadd_rn_f32(cg_acc[base_t + 0][m][v], cg_acc[base_t + 1][m][v]);
+                    const float y23 = fadd_rn_f32(cg_acc[base_t + 2][m][v], cg_acc[base_t + 3][m][v]);
+                    const float y = fadd_rn_f32(y01, y23);
                     float out_val = y;
                     if (fuse_relu2) {
                         ++g_host_relu2_evals;
@@ -3584,10 +3662,14 @@ struct HostOps {
                                     dec4(v.y >> 16,     a1[4], a1[5], a1[6], a1[7]);
                                     const float x = act[col];
                                     for (int j = 0; j < 4; ++j) {
-                                        acc[j]      += a0[j]     * (x * u32_as_f32(((s4.x >> (8 * j)) & 0xFFu) << 23));
-                                        acc[4 + j]  += a0[4 + j] * (x * u32_as_f32(((s4.y >> (8 * j)) & 0xFFu) << 23));
-                                        acc[8 + j]  += a1[j]     * (x * u32_as_f32(((s4.z >> (8 * j)) & 0xFFu) << 23));
-                                        acc[12 + j] += a1[4 + j] * (x * u32_as_f32(((s4.w >> (8 * j)) & 0xFFu) << 23));
+                                        const float xs0 = fmul_rn_f32(x, u32_as_f32(((s4.x >> (8 * j)) & 0xFFu) << 23));
+                                        const float xs1 = fmul_rn_f32(x, u32_as_f32(((s4.y >> (8 * j)) & 0xFFu) << 23));
+                                        const float xs2 = fmul_rn_f32(x, u32_as_f32(((s4.z >> (8 * j)) & 0xFFu) << 23));
+                                        const float xs3 = fmul_rn_f32(x, u32_as_f32(((s4.w >> (8 * j)) & 0xFFu) << 23));
+                                        acc[j]      = fma_rn_f32(a0[j],     xs0, acc[j]);
+                                        acc[4 + j]  = fma_rn_f32(a0[4 + j], xs1, acc[4 + j]);
+                                        acc[8 + j]  = fma_rn_f32(a1[j],     xs2, acc[8 + j]);
+                                        acc[12 + j] = fma_rn_f32(a1[4 + j], xs3, acc[12 + j]);
                                     }
                                 }
                             }
@@ -3597,15 +3679,18 @@ struct HostOps {
                 }
 
                 const float r_weight = rw_f[r];
+                const size_t base_out =
+                    (static_cast<size_t>(r) * static_cast<size_t>(P) + static_cast<size_t>(part)) * K +
+                    static_cast<size_t>(tile_pair * TR_PAIR);
                 for (int i = 0; i < TR_PAIR; ++i) {
                     const int si = swiz512_idx(i);
                     float p = 0.0f;
-                    for (int k = 0; k < NW; ++k) p += red[k][si];
-                    sum_f[static_cast<size_t>(r) * K + tile_pair * TR_PAIR + i] += p * r_weight;
+                    for (int k = 0; k < NW; ++k) p = fadd_rn_f32(p, red[k][si]);
+                    sum_f[base_out + static_cast<size_t>(i)] = fmul_rn_f32(p, r_weight);
                 }
             }
         }
-        host_finish_sums_slots(static_cast<float*>(sum), static_cast<uint32_t*>(out), rt / topk, topk);
+        host_finish_sums_slots<P>(static_cast<float*>(sum), static_cast<uint32_t*>(out), rt / topk, topk);
         return 0;
     }
 
@@ -3762,10 +3847,14 @@ struct HostOps {
                                         const float x = act[m][col];
                                         if (x != 0.0f) {
                                             for (int j = 0; j < 4; ++j) {
-                                                acc[m][j]      += a0[j]     * (x * u32_as_f32(((s4.x >> (8 * j)) & 0xFFu) << 23));
-                                                acc[m][4 + j]  += a0[4 + j] * (x * u32_as_f32(((s4.y >> (8 * j)) & 0xFFu) << 23));
-                                                acc[m][8 + j]  += a1[j]     * (x * u32_as_f32(((s4.z >> (8 * j)) & 0xFFu) << 23));
-                                                acc[m][12 + j] += a1[4 + j] * (x * u32_as_f32(((s4.w >> (8 * j)) & 0xFFu) << 23));
+                                                const float xs0 = fmul_rn_f32(x, u32_as_f32(((s4.x >> (8 * j)) & 0xFFu) << 23));
+                                                const float xs1 = fmul_rn_f32(x, u32_as_f32(((s4.y >> (8 * j)) & 0xFFu) << 23));
+                                                const float xs2 = fmul_rn_f32(x, u32_as_f32(((s4.z >> (8 * j)) & 0xFFu) << 23));
+                                                const float xs3 = fmul_rn_f32(x, u32_as_f32(((s4.w >> (8 * j)) & 0xFFu) << 23));
+                                                acc[m][j]      = fma_rn_f32(a0[j],     xs0, acc[m][j]);
+                                                acc[m][4 + j]  = fma_rn_f32(a0[4 + j], xs1, acc[m][4 + j]);
+                                                acc[m][8 + j]  = fma_rn_f32(a1[j],     xs2, acc[m][8 + j]);
+                                                acc[m][12 + j] = fma_rn_f32(a1[4 + j], xs3, acc[m][12 + j]);
                                             }
                                         }
                                     }
@@ -3781,16 +3870,19 @@ struct HostOps {
                 for (int m = 0; m < q.n; ++m) {
                     const int r = q.r[m];
                     const float r_weight = rw_f[r];
+                    const size_t base_out =
+                        (static_cast<size_t>(r) * static_cast<size_t>(P) + static_cast<size_t>(part)) * K +
+                        static_cast<size_t>(tile_pair * TR_PAIR);
                     for (int i = 0; i < TR_PAIR; ++i) {
                         const int si = swiz512_idx(i);
                         float p = 0.0f;
-                        for (int k = 0; k < NW; ++k) p += red[k][m][si];
-                        sum_f[static_cast<size_t>(r) * K + tile_pair * TR_PAIR + i] += p * r_weight;
+                        for (int k = 0; k < NW; ++k) p = fadd_rn_f32(p, red[k][m][si]);
+                        sum_f[base_out + static_cast<size_t>(i)] = fmul_rn_f32(p, r_weight);
                     }
                 }
             }
         }
-        host_finish_sums_slots(static_cast<float*>(sum), static_cast<uint32_t*>(out), rt / topk, topk);
+        host_finish_sums_slots<P>(static_cast<float*>(sum), static_cast<uint32_t*>(out), rt / topk, topk);
         return 0;
     }
 
@@ -5047,7 +5139,7 @@ extern "C" size_t zs_slot_bytes(int rt) {
 
 extern "C" size_t zs_sum_floats(int max_rt) {
     const int cap = (max_rt > 0) ? max_rt : MAX_SLOTS;
-    return static_cast<size_t>(cap) * static_cast<size_t>(K);
+    return static_cast<size_t>(cap) * static_cast<size_t>(MAX_P) * static_cast<size_t>(K);
 }
 
 extern "C" int zs_build(const void* w2, const void* sfb, void* W, void* S, int E, int n, void* st) {
