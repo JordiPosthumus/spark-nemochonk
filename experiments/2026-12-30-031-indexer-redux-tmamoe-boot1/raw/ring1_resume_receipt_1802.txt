@@ -1,0 +1,16 @@
+resumed_at_utc=2026-12-30T18:02:58Z
+{
+ "id": "ds41f-ring",
+ "drained": false,
+ "gateway_drained": false,
+ "operator_paused": false,
+ "queued": 0,
+ "load": 0,
+ "is_healthy": true,
+ "assigned_sessions": 1,
+ "state": null
+}
+--- health ---
+200
+--- models ---
+['NemoChonkFlash', 'mistral-5-flash', 'mistralai/NemoChonk-Flash-422B-A24B-Preview']

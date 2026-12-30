@@ -1,0 +1,2 @@
+{'drained': True, 'gateway_drained': True, 'queued': 0, 'load': 0, 'is_healthy': True}
+{'drained': True, 'gateway_drained': True, 'queued': 0, 'load': 0, 'is_healthy': True}
