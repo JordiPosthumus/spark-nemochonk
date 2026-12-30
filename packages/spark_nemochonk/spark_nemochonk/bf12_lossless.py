@@ -116,8 +116,55 @@ _BF12UG_LIB_PATH_LOADED: str | None = None
 _BF12UG_ABI_LOADED: int = 0
 _BF12UG_GEMV_FN: Any = None
 _BF12UG_GEMV_V4_FN: Any = None
+_BF12UG_GEMV_V5_FN: Any = None
+_BF12UG_GEMV_FUSED_V5_FN: Any = None
 _LATENT_MOE_CUSTOM_OP_REGISTERED = False
 _LATENT_MOE_CLS_HOOKED = False
+_REGISTERED_ROCE_EXIT_LINEARS: dict[int, weakref.ReferenceType[Any]] = {}
+_ROCE_EXIT_LINEAR_CUSTOM_OP_REGISTERED = False
+
+
+class CBf12RoceDoorbellArgs(ctypes.Structure):
+    _fields_ = [
+        ("counters", ctypes.c_void_p),
+        ("region_base", ctypes.c_uint64),
+        ("send_off", ctypes.c_int64),
+        ("ctrl_off", ctypes.c_int64),
+        ("slot_bytes", ctypes.c_int64),
+        ("stage_idx", ctypes.c_int),
+        ("rung_idx", ctypes.c_int),
+        ("single_lane_max_bytes", ctypes.c_int),
+        ("also_write_out_bf16", ctypes.c_int),
+        ("enable_pdl", ctypes.c_int),
+        ("reserved0", ctypes.c_int),
+    ]
+
+
+class CBf12TailBf16Args(ctypes.Structure):
+    _fields_ = [
+        ("tail_w_bf16", ctypes.c_void_p),
+        ("tail_out_f32", ctypes.c_void_p),
+        ("tail_out_stride", ctypes.c_int64),
+        ("tail_n_rows", ctypes.c_int),
+        ("tail_valid_heads", ctypes.c_int),
+        ("tail_num_householder", ctypes.c_int),
+        ("reserved0", ctypes.c_int),
+    ]
+
+
+class CBf12Fp8KvWriteArgs(ctypes.Structure):
+    _fields_ = [
+        ("kv_cache", ctypes.c_void_p),
+        ("slot_mapping", ctypes.c_void_p),
+        ("group_counters", ctypes.c_void_p),
+        ("block_stride_bytes", ctypes.c_int64),
+        ("block_size", ctypes.c_int),
+        ("max_blocks", ctypes.c_int),
+        ("slot_is_i64", ctypes.c_int),
+        ("kv_row_offset", ctypes.c_int),
+        ("amax_floor", ctypes.c_float),
+        ("reserved0", ctypes.c_int),
+    ]
 
 
 def flush_pending_bf12_compiles() -> int:
@@ -185,6 +232,29 @@ def is_fused_latent_moe_up_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "off", "no", "")
 
 
+def is_sm121_gdp_fused_prep_enabled() -> bool:
+    raw = os.environ.get("VLLM_NEMOCHONK_SM121_GDP_FUSED_PREP", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
+def is_dsa_fused_fp8_kv_write_enabled() -> bool:
+    raw = os.environ.get("VLLM_NEMOCHONK_DSA_FUSED_FP8_KV_WRITE", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
+def is_trunk_roce_exit_layer_name(layer_name: str) -> bool:
+    """Return True for the 52 trunk `self_attn.o_proj` and 4 dense trunk `mlp.w2` exit projections."""
+    if not layer_name or is_vision_bf12_layer_name(layer_name):
+        return False
+    if layer_name == "self_attn.o_proj" or layer_name.endswith(".self_attn.o_proj"):
+        return True
+    if (layer_name == "mlp.w2" or layer_name.endswith(".mlp.w2")) and not layer_name.endswith(
+        "shared_experts.w2"
+    ):
+        return True
+    return False
+
+
 def is_routed_expert_up_proj_layer_name(layer_name: str) -> bool:
     return layer_name == "routed_expert_up_proj" or layer_name.endswith(".routed_expert_up_proj")
 
@@ -196,9 +266,28 @@ def bf12_unpack_gemm_lib_path() -> str:
     )
 
 
+def reset_bf12_unpack_gemm_lib_cache() -> None:
+    """Reset cached `libbf12_unpack_gemm.so` pointers (for offline tests / overrides)."""
+    global _BF12UG_LIB, _BF12UG_LIB_PATH_LOADED, _BF12UG_ABI_LOADED
+    global _BF12UG_GEMV_FN, _BF12UG_GEMV_V4_FN, _BF12UG_GEMV_V5_FN, _BF12UG_GEMV_FUSED_V5_FN
+    _BF12UG_LIB = None
+    _BF12UG_LIB_PATH_LOADED = None
+    _BF12UG_ABI_LOADED = 0
+    _BF12UG_GEMV_FN = None
+    _BF12UG_GEMV_V4_FN = None
+    _BF12UG_GEMV_V5_FN = None
+    _BF12UG_GEMV_FUSED_V5_FN = None
+
+
+def bf12ug_loaded_abi() -> int:
+    load_bf12_unpack_gemm_lib()
+    return _BF12UG_ABI_LOADED
+
+
 def load_bf12_unpack_gemm_lib() -> ctypes.CDLL | None:
-    """Load `/opt/spark-nemochonk/libbf12_unpack_gemm.so` (`ABI v4` / `v3`), returning None if absent."""
-    global _BF12UG_LIB, _BF12UG_LIB_PATH_LOADED, _BF12UG_ABI_LOADED, _BF12UG_GEMV_FN, _BF12UG_GEMV_V4_FN
+    """Load `/opt/spark-nemochonk/libbf12_unpack_gemm.so` (`ABI v5` / `v4` / `v3`), returning None if absent."""
+    global _BF12UG_LIB, _BF12UG_LIB_PATH_LOADED, _BF12UG_ABI_LOADED
+    global _BF12UG_GEMV_FN, _BF12UG_GEMV_V4_FN, _BF12UG_GEMV_V5_FN, _BF12UG_GEMV_FUSED_V5_FN
     path = bf12_unpack_gemm_lib_path()
     if _BF12UG_LIB_PATH_LOADED == path:
         return _BF12UG_LIB
@@ -207,19 +296,22 @@ def load_bf12_unpack_gemm_lib() -> ctypes.CDLL | None:
     _BF12UG_ABI_LOADED = 0
     _BF12UG_GEMV_FN = None
     _BF12UG_GEMV_V4_FN = None
+    _BF12UG_GEMV_V5_FN = None
+    _BF12UG_GEMV_FUSED_V5_FN = None
     if not path or not os.path.isfile(path):
         return None
     try:
         lib = ctypes.CDLL(path)
         vp = ctypes.c_void_p
         ci = ctypes.c_int
+        ci64 = ctypes.c_int64
         u32 = ctypes.c_uint32
         cf = ctypes.c_float
 
         lib.bf12ug_abi_version.argtypes = []
         lib.bf12ug_abi_version.restype = ci
         abi = int(lib.bf12ug_abi_version())
-        if abi not in (3, 4):
+        if abi not in (3, 4, 5):
             logger.warning("[bf12_lossless] ABI mismatch in %s (got %d)", path, abi)
             return None
 
@@ -262,6 +354,42 @@ def load_bf12_unpack_gemm_lib() -> ctypes.CDLL | None:
             ]
             lib.bf12ug_gemv_m1_16_v4.restype = ci
             _BF12UG_GEMV_V4_FN = lib.bf12ug_gemv_m1_16_v4
+
+        if abi >= 5:
+            roce_p = ctypes.POINTER(CBf12RoceDoorbellArgs)
+            tail_p = ctypes.POINTER(CBf12TailBf16Args)
+            fp8_p = ctypes.POINTER(CBf12Fp8KvWriteArgs)
+
+            lib.bf12ug_gemv_m1_16_v5.argtypes = [
+                vp, vp, vp, vp, vp, vp, vp,
+                ci, ci, ci, ci, u32, u32, u32, u32, ci,
+                roce_p, tail_p, fp8_p, vp,
+            ]
+            lib.bf12ug_gemv_m1_16_v5.restype = ci
+            _BF12UG_GEMV_V5_FN = lib.bf12ug_gemv_m1_16_v5
+
+            lib.bf12ug_gemv_m1_16_fused_v5.argtypes = [
+                vp, ci, ci, vp, cf,
+                vp, vp, vp, vp, vp, vp, vp,
+                ci, ci, ci, ci, u32, u32, u32, u32, ci,
+                roce_p, vp,
+            ]
+            lib.bf12ug_gemv_m1_16_fused_v5.restype = ci
+            _BF12UG_GEMV_FUSED_V5_FN = lib.bf12ug_gemv_m1_16_fused_v5
+
+            lib.bf12ug_gemv_m1_16_tail_bf16_v5.argtypes = [
+                vp, vp, vp, vp, vp, vp, vp,
+                ci, ci, ci, ci, u32, u32, u32, u32, ci,
+                vp, vp, ci, ci, vp,
+            ]
+            lib.bf12ug_gemv_m1_16_tail_bf16_v5.restype = ci
+
+            lib.bf12ug_gemv_m1_16_fp8_kv_v5.argtypes = [
+                vp, vp, vp, vp, vp, vp, vp,
+                ci, ci, ci, ci, u32, u32, u32, u32, ci,
+                vp, ci64, ci, ci, vp, ci, vp, cf, vp,
+            ]
+            lib.bf12ug_gemv_m1_16_fp8_kv_v5.restype = ci
 
         _BF12UG_LIB = lib
         _BF12UG_ABI_LOADED = abi
@@ -774,13 +902,25 @@ def ensure_bf12_aot_gemv_cache(
     )
     _AOT_GEMV_CACHES_BY_PTR.setdefault(dense_ptr, []).append(weakref.ref(cache))
     try:
-        def _on_dense_dead(_r: Any, _p: int = dense_ptr) -> None:
-            cur = _AOT_LIVE_CACHE_BY_DENSE_PTR.get(_p)
+        def _on_dense_dead(
+            _r: Any,
+            _p: int = dense_ptr,
+            _live: Any = _AOT_LIVE_CACHE_BY_DENSE_PTR,
+            _caches: Any = _AOT_GEMV_CACHES_BY_PTR,
+            _ptrs: Any = _L2_PREFETCHED_PTRS,
+            _bytes: Any = _L2_PREFETCHED_BYTES_BY_PTR,
+        ) -> None:
+            if _live is None:
+                return
+            cur = _live.get(_p)
             if cur is not None and cur[0] is _r:
-                _AOT_LIVE_CACHE_BY_DENSE_PTR.pop(_p, None)
-                _AOT_GEMV_CACHES_BY_PTR.pop(_p, None)
-                _L2_PREFETCHED_PTRS.discard(_p)
-                _L2_PREFETCHED_BYTES_BY_PTR.pop(_p, None)
+                _live.pop(_p, None)
+                if _caches is not None:
+                    _caches.pop(_p, None)
+                if _ptrs is not None:
+                    _ptrs.discard(_p)
+                if _bytes is not None:
+                    _bytes.pop(_p, None)
 
         _AOT_LIVE_CACHE_BY_DENSE_PTR[dense_ptr] = (
             weakref.ref(dense_tensor, _on_dense_dead),
@@ -832,8 +972,254 @@ def last_bf12_aot_gemv_stream_l2_evict() -> int | None:
 
 
 def last_bf12_aot_gemv_l2_prefetched_bytes() -> int | None:
-    """Return the `l2_prefetched_bytes` threshold passed on the most recent `bf12ug_gemv_m1_16_v4` call."""
+    """Return the `l2_prefetched_bytes` threshold passed on the most recent `bf12ug_gemv_m1_16_v4`/`v5` call."""
     return _LAST_AOT_GEMV_L2_PREFETCHED_BYTES
+
+
+# ---------------------------------------------------------------------------
+# Wave 10 Attachments:
+# - Track 10A-1: `tag_bf12_roce_exit_linear` (`self_attn.o_proj`, dense `mlp.w2`)
+# - Track 10C-1: `attach_bf12_tail_bf16_projection` (`wqkv_gate` + `w_decay_beta`)
+# - Track 10D-2: `attach_bf12_fp8_kv_epilogue` (`qkv_proj` + `fp8_ds_mla` KV write)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _BF12TailBf16Spec:
+    tail_weight: torch.Tensor
+    tail_out_buf: torch.Tensor
+    tail_n_rows: int
+    valid_heads: int
+    num_householder: int = 3
+    last_m: int = 0
+
+
+@dataclass
+class _BF12Fp8KvEpilogueSpec:
+    group_counters: torch.Tensor
+    amax_floor: float
+    kv_row_offset: int
+    kv_cache: Any = None
+    kv_cache_getter: Callable[[], Any] | None = None
+    slot_mapping: Any = None
+    slot_mapping_getter: Callable[[], Any] | None = None
+    written_last_step: bool = False
+    last_m: int = 0
+
+
+def attach_bf12_tail_bf16_projection(
+    linear_mod: Any,
+    tail_weight: torch.Tensor,
+    valid_heads: int,
+    *,
+    num_householder: int = 3,
+    max_m: int = 16,
+) -> bool:
+    """Track 10C-1: Attach trailing BF16 `w_decay_beta` (`[56, 5632]`) CTAs onto `wqkv_gate` (`ABI v5`).
+
+    Pre-allocates a persistent `float32[max_m, tail_n_rows]` buffer (`0` per-step allocs)
+    populated with `0-ULP` parity to `sm121_gdp.cu`'s `prep_accum_k_tile_thread` whenever
+    `VLLM_NEMOCHONK_SM121_GDP_FUSED_PREP=1` and `1 <= M <= 16`.
+    """
+    if torch is None or linear_mod is None or not isinstance(tail_weight, torch.Tensor):
+        return False
+    if tail_weight.dtype != torch.bfloat16 or tail_weight.ndim != 2:
+        raise ValueError(
+            f"tail_weight must be 2-D bfloat16 [N_tail, K], got {tail_weight.dtype} {tuple(tail_weight.shape)}"
+        )
+    w_contig = tail_weight.detach().contiguous()
+    tail_n = int(w_contig.shape[0])
+    cap_m = max(16, int(max_m))
+    out_buf = torch.zeros((cap_m, tail_n), dtype=torch.float32, device=w_contig.device)
+    linear_mod._bf12_tail_bf16_spec = _BF12TailBf16Spec(
+        tail_weight=w_contig,
+        tail_out_buf=out_buf,
+        tail_n_rows=tail_n,
+        valid_heads=int(valid_heads),
+        num_householder=int(num_householder),
+        last_m=0,
+    )
+    return True
+
+
+def get_bf12_tail_bf16_output(linear_mod: Any, *, m: int | None = None) -> torch.Tensor | None:
+    """Return the `float32 [M, tail_n_rows]` trailing projection output produced by the last `v5` GEMV, or `None`."""
+    spec: _BF12TailBf16Spec | None = getattr(linear_mod, "_bf12_tail_bf16_spec", None)
+    if spec is None or spec.last_m <= 0:
+        return None
+    if m is not None and int(m) != spec.last_m:
+        return None
+    return spec.tail_out_buf[: spec.last_m]
+
+
+def _resolve_fp8_kv_cache_layout(kv_cache: Any) -> tuple[int, int, int, int] | None:
+    """Resolve `(ptr, block_stride_bytes, block_size, max_blocks)` for a `528`-B/row `fp8_ds_mla` KV cache."""
+    if torch is None or not isinstance(kv_cache, torch.Tensor) or kv_cache.ndim < 2:
+        return None
+    u8 = kv_cache.view(torch.uint8) if kv_cache.element_size() == 1 else None
+    if u8 is None:
+        elem_sz = int(kv_cache.element_size())
+        row_bytes = int(kv_cache.shape[-1]) * elem_sz
+        if row_bytes != 528:
+            return None
+        max_blocks = int(kv_cache.shape[0])
+        block_size = int(kv_cache.shape[1])
+        block_stride_bytes = int(kv_cache.stride(0)) * elem_sz
+        return (int(kv_cache.data_ptr()), block_stride_bytes, block_size, max_blocks)
+    if int(u8.shape[-1]) != 528:
+        return None
+    if u8.ndim == 3:
+        max_blocks = int(u8.shape[0])
+        block_size = int(u8.shape[1])
+        block_stride_bytes = int(u8.stride(0))
+    elif u8.ndim == 4 and int(u8.shape[2]) == 1:
+        max_blocks = int(u8.shape[0])
+        block_size = int(u8.shape[1])
+        block_stride_bytes = int(u8.stride(0))
+    elif u8.ndim == 2:
+        # Flat `[num_slots, 528]` layout (`block_size = 1`, `max_blocks = num_slots`):
+        max_blocks = int(u8.shape[0])
+        block_size = 1
+        block_stride_bytes = int(u8.stride(0))
+    else:
+        return None
+    if block_size <= 0 or max_blocks <= 0 or block_stride_bytes < block_size * 528:
+        return None
+    return (int(u8.data_ptr()), block_stride_bytes, block_size, max_blocks)
+
+
+def attach_bf12_fp8_kv_epilogue(
+    linear_mod: Any,
+    *,
+    kv_cache: Any = None,
+    kv_cache_getter: Callable[[], Any] | None = None,
+    slot_mapping: Any = None,
+    slot_mapping_getter: Callable[[], Any] | None = None,
+    scale_floor: float = 1e-12,
+    kv_row_offset: int | None = None,
+    device: Any = None,
+) -> bool:
+    """Track 10D-2: Attach 4-group trailing-CTA `fp8_ds_mla` KV write onto `qkv_proj` (`[3328, 5632]`, `ABI v5`)."""
+    if torch is None or linear_mod is None:
+        return False
+    packed = getattr(linear_mod, "_bf12_csr_weight", None)
+    dev = (
+        device
+        if device is not None
+        else (
+            packed.packed_dense.device
+            if packed is not None
+            else (
+                kv_cache.device
+                if isinstance(kv_cache, torch.Tensor)
+                else getattr(getattr(linear_mod, "weight", None), "device", "cpu")
+            )
+        )
+    )
+    counters = torch.zeros((4,), dtype=torch.int32, device=dev)
+    n_rows = (
+        int(packed.out_features)
+        if packed is not None
+        else int(getattr(linear_mod, "_bf12_orig_shape", (3328, 0))[0])
+    )
+    eff_offset = int(n_rows - 512) if kv_row_offset is None else int(kv_row_offset)
+    amax_floor = float(448.0 * float(scale_floor))
+    linear_mod._bf12_fp8_kv_spec = _BF12Fp8KvEpilogueSpec(
+        group_counters=counters,
+        amax_floor=amax_floor,
+        kv_row_offset=eff_offset,
+        kv_cache=kv_cache,
+        kv_cache_getter=kv_cache_getter,
+        slot_mapping=slot_mapping,
+        slot_mapping_getter=slot_mapping_getter,
+        written_last_step=False,
+        last_m=0,
+    )
+    return True
+
+
+def set_bf12_fp8_kv_runtime_context(
+    linear_mod: Any,
+    *,
+    kv_cache: Any = None,
+    slot_mapping: Any = None,
+) -> None:
+    """Update dynamic `kv_cache` and/or `slot_mapping` tensor reference on an attached `qkv_proj` module."""
+    spec: _BF12Fp8KvEpilogueSpec | None = getattr(linear_mod, "_bf12_fp8_kv_spec", None)
+    if spec is None:
+        return
+    if kv_cache is not None:
+        spec.kv_cache = kv_cache
+    if slot_mapping is not None:
+        spec.slot_mapping = slot_mapping
+
+
+def was_bf12_fp8_kv_written(linear_mod: Any, *, m: int | None = None) -> bool:
+    spec: _BF12Fp8KvEpilogueSpec | None = getattr(linear_mod, "_bf12_fp8_kv_spec", None)
+    if spec is None or not spec.written_last_step:
+        return False
+    return True if m is None else (spec.last_m == int(m))
+
+
+def consume_bf12_fp8_kv_written(linear_mod: Any, *, m: int | None = None) -> bool:
+    """Atomically check and clear the per-step `fp8_ds_mla` KV-written flag (turns `_write_fp8_rows_kernel` into a 0-launch no-op)."""
+    spec: _BF12Fp8KvEpilogueSpec | None = getattr(linear_mod, "_bf12_fp8_kv_spec", None)
+    if spec is None or not spec.written_last_step:
+        return False
+    if m is not None and spec.last_m != int(m):
+        spec.written_last_step = False
+        return False
+    spec.written_last_step = False
+    return True
+
+
+def _weak_or_strong_ref(obj: Any) -> Callable[[], Any]:
+    try:
+        return weakref.ref(obj)
+    except TypeError:
+        return lambda _o=obj: _o
+
+
+def register_roce_exit_linear(layer: Any) -> int:
+    lid = id(layer)
+    _REGISTERED_ROCE_EXIT_LINEARS[lid] = _weak_or_strong_ref(layer)  # type: ignore[assignment]
+    return lid
+
+
+def tag_bf12_roce_exit_linear(
+    layer: Any,
+    *,
+    enabled: bool = True,
+    for_mtp_norm: bool = False,
+) -> int:
+    """Tag (or untag) a `BF12CSRWeight` `LinearBase` exit (`self_attn.o_proj`, dense `mlp.w2`) for Track `10A-1` fused RoCE doorbell."""
+    _ensure_roce_exit_linear_custom_op_registered()
+    lid = register_roce_exit_linear(layer)
+    layer._nemochonk_roce_exit_id = lid
+    layer._nemochonk_roce_exit_enabled = bool(enabled)
+    layer._nemochonk_roce_exit_mtp_norm = bool(for_mtp_norm)
+    return lid
+
+
+def _build_c_roce_doorbell_args(
+    handle: Any,
+    *,
+    enable_pdl: int,
+    also_write_out_bf16: int = 0,
+) -> CBf12RoceDoorbellArgs:
+    return CBf12RoceDoorbellArgs(
+        counters=ctypes.c_void_p(handle.counters.data_ptr()),
+        region_base=int(handle.region_base),
+        send_off=int(handle.send_off),
+        ctrl_off=int(handle.ctrl_off),
+        slot_bytes=int(handle.slot_bytes),
+        stage_idx=int(handle.stage_idx),
+        rung_idx=int(handle.rung_idx),
+        single_lane_max_bytes=int(handle.single_lane_max_bytes),
+        also_write_out_bf16=int(also_write_out_bf16),
+        enable_pdl=int(enable_pdl),
+        reserved0=0,
+    )
 
 
 def apply_bf12_aot_gemv_m1_16(
@@ -1631,6 +2017,13 @@ def pack_linear_layer_bf12_inplace(
     layer._bf12_aot_gemv_cache = aot_cache  # type: ignore[attr-defined]
     layer._bf12_orig_shape = (n, k)  # type: ignore[attr-defined]
     layer._bf12_is_vision = is_vision  # type: ignore[attr-defined]
+    if (
+        not is_vision
+        and is_trunk_roce_exit_layer_name(layer_name)
+        and not bool(getattr(layer, "reduce_results", False))
+        and getattr(layer, "_nemochonk_roce_exit_enabled", None) is None
+    ):
+        tag_bf12_roce_exit_linear(layer, enabled=True)
     if getattr(layer, "quant_method", None) is None:
         _bind_bf12_nn_linear_forward(layer)
 
@@ -1640,16 +2033,299 @@ def pack_linear_layer_bf12_inplace(
     return True
 
 
+def _execute_bf12_roce_exit_linear_direct(
+    layer: Any,
+    x: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    allow_cpu_for_sim: bool = False,
+) -> torch.Tensor | None:
+    """Run Track 10A-1 `bf12ug_gemv_m1_16_v5` -> `send[(counters[0]+1) & 1]` + RDMA doorbell, returning the zero-alloc sentinel."""
+    global _LAST_AOT_GEMV_STREAM_L2_EVICT, _LAST_AOT_GEMV_L2_PREFETCHED_BYTES
+    packed = getattr(layer, "_bf12_csr_weight", None)
+    if packed is None:
+        return None
+    gemv_v5_fn = _BF12UG_GEMV_V5_FN
+    if gemv_v5_fn is None and load_bf12_unpack_gemm_lib() is not None:
+        gemv_v5_fn = _BF12UG_GEMV_V5_FN
+    if gemv_v5_fn is None:
+        return None
+
+    is_2d = x.ndim == 2
+    orig_prefix = x.shape[:-1]
+    flat = x if is_2d else x.reshape(-1, x.shape[-1])
+    if not flat.is_contiguous():
+        flat = flat.contiguous()
+    m = int(flat.shape[0])
+    if m < 1 or m > 16 or m > bf12_aot_gemv_max_m() or not is_bf12_aot_gemv_enabled():
+        return None
+
+    cache = getattr(layer, "_bf12_aot_gemv_cache", None)
+    if not isinstance(cache, BF12AotGemvCache):
+        cache = ensure_bf12_aot_gemv_cache(
+            packed, lut_u32=getattr(layer, "_bf12_lut_u32", None)
+        )
+        layer._bf12_aot_gemv_cache = cache
+    if int(flat.shape[1]) != cache.k_cols:
+        raise ValueError(f"activation K={flat.shape[1]} != BF12CSRWeight K={cache.k_cols}")
+    if bias is not None and bias.dtype != torch.bfloat16:
+        return None
+
+    from .fused_roce_wideresidual import (
+        abort_bf12_fused_roce_doorbell_op,
+        begin_bf12_fused_roce_doorbell_op,
+        commit_bf12_fused_roce_doorbell_op,
+    )
+
+    for_mtp = bool(getattr(layer, "_nemochonk_roce_exit_mtp_norm", False))
+    prep = begin_bf12_fused_roce_doorbell_op(
+        flat.device,
+        m=m,
+        hidden_size=cache.n_rows,
+        for_mtp_norm=for_mtp,
+        allow_cpu_for_sim=allow_cpu_for_sim,
+    )
+    if prep is None:
+        return None
+
+    comm, handle, sentinel_2d, stream_ptr, enable_pdl = prep
+    also_write = 1 if bool(getattr(layer, "_nemochonk_roce_also_write_out", False)) else 0
+    out_ptr = sentinel_2d.data_ptr() if also_write != 0 else 0
+    c_roce = _build_c_roce_doorbell_args(
+        handle, enable_pdl=enable_pdl, also_write_out_bf16=also_write
+    )
+    bias_contig = (
+        (bias if bias.is_contiguous() else bias.contiguous())
+        if isinstance(bias, torch.Tensor)
+        else None
+    )
+    l2_bytes = resolve_bf12_aot_gemv_l2_prefetched_bytes(cache)
+    _LAST_AOT_GEMV_L2_PREFETCHED_BYTES = l2_bytes
+    _LAST_AOT_GEMV_STREAM_L2_EVICT = 1 if l2_bytes == 0 else 0
+
+    err = int(
+        gemv_v5_fn(
+            flat.data_ptr(),
+            cache.packed_dense_ptr,
+            cache.csr_row_ptr_ptr,
+            cache.csr_col_val_ptr,
+            bias_contig.data_ptr() if bias_contig is not None else 0,
+            out_ptr,
+            0,
+            m,
+            cache.n_rows,
+            cache.k_cols,
+            cache.nnz,
+            cache.lut0,
+            cache.lut1,
+            cache.lut2,
+            cache.lut3,
+            l2_bytes,
+            ctypes.byref(c_roce),
+            None,
+            None,
+            stream_ptr,
+        )
+    )
+    if err != 0:
+        abort_bf12_fused_roce_doorbell_op(comm)
+        raise RuntimeError(f"bf12ug_gemv_m1_16_v5 (fused RoCE doorbell) failed with code {err}")
+
+    commit_bf12_fused_roce_doorbell_op(
+        flat.device,
+        comm=comm,
+        handle=handle,
+        sentinel=sentinel_2d,
+        stream_ptr=stream_ptr,
+        m=m,
+        hidden_size=cache.n_rows,
+    )
+    return sentinel_2d if is_2d else sentinel_2d.reshape(*orig_prefix, cache.n_rows)
+
+
+def _apply_registered_bf12_roce_exit_linear_impl(
+    x: torch.Tensor,
+    exit_id: int,
+    out_features: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    del out_features
+    ref = _REGISTERED_ROCE_EXIT_LINEARS.get(int(exit_id))
+    layer = ref() if ref is not None else None
+    if layer is None:
+        raise RuntimeError(f"unregistered BF12 RoCE exit linear id {exit_id}")
+    allow_cpu = not x.is_cuda
+    if bool(getattr(layer, "_nemochonk_roce_exit_enabled", False)):
+        roce_out = _execute_bf12_roce_exit_linear_direct(
+            layer, x, bias=bias, allow_cpu_for_sim=allow_cpu
+        )
+        if roce_out is not None:
+            l2_plan = getattr(layer, "_nemochonk_l2pf_plan", None)
+            if l2_plan is not None and x.is_cuda:
+                from .l2_prefetch import L2Prefetcher
+
+                num_toks = int(x.reshape(-1, x.shape[-1]).shape[0])
+                L2Prefetcher.get(x.device).issue(l2_plan, num_toks)
+            return roce_out
+
+    out = apply_bf12_linear_if_packed(
+        layer, x, bias=bias, _bypass_roce_exit_op=True, allow_cpu_for_sim=allow_cpu
+    )
+    if out is None:
+        qm = getattr(layer, "quant_method", None)
+        inner = getattr(qm, "_inner", qm)
+        if inner is not None and hasattr(inner, "apply"):
+            out = inner.apply(layer, x, bias=bias)
+        else:
+            raise RuntimeError(f"BF12 RoCE exit linear {exit_id} has no fallback packed weight")
+    l2_plan = getattr(layer, "_nemochonk_l2pf_plan", None)
+    if l2_plan is not None and x.is_cuda:
+        from .l2_prefetch import L2Prefetcher
+
+        num_toks = int(x.reshape(-1, x.shape[-1]).shape[0])
+        L2Prefetcher.get(x.device).issue(l2_plan, num_toks)
+    return out
+
+
+if torch is not None and hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
+
+    @torch.library.custom_op(
+        "spark_nemochonk::nemochonk_bf12_roce_exit_linear", mutates_args=()
+    )
+    def _sn_bf12_roce_exit_linear_op(
+        x: torch.Tensor,
+        exit_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        return _apply_registered_bf12_roce_exit_linear_impl(x, exit_id, out_features, None)
+
+    @_sn_bf12_roce_exit_linear_op.register_fake
+    def _sn_bf12_roce_exit_linear_fake(
+        x: torch.Tensor,
+        exit_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        del exit_id
+        return x.new_empty((*x.shape[:-1], int(out_features)))
+
+    @torch.library.custom_op(
+        "spark_nemochonk::nemochonk_bf12_roce_exit_linear_bias", mutates_args=()
+    )
+    def _sn_bf12_roce_exit_linear_bias_op(
+        x: torch.Tensor,
+        bias: torch.Tensor,
+        exit_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        return _apply_registered_bf12_roce_exit_linear_impl(x, exit_id, out_features, bias)
+
+    @_sn_bf12_roce_exit_linear_bias_op.register_fake
+    def _sn_bf12_roce_exit_linear_bias_fake(
+        x: torch.Tensor,
+        bias: torch.Tensor,
+        exit_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        del bias, exit_id
+        return x.new_empty((*x.shape[:-1], int(out_features)))
+
+else:  # pragma: no cover
+    _sn_bf12_roce_exit_linear_op = None
+    _sn_bf12_roce_exit_linear_bias_op = None
+
+
+def _ensure_roce_exit_linear_custom_op_registered() -> bool:
+    global _ROCE_EXIT_LINEAR_CUSTOM_OP_REGISTERED
+    if _ROCE_EXIT_LINEAR_CUSTOM_OP_REGISTERED:
+        return True
+    if torch is None:
+        return False
+    try:
+        from vllm.utils.torch_utils import direct_register_custom_op
+    except ImportError:
+        return _sn_bf12_roce_exit_linear_op is not None
+
+    def _vllm_roce_exit_op(x: torch.Tensor, exit_id: int, out_features: int) -> torch.Tensor:
+        return _apply_registered_bf12_roce_exit_linear_impl(x, exit_id, out_features, None)
+
+    def _vllm_roce_exit_fake(x: torch.Tensor, exit_id: int, out_features: int) -> torch.Tensor:
+        del exit_id
+        return x.new_empty((*x.shape[:-1], int(out_features)))
+
+    def _vllm_roce_exit_bias_op(
+        x: torch.Tensor, bias: torch.Tensor, exit_id: int, out_features: int
+    ) -> torch.Tensor:
+        return _apply_registered_bf12_roce_exit_linear_impl(x, exit_id, out_features, bias)
+
+    def _vllm_roce_exit_bias_fake(
+        x: torch.Tensor, bias: torch.Tensor, exit_id: int, out_features: int
+    ) -> torch.Tensor:
+        del bias, exit_id
+        return x.new_empty((*x.shape[:-1], int(out_features)))
+
+    if not hasattr(getattr(torch.ops, "vllm", None), "nemochonk_bf12_roce_exit_linear"):
+        direct_register_custom_op(
+            op_name="nemochonk_bf12_roce_exit_linear",
+            op_func=_vllm_roce_exit_op,
+            fake_impl=_vllm_roce_exit_fake,
+        )
+    if not hasattr(getattr(torch.ops, "vllm", None), "nemochonk_bf12_roce_exit_linear_bias"):
+        direct_register_custom_op(
+            op_name="nemochonk_bf12_roce_exit_linear_bias",
+            op_func=_vllm_roce_exit_bias_op,
+            fake_impl=_vllm_roce_exit_bias_fake,
+        )
+    _ROCE_EXIT_LINEAR_CUSTOM_OP_REGISTERED = True
+    return True
+
+
+def _dispatch_roce_exit_linear_custom_op(
+    layer: Any,
+    x: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    _ensure_roce_exit_linear_custom_op_registered()
+    exit_id = getattr(layer, "_nemochonk_roce_exit_id", None)
+    if exit_id is None:
+        exit_id = register_roce_exit_linear(layer)
+        layer._nemochonk_roce_exit_id = exit_id
+    packed = getattr(layer, "_bf12_csr_weight", None)
+    out_dim = int(
+        packed.out_features
+        if packed is not None
+        else getattr(layer, "_bf12_orig_shape", (5632, 0))[0]
+    )
+    vllm_ns = getattr(torch.ops, "vllm", None) if torch is not None else None
+    if bias is None:
+        if vllm_ns is not None and hasattr(vllm_ns, "nemochonk_bf12_roce_exit_linear"):
+            return vllm_ns.nemochonk_bf12_roce_exit_linear(x, int(exit_id), out_dim)
+        if _sn_bf12_roce_exit_linear_op is not None:
+            return torch.ops.spark_nemochonk.nemochonk_bf12_roce_exit_linear(
+                x, int(exit_id), out_dim
+            )
+    else:
+        if vllm_ns is not None and hasattr(vllm_ns, "nemochonk_bf12_roce_exit_linear_bias"):
+            return vllm_ns.nemochonk_bf12_roce_exit_linear_bias(x, bias, int(exit_id), out_dim)
+        if _sn_bf12_roce_exit_linear_bias_op is not None:
+            return torch.ops.spark_nemochonk.nemochonk_bf12_roce_exit_linear_bias(
+                x, bias, int(exit_id), out_dim
+            )
+    return _apply_registered_bf12_roce_exit_linear_impl(x, int(exit_id), out_dim, bias)
+
+
 def apply_bf12_linear_if_packed(
     layer: torch.nn.Module,
     x: torch.Tensor,
     bias: torch.Tensor | None = None,
+    *,
+    _bypass_roce_exit_op: bool = False,
+    allow_cpu_for_sim: bool = False,
 ) -> torch.Tensor | None:
     """Execute `x @ W^T (+ bias)` if `layer` holds `BF12CSRWeight` or `BF12ColSkipWeight`."""
     global _LAST_AOT_GEMV_STREAM_L2_EVICT, _LAST_AOT_GEMV_L2_PREFETCHED_BYTES
     colskip: Any = getattr(layer, "_bf12_colskip_weight", None)
     if isinstance(colskip, BF12ColSkipWeight):
-        if x.dtype != torch.bfloat16 or not x.is_cuda:
+        if x.dtype != torch.bfloat16 or not (x.is_cuda or allow_cpu_for_sim):
             raise RuntimeError(
                 f"BF12ColSkipWeight linear expects CUDA bfloat16 activations, got {x.dtype} on {x.device}"
             )
@@ -1658,10 +2334,21 @@ def apply_bf12_linear_if_packed(
     packed: Any = getattr(layer, "_bf12_csr_weight", None)
     if packed is None:
         return None
-    if x.dtype != torch.bfloat16 or not x.is_cuda:
+    if x.dtype != torch.bfloat16 or not (x.is_cuda or allow_cpu_for_sim):
         raise RuntimeError(
             f"BF12+CSR linear expects CUDA bfloat16 activations, got {x.dtype} on {x.device}"
         )
+
+    if not _bypass_roce_exit_op and bool(getattr(layer, "_nemochonk_roce_exit_enabled", False)):
+        return _dispatch_roce_exit_linear_custom_op(layer, x, bias=bias)
+
+    tail_spec: _BF12TailBf16Spec | None = getattr(layer, "_bf12_tail_bf16_spec", None)
+    if tail_spec is not None:
+        tail_spec.last_m = 0
+    fp8_spec: _BF12Fp8KvEpilogueSpec | None = getattr(layer, "_bf12_fp8_kv_spec", None)
+    if fp8_spec is not None:
+        fp8_spec.written_last_step = False
+        fp8_spec.last_m = 0
 
     is_2d = x.ndim == 2
     orig_prefix = x.shape[:-1]
@@ -1673,9 +2360,11 @@ def apply_bf12_linear_if_packed(
     # Ultra-low-overhead hot decode fast path (`1 <= M <= 16`): single direct ctypes call
     # using pre-cached raw C integer pointers on `BF12AotGemvCache` (`0` dict/tuple lookups).
     if 1 <= m <= 16 and m <= bf12_aot_gemv_max_m() and is_bf12_aot_gemv_enabled():
+        gemv_v5_fn = _BF12UG_GEMV_V5_FN
         gemv_v4_fn = _BF12UG_GEMV_V4_FN
         gemv_fn = _BF12UG_GEMV_FN
         if gemv_v4_fn is None and gemv_fn is None and load_bf12_unpack_gemm_lib() is not None:
+            gemv_v5_fn = _BF12UG_GEMV_V5_FN
             gemv_v4_fn = _BF12UG_GEMV_V4_FN
             gemv_fn = _BF12UG_GEMV_FN
         if gemv_v4_fn is not None or gemv_fn is not None:
@@ -1702,7 +2391,104 @@ def apply_bf12_linear_if_packed(
                 if flat.device.type == "cuda"
                 else 0
             )
-            if gemv_v4_fn is not None:
+
+            c_tail_ptr = None
+            use_tail = (
+                gemv_v5_fn is not None
+                and tail_spec is not None
+                and is_sm121_gdp_fused_prep_enabled()
+                and tail_spec.tail_weight.device == flat.device
+                and int(tail_spec.tail_weight.shape[1]) == cache.k_cols
+            )
+            if use_tail and tail_spec is not None:
+                if int(tail_spec.tail_out_buf.shape[0]) < m:
+                    tail_spec.tail_out_buf = torch.zeros(
+                        (max(16, m), tail_spec.tail_n_rows),
+                        dtype=torch.float32,
+                        device=flat.device,
+                    )
+                c_tail = CBf12TailBf16Args(
+                    tail_w_bf16=ctypes.c_void_p(tail_spec.tail_weight.data_ptr()),
+                    tail_out_f32=ctypes.c_void_p(tail_spec.tail_out_buf.data_ptr()),
+                    tail_out_stride=int(tail_spec.tail_n_rows),
+                    tail_n_rows=int(tail_spec.tail_n_rows),
+                    tail_valid_heads=int(tail_spec.valid_heads),
+                    tail_num_householder=int(tail_spec.num_householder),
+                    reserved0=0,
+                )
+                c_tail_ptr = ctypes.byref(c_tail)
+
+            c_fp8_ptr = None
+            use_fp8 = False
+            if (
+                gemv_v5_fn is not None
+                and fp8_spec is not None
+                and is_dsa_fused_fp8_kv_write_enabled()
+            ):
+                kv_t = (
+                    fp8_spec.kv_cache_getter()
+                    if fp8_spec.kv_cache_getter is not None
+                    else fp8_spec.kv_cache
+                )
+                sm_t = (
+                    fp8_spec.slot_mapping_getter()
+                    if fp8_spec.slot_mapping_getter is not None
+                    else fp8_spec.slot_mapping
+                )
+                kv_layout = _resolve_fp8_kv_cache_layout(kv_t) if kv_t is not None else None
+                if (
+                    kv_layout is not None
+                    and isinstance(sm_t, torch.Tensor)
+                    and sm_t.dtype in (torch.int32, torch.int64)
+                    and sm_t.device == flat.device
+                    and kv_t.device == flat.device
+                    and int(sm_t.numel()) >= m
+                ):
+                    sm_1d = sm_t.reshape(-1)
+                    if not sm_1d.is_contiguous():
+                        sm_1d = sm_1d.contiguous()
+                    kv_ptr, blk_stride, blk_sz, max_blks = kv_layout
+                    c_fp8 = CBf12Fp8KvWriteArgs(
+                        kv_cache=ctypes.c_void_p(kv_ptr),
+                        slot_mapping=ctypes.c_void_p(sm_1d.data_ptr()),
+                        group_counters=ctypes.c_void_p(fp8_spec.group_counters.data_ptr()),
+                        block_stride_bytes=int(blk_stride),
+                        block_size=int(blk_sz),
+                        max_blocks=int(max_blks),
+                        slot_is_i64=1 if sm_1d.dtype == torch.int64 else 0,
+                        kv_row_offset=int(fp8_spec.kv_row_offset),
+                        amax_floor=float(fp8_spec.amax_floor),
+                        reserved0=0,
+                    )
+                    c_fp8_ptr = ctypes.byref(c_fp8)
+                    use_fp8 = True
+
+            if gemv_v5_fn is not None and (c_tail_ptr is not None or c_fp8_ptr is not None):
+                err = int(
+                    gemv_v5_fn(
+                        flat.data_ptr(),
+                        cache.packed_dense_ptr,
+                        cache.csr_row_ptr_ptr,
+                        cache.csr_col_val_ptr,
+                        bias_contig.data_ptr() if bias_contig is not None else 0,
+                        out.data_ptr(),
+                        0,
+                        m,
+                        cache.n_rows,
+                        cache.k_cols,
+                        cache.nnz,
+                        cache.lut0,
+                        cache.lut1,
+                        cache.lut2,
+                        cache.lut3,
+                        l2_bytes,
+                        None,
+                        c_tail_ptr,
+                        c_fp8_ptr,
+                        stream_ptr,
+                    )
+                )
+            elif gemv_v4_fn is not None:
                 err = int(
                     gemv_v4_fn(
                         flat.data_ptr(),
@@ -1753,6 +2539,11 @@ def apply_bf12_linear_if_packed(
                 )
             if err != 0:
                 raise RuntimeError(f"bf12ug_gemv_m1_16 failed with code {err}")
+            if use_tail and tail_spec is not None:
+                tail_spec.last_m = m
+            if use_fp8 and fp8_spec is not None:
+                fp8_spec.written_last_step = True
+                fp8_spec.last_m = m
             if bias is not None and bias_contig is None:
                 out = out + bias
             return out if is_2d else out.reshape(*orig_prefix, cache.n_rows)
@@ -1902,6 +2693,9 @@ class _BF12QuantMethodProxy:
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if bool(getattr(layer, "_nemochonk_roce_exit_enabled", False)):
+            # Custom op `nemochonk_bf12_roce_exit_linear` internally issues `L2Prefetcher` right after doorbell!
+            return _dispatch_roce_exit_linear_custom_op(layer, x, bias=bias)
         bf12_out = apply_bf12_linear_if_packed(layer, x, bias=bias)
         out = bf12_out if bf12_out is not None else self._inner.apply(layer, x, bias=bias)
         l2_plan = getattr(layer, "_nemochonk_l2pf_plan", None)
@@ -1915,7 +2709,7 @@ class _BF12QuantMethodProxy:
 
 def register_latent_moe_layer(moe_mod: Any) -> int:
     moe_id = id(moe_mod)
-    _REGISTERED_LATENT_MOE[moe_id] = weakref.ref(moe_mod)
+    _REGISTERED_LATENT_MOE[moe_id] = _weak_or_strong_ref(moe_mod)  # type: ignore[assignment]
     return moe_id
 
 
@@ -1923,14 +2717,23 @@ def try_fused_latent_moe_up(
     moe: Any,
     routed_output: torch.Tensor,
     shared_output: torch.Tensor | None = None,
+    *,
+    allow_cpu_for_sim: bool = False,
 ) -> torch.Tensor | None:
-    """Attempt 1-launch AoT SM121 `ABI v4` `RMSNorm(full_k) + slice + BF12+CSR GEMV (+ shared_output)`."""
+    """Attempt 1-launch AoT SM121 `ABI v4`/`v5` `RMSNorm(full_k) + slice + BF12+CSR GEMV (+ shared_output + optional RoCE doorbell)`."""
+    global _LAST_AOT_GEMV_STREAM_L2_EVICT, _LAST_AOT_GEMV_L2_PREFETCHED_BYTES
     if not is_fused_latent_moe_up_enabled() or not is_bf12_aot_gemv_enabled():
         return None
     if torch is None or not isinstance(routed_output, torch.Tensor):
         return None
-    if routed_output.dtype != torch.bfloat16 or not routed_output.is_cuda:
+    if routed_output.dtype != torch.bfloat16:
         return None
+    if not (routed_output.is_cuda or allow_cpu_for_sim):
+        from .fused_roce_wideresidual import _COMM_OVERRIDE_FOR_TESTS
+
+        if _COMM_OVERRIDE_FOR_TESTS is None:
+            return None
+        allow_cpu_for_sim = True
 
     up_proj = getattr(moe, "routed_expert_up_proj", None)
     norm = getattr(moe, "routed_expert_norm", None)
@@ -1946,9 +2749,11 @@ def try_fused_latent_moe_up(
         getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-5))
     )
 
+    is_2d = routed_output.ndim == 2
+    orig_prefix = routed_output.shape[:-1]
     flat_routed = (
         routed_output
-        if routed_output.ndim == 2
+        if is_2d
         else routed_output.reshape(-1, routed_output.shape[-1])
     )
     m = int(flat_routed.shape[0])
@@ -1981,16 +2786,120 @@ def try_fused_latent_moe_up(
         if not getattr(up_proj, "skip_bias_add", False)
         else None
     )
-    out = apply_bf12_fused_rmsnorm_slice_gemv_m1_16(
-        packed,
-        routed_output,
-        slice_col_offset=slice_col_offset,
-        rms_weight=norm_w,
-        rms_eps=rms_eps,
-        residual_add=shared_output,
-        bias=bias,
-        lut_u32=getattr(up_proj, "_bf12_lut_u32", None),
-    )
+
+    # Track 10A-1: Fused `bf12ug_gemv_m1_16_fused_v5` -> `send[(counters[0]+1) & 1]` + RDMA doorbell
+    # for the 36 trunk `MistralLatentMoE` exits (`reduce_combined == False`, `uses_wide_residual == True`).
+    want_roce_exit = getattr(moe, "_nemochonk_roce_exit_enabled", None)
+    if want_roce_exit is None:
+        want_roce_exit = (
+            not bool(getattr(moe, "reduce_combined", False))
+            and bool(getattr(moe, "uses_wide_residual", True))
+            and bool(getattr(moe, "up_sharded", True))
+        )
+    fused_v5_fn = _BF12UG_GEMV_FUSED_V5_FN
+    if fused_v5_fn is None and load_bf12_unpack_gemm_lib() is not None:
+        fused_v5_fn = _BF12UG_GEMV_FUSED_V5_FN
+
+    out: torch.Tensor | None = None
+    if bool(want_roce_exit) and fused_v5_fn is not None and (bias is None or bias.dtype == torch.bfloat16):
+        from .fused_roce_wideresidual import (
+            abort_bf12_fused_roce_doorbell_op,
+            begin_bf12_fused_roce_doorbell_op,
+            commit_bf12_fused_roce_doorbell_op,
+        )
+
+        for_mtp = bool(getattr(moe, "_nemochonk_roce_exit_mtp_norm", False))
+        prep = begin_bf12_fused_roce_doorbell_op(
+            flat_routed.device,
+            m=m,
+            hidden_size=cache.n_rows,
+            for_mtp_norm=for_mtp,
+            allow_cpu_for_sim=allow_cpu_for_sim,
+        )
+        if prep is not None:
+            comm, handle, sentinel_2d, stream_ptr, enable_pdl = prep
+            flat_contig = flat_routed if flat_routed.is_contiguous() else flat_routed.contiguous()
+            nw_contig = norm_w if norm_w.is_contiguous() else norm_w.contiguous()
+            res_contig: torch.Tensor | None = None
+            if shared_output is not None:
+                res_2d = (
+                    shared_output
+                    if shared_output.ndim == 2
+                    else shared_output.reshape(-1, shared_output.shape[-1])
+                )
+                if res_2d.dtype != torch.bfloat16 or tuple(int(d) for d in res_2d.shape) != (m, cache.n_rows):
+                    abort_bf12_fused_roce_doorbell_op(comm)
+                    raise ValueError(
+                        f"shared_output shape/dtype {res_2d.dtype} {tuple(res_2d.shape)} != expected ({m}, {cache.n_rows})"
+                    )
+                res_contig = res_2d if res_2d.is_contiguous() else res_2d.contiguous()
+            bias_contig = (
+                (bias if bias.is_contiguous() else bias.contiguous())
+                if isinstance(bias, torch.Tensor)
+                else None
+            )
+            also_write = 1 if bool(getattr(moe, "_nemochonk_roce_also_write_out", False)) else 0
+            out_ptr = sentinel_2d.data_ptr() if also_write != 0 else 0
+            c_roce = _build_c_roce_doorbell_args(
+                handle, enable_pdl=enable_pdl, also_write_out_bf16=also_write
+            )
+            l2_bytes = resolve_bf12_aot_gemv_l2_prefetched_bytes(cache)
+            _LAST_AOT_GEMV_L2_PREFETCHED_BYTES = l2_bytes
+            _LAST_AOT_GEMV_STREAM_L2_EVICT = 1 if l2_bytes == 0 else 0
+
+            err = int(
+                fused_v5_fn(
+                    flat_contig.data_ptr(),
+                    full_k,
+                    int(slice_col_offset),
+                    nw_contig.data_ptr(),
+                    float(rms_eps),
+                    cache.packed_dense_ptr,
+                    cache.csr_row_ptr_ptr,
+                    cache.csr_col_val_ptr,
+                    bias_contig.data_ptr() if bias_contig is not None else 0,
+                    res_contig.data_ptr() if res_contig is not None else 0,
+                    out_ptr,
+                    0,
+                    m,
+                    cache.n_rows,
+                    cache.k_cols,
+                    cache.nnz,
+                    cache.lut0,
+                    cache.lut1,
+                    cache.lut2,
+                    cache.lut3,
+                    l2_bytes,
+                    ctypes.byref(c_roce),
+                    stream_ptr,
+                )
+            )
+            if err != 0:
+                abort_bf12_fused_roce_doorbell_op(comm)
+                raise RuntimeError(f"bf12ug_gemv_m1_16_fused_v5 failed with code {err}")
+
+            commit_bf12_fused_roce_doorbell_op(
+                flat_routed.device,
+                comm=comm,
+                handle=handle,
+                sentinel=sentinel_2d,
+                stream_ptr=stream_ptr,
+                m=m,
+                hidden_size=cache.n_rows,
+            )
+            out = sentinel_2d if is_2d else sentinel_2d.reshape(*orig_prefix, cache.n_rows)
+
+    if out is None:
+        out = apply_bf12_fused_rmsnorm_slice_gemv_m1_16(
+            packed,
+            routed_output,
+            slice_col_offset=slice_col_offset,
+            rms_weight=norm_w,
+            rms_eps=rms_eps,
+            residual_add=shared_output,
+            bias=bias,
+            lut_u32=getattr(up_proj, "_bf12_lut_u32", None),
+        )
     if out is None:
         return None
 
@@ -2493,6 +3402,8 @@ def install_bf12_trunk_hooks(root: Any, *, parent_for_lm_head: Any = None) -> in
         if not eligible:
             continue
         mod.quant_method = _BF12QuantMethodProxy(qm, layer_name=name)  # type: ignore[attr-defined]
+        if is_trunk_roce_exit_layer_name(name) and not bool(getattr(mod, "reduce_results", False)):
+            tag_bf12_roce_exit_linear(mod, enabled=True)
         hooked += 1
     return hooked
 
@@ -2604,6 +3515,9 @@ __all__ = [
     "BF12ColSkipWeight",
     "BF12_LUT_SIZE",
     "BF12_OUTLIER_CODE",
+    "CBf12Fp8KvWriteArgs",
+    "CBf12RoceDoorbellArgs",
+    "CBf12TailBf16Args",
     "apply_bf12_aot_gemv_m1_16",
     "apply_bf12_colskip_w2",
     "apply_bf12_fused_rmsnorm_slice_gemv_m1_16",
@@ -2613,16 +3527,21 @@ __all__ = [
     "apply_registered_clamped_relu2_w2",
     "apply_registered_fused_latent_moe_up",
     "apply_registered_moe_shared_experts",
+    "attach_bf12_fp8_kv_epilogue",
+    "attach_bf12_tail_bf16_projection",
     "bf12_aot_gemv_max_m",
     "bf12_max_gemv_rows",
     "bf12_tc_gemm_min_m",
     "bf12_unpack_gemm_lib_path",
     "bf12_w2_zeroskip_max_m",
+    "bf12ug_loaded_abi",
     "clear_bf12_l2_prefetched_registry",
+    "consume_bf12_fp8_kv_written",
     "ensure_bf12_aot_gemv_cache",
     "fast_unpack_bf12_colskip_weight",
     "fast_unpack_bf12_csr_weight",
     "flush_pending_bf12_compiles",
+    "get_bf12_tail_bf16_output",
     "install_bf12_trunk_hooks",
     "install_bf12_vision_hooks",
     "install_fused_latent_moe_up_hook",
@@ -2634,11 +3553,14 @@ __all__ = [
     "is_bf12_verify_enabled",
     "is_bf12_vit_enabled",
     "is_bf12_w2_zeroskip_enabled",
+    "is_dsa_fused_fp8_kv_write_enabled",
     "is_eligible_bf12_colskip_shape",
     "is_eligible_bf12_shape",
     "is_eligible_bf12_vision_shape",
     "is_fused_latent_moe_up_enabled",
     "is_routed_expert_up_proj_layer_name",
+    "is_sm121_gdp_fused_prep_enabled",
+    "is_trunk_roce_exit_layer_name",
     "is_vision_bf12_layer_name",
     "is_w2_colskip_layer_name",
     "last_bf12_aot_gemv_l2_prefetched_bytes",
@@ -2653,9 +3575,14 @@ __all__ = [
     "register_bf12_l2_prefetched_weight",
     "register_colskip_w2_layer",
     "register_latent_moe_layer",
+    "register_roce_exit_linear",
+    "reset_bf12_unpack_gemm_lib_cache",
     "resolve_bf12_aot_gemv_l2_prefetched_bytes",
     "resolve_bf12_aot_gemv_stream_l2_evict",
+    "set_bf12_fp8_kv_runtime_context",
+    "tag_bf12_roce_exit_linear",
     "try_fused_latent_moe_up",
     "unpack_bf12_any_weight",
     "unpack_bf12_colskip_weight_reference",
+    "was_bf12_fp8_kv_written",
 ]

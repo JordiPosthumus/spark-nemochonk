@@ -1367,11 +1367,297 @@ def pad_and_permute_nemochonk_weight(
 
 
 _EAGLE_SHARD_BUFFERS: dict[tuple[Any, int, Any, int, int], Any] = {}
+_REGISTERED_MTP_MODELS: dict[int, Any] = {}
+_MTP_PROLOGUE_VLLM_OP_REGISTERED = False
+
+
+def is_mtp_fused_prologue_enabled() -> bool:
+    raw = os.environ.get("VLLM_NEMOCHONK_MTP_FUSED_PROLOGUE", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
 
 
 def clear_eagle_shard_buffers() -> None:
     """Release cached static zero-initialized EAGLE shard buffers."""
     _EAGLE_SHARD_BUFFERS.clear()
+
+
+def _get_or_alloc_eagle_shard_out_2d(
+    dev: Any,
+    dtype: Any,
+    m: int,
+    shard_size: int,
+    tp_rank: int,
+) -> Any:
+    is_cuda = getattr(dev, "type", None) == "cuda"
+    capturing = bool(is_cuda and torch.cuda.is_current_stream_capturing())
+    stream_id = int(torch.cuda.current_stream(dev).cuda_stream) if is_cuda else 0
+    key = (dev, stream_id, dtype, int(shard_size), int(tp_rank))
+    buf = _EAGLE_SHARD_BUFFERS.get(key)
+    if buf is None and capturing and is_cuda:
+        default_sid = int(torch.cuda.default_stream(dev).cuda_stream)
+        buf = _EAGLE_SHARD_BUFFERS.get(
+            (dev, default_sid, dtype, int(shard_size), int(tp_rank))
+        )
+
+    if buf is None or int(buf.shape[0]) < m:
+        if capturing:
+            buf = torch.zeros((m, shard_size), dtype=dtype, device=dev)
+        else:
+            prev_cap = int(buf.shape[0]) if buf is not None else 0
+            cap = max(m, 64, prev_cap * 2)
+            buf = torch.zeros((cap, shard_size), dtype=dtype, device=dev)
+            _EAGLE_SHARD_BUFFERS[key] = buf
+    return buf[:m]
+
+
+def _extract_vocab_parallel_bounds(embed_tokens: Any, num_rows: int) -> tuple[int, int, int, int, int]:
+    shard_idx = getattr(embed_tokens, "shard_indices", None)
+    if shard_idx is not None:
+        org_start = int(getattr(shard_idx, "org_vocab_start_index", 0))
+        org_end = int(getattr(shard_idx, "org_vocab_end_index", org_start + num_rows))
+        num_org_pad = int(getattr(shard_idx, "num_org_vocab_padding", 0))
+        add_start = int(getattr(shard_idx, "added_vocab_start_index", org_end))
+        add_end = int(getattr(shard_idx, "added_vocab_end_index", add_start))
+        return (org_start, org_end, num_org_pad, add_start, add_end)
+    v_start = int(getattr(embed_tokens, "vocab_start_index", 0))
+    v_end = int(getattr(embed_tokens, "vocab_end_index", v_start + num_rows))
+    return (v_start, v_end, 0, v_end, v_end)
+
+
+def try_fused_mtp_prologue(
+    input_ids: Any,
+    positions: Any,
+    hidden_states: Any,
+    *,
+    embed_tokens: Any,
+    norm_e: Any = None,
+    norm_h: Any = None,
+    tp_rank: int,
+    tp_size: int,
+    padded_total_size: int | None = None,
+    mask_bos_pos0: bool = True,
+    comm_override: Any = None,
+    allow_cpu_for_sim: bool = False,
+) -> Any | None:
+    """Track 10B-1 (`ABI v3`): 2-kernel PDL MTP prologue (`VocabParallelEmbedding` + BOS mask + RoCE + `norm_e`/`norm_h` + EAGLE shard)."""
+    if not is_mtp_fused_prologue_enabled() or torch is None:
+        return None
+    if not isinstance(input_ids, torch.Tensor) or not isinstance(hidden_states, torch.Tensor):
+        return None
+    if hidden_states.dtype != torch.bfloat16:
+        return None
+    if input_ids.dtype not in (torch.int32, torch.int64):
+        return None
+
+    from .fused_roce_wideresidual import (
+        _COMM_OVERRIDE_FOR_TESTS,
+        _pdl_flag_for_device,
+        _resolve_tp_sparknet_comm,
+        _stream_ptr,
+        frwr_loaded_abi,
+        fused_roce_max_tokens,
+        load_fused_roce_wr_lib,
+    )
+
+    if allow_cpu_for_sim or _COMM_OVERRIDE_FOR_TESTS is not None or comm_override is not None:
+        allow_cpu_for_sim = True
+    if not (hidden_states.is_cuda or allow_cpu_for_sim):
+        return None
+
+    orig_prefix = hidden_states.shape[:-1]
+    is_2d = hidden_states.ndim == 2
+    hidden_size = int(hidden_states.shape[-1])
+    if hidden_size != 5632:
+        return None
+    flat_h = hidden_states if is_2d else hidden_states.reshape(-1, hidden_size)
+    flat_ids = input_ids.reshape(-1)
+    m = int(flat_h.shape[0])
+    if int(flat_ids.numel()) != m:
+        return None
+    if m == 0:
+        raw_total0 = 2 * hidden_size
+        tot0 = (
+            int(padded_total_size)
+            if padded_total_size is not None
+            else (
+                raw_total0
+                if (raw_total0 % tp_size == 0 and (raw_total0 // tp_size) % 128 == 0)
+                else round_up(raw_total0, tp_size * 128)
+            )
+        )
+        sh0 = tot0 // tp_size
+        return torch.empty((*orig_prefix, sh0), dtype=torch.bfloat16, device=hidden_states.device)
+    if m < 0 or m > fused_roce_max_tokens():
+        return None
+    if not flat_h.is_contiguous():
+        flat_h = flat_h.contiguous()
+    if not flat_ids.is_contiguous():
+        flat_ids = flat_ids.contiguous()
+
+    flat_pos: Any = None
+    pos_is_i64 = 0
+    if positions is not None and mask_bos_pos0:
+        if not isinstance(positions, torch.Tensor) or positions.dtype not in (torch.int32, torch.int64):
+            return None
+        flat_pos = positions.reshape(-1)
+        if int(flat_pos.numel()) != m:
+            return None
+        if not flat_pos.is_contiguous():
+            flat_pos = flat_pos.contiguous()
+        pos_is_i64 = 1 if flat_pos.dtype == torch.int64 else 0
+
+    embed_w = getattr(embed_tokens, "weight", embed_tokens)
+    if (
+        not isinstance(embed_w, torch.Tensor)
+        or embed_w.dtype != torch.bfloat16
+        or embed_w.ndim != 2
+        or int(embed_w.shape[1]) != 5632
+        or not embed_w.is_contiguous()
+    ):
+        return None
+    embed_rows = int(embed_w.shape[0])
+    org_start, org_end, num_org_pad, add_start, add_end = _extract_vocab_parallel_bounds(
+        embed_tokens, embed_rows
+    )
+
+    enorm_w: Any = None
+    eps_e = 1e-5
+    if norm_e is not None:
+        enorm_w = getattr(norm_e, "weight", norm_e)
+        if (
+            not isinstance(enorm_w, torch.Tensor)
+            or enorm_w.dtype != torch.bfloat16
+            or tuple(enorm_w.shape) != (5632,)
+            or not enorm_w.is_contiguous()
+        ):
+            return None
+        eps_e = float(getattr(norm_e, "variance_epsilon", getattr(norm_e, "eps", 1e-5)))
+
+    hnorm_w: Any = None
+    eps_h = 1e-5
+    if norm_h is not None:
+        hnorm_w = getattr(norm_h, "weight", norm_h)
+        if (
+            not isinstance(hnorm_w, torch.Tensor)
+            or hnorm_w.dtype != torch.bfloat16
+            or tuple(hnorm_w.shape) != (5632,)
+            or not hnorm_w.is_contiguous()
+        ):
+            return None
+        eps_h = float(getattr(norm_h, "variance_epsilon", getattr(norm_h, "eps", 1e-5)))
+
+    raw_total = 2 * hidden_size
+    total_size = (
+        int(padded_total_size)
+        if padded_total_size is not None
+        else (
+            raw_total
+            if (raw_total % tp_size == 0 and (raw_total // tp_size) % 128 == 0)
+            else round_up(raw_total, tp_size * 128)
+        )
+    )
+    if total_size % tp_size != 0 or not (0 <= int(tp_rank) < int(tp_size)):
+        return None
+    shard_size = total_size // tp_size
+    if (shard_size & 7) != 0:
+        return None
+
+    lib = load_fused_roce_wr_lib()
+    if lib is None or frwr_loaded_abi() < 3:
+        return None
+    comm = comm_override if comm_override is not None else _resolve_tp_sparknet_comm()
+    if comm is None:
+        return None
+    handle = comm.prepare_direct_op(m * 5632 * 2)
+    if handle is None:
+        return None
+
+    import ctypes as _ctypes
+
+    eagle_out_2d = _get_or_alloc_eagle_shard_out_2d(
+        flat_h.device, torch.bfloat16, m, shard_size, int(tp_rank)
+    )
+    ids_is_i64 = 1 if flat_ids.dtype == torch.int64 else 0
+    pos_ptr = _ctypes.c_void_p(flat_pos.data_ptr()) if flat_pos is not None else _ctypes.c_void_p(0)
+    mask_flag = 1 if (mask_bos_pos0 and flat_pos is not None) else 0
+    enable_pdl = _pdl_flag_for_device(flat_h.device)
+    st = _ctypes.c_void_p(_stream_ptr(flat_h.device))
+
+    rc_prod = int(
+        lib.mtp_vocab_embed_doorbell_producer_launch(
+            _ctypes.c_void_p(handle.counters.data_ptr()),
+            _ctypes.c_uint64(int(handle.region_base)),
+            _ctypes.c_int64(int(handle.send_off)),
+            _ctypes.c_int64(int(handle.ctrl_off)),
+            _ctypes.c_int64(int(handle.slot_bytes)),
+            int(handle.stage_idx),
+            int(handle.rung_idx),
+            int(handle.single_lane_max_bytes),
+            _ctypes.c_void_p(flat_ids.data_ptr()),
+            ids_is_i64,
+            pos_ptr,
+            pos_is_i64,
+            mask_flag,
+            _ctypes.c_void_p(embed_w.data_ptr()),
+            _ctypes.c_int64(embed_rows),
+            _ctypes.c_int64(org_start),
+            _ctypes.c_int64(org_end),
+            _ctypes.c_int64(num_org_pad),
+            _ctypes.c_int64(add_start),
+            _ctypes.c_int64(add_end),
+            m,
+            5632,
+            enable_pdl,
+            st,
+        )
+    )
+    if rc_prod != 0:
+        comm.finish_direct_op()
+        raise RuntimeError(f"mtp_vocab_embed_doorbell_producer_launch failed with code {rc_prod}")
+
+    rc_cons = int(
+        lib.mtp_roce_enorm_hnorm_eagle_shard_consumer_launch(
+            _ctypes.c_void_p(handle.counters.data_ptr()),
+            _ctypes.c_uint64(int(handle.region_base)),
+            _ctypes.c_int64(int(handle.recv_off)),
+            _ctypes.c_int64(int(handle.flag_off)),
+            _ctypes.c_int64(int(handle.send_off)),
+            _ctypes.c_int64(int(handle.ctrl_off)),
+            _ctypes.c_int64(int(handle.slot_bytes)),
+            int(handle.tail_idx),
+            int(handle.rung_idx),
+            int(handle.arrival_idx),
+            int(handle.poller_idx),
+            int(handle.rank),
+            int(handle.world),
+            int(handle.single_lane_max_bytes),
+            1 if bool(handle.ring4) else 0,
+            int(handle.lanes),
+            int(handle.neighbor_lanes),
+            int(handle.slots),
+            int(handle.flag_stride),
+            pos_ptr,
+            pos_is_i64,
+            mask_flag,
+            _ctypes.c_void_p(flat_h.data_ptr()),
+            _ctypes.c_void_p(enorm_w.data_ptr()) if enorm_w is not None else _ctypes.c_void_p(0),
+            _ctypes.c_float(float(eps_e)),
+            _ctypes.c_void_p(hnorm_w.data_ptr()) if hnorm_w is not None else _ctypes.c_void_p(0),
+            _ctypes.c_float(float(eps_h)),
+            _ctypes.c_void_p(eagle_out_2d.data_ptr()),
+            m,
+            int(tp_rank),
+            int(shard_size),
+            enable_pdl,
+            st,
+        )
+    )
+    comm.finish_direct_op()
+    if rc_cons != 0:
+        raise RuntimeError(
+            f"mtp_roce_enorm_hnorm_eagle_shard_consumer_launch failed with code {rc_cons}"
+        )
+    return eagle_out_2d if is_2d else eagle_out_2d.reshape(*orig_prefix, shard_size)
 
 
 def _shard_padded_eagle_inputs_2d_torch(
@@ -1460,6 +1746,165 @@ if torch is not None and hasattr(torch, "library") and hasattr(torch.library, "c
 
 else:
     _shard_padded_eagle_inputs_op = None
+
+
+def register_mtp_prologue_model(mtp_model: Any) -> int:
+    import weakref as _weakref
+
+    mid = id(mtp_model)
+    try:
+        _REGISTERED_MTP_MODELS[mid] = _weakref.ref(mtp_model)
+    except TypeError:
+        _REGISTERED_MTP_MODELS[mid] = lambda _m=mtp_model: _m
+    return mid
+
+
+def _apply_registered_mtp_prologue_impl(
+    input_ids: Any,
+    positions: Any,
+    hidden_states: Any,
+    model_id: int,
+    shard_size: int,
+    mask_bos_pos0: int,
+) -> Any:
+    del shard_size
+    ref = _REGISTERED_MTP_MODELS.get(int(model_id))
+    mod = ref() if ref is not None else None
+    if mod is None:
+        raise RuntimeError(f"unregistered MTP model id {model_id}")
+    eagle_lin = getattr(mod, "eagle_linear", None)
+    tp_rank = int(getattr(eagle_lin, "tp_rank", 0))
+    tp_size = int(getattr(eagle_lin, "tp_size", 1))
+    padded_total = getattr(eagle_lin, "input_size", None)
+    norm_e = getattr(mod, "norm_e", getattr(mod, "enorm", None))
+    norm_h = getattr(mod, "norm_h", getattr(mod, "hnorm", None))
+
+    fused = try_fused_mtp_prologue(
+        input_ids,
+        positions,
+        hidden_states,
+        embed_tokens=mod.embed_tokens,
+        norm_e=norm_e,
+        norm_h=norm_h,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        padded_total_size=padded_total,
+        mask_bos_pos0=bool(mask_bos_pos0),
+    )
+    if fused is not None:
+        return fused
+
+    embeds = mod.embed_tokens(input_ids)
+    if mask_bos_pos0 and positions is not None:
+        bos_mask = (positions.reshape(-1) == 0).unsqueeze(-1)
+        embeds = torch.where(bos_mask, torch.zeros_like(embeds), embeds)
+    if norm_e is not None:
+        embeds = norm_e(embeds)
+    h_in = norm_h(hidden_states) if norm_h is not None else hidden_states
+    return shard_padded_eagle_inputs(
+        embeds, h_in, tp_rank, tp_size, padded_total_size=padded_total
+    )
+
+
+def _apply_registered_mtp_prologue_fake(
+    input_ids: Any,
+    positions: Any,
+    hidden_states: Any,
+    model_id: int,
+    shard_size: int,
+    mask_bos_pos0: int,
+) -> Any:
+    del input_ids, positions, model_id, mask_bos_pos0
+    return hidden_states.new_empty((*hidden_states.shape[:-1], int(shard_size)))
+
+
+if torch is not None and hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
+
+    @torch.library.custom_op(
+        "spark_nemochonk::nemochonk_mtp_fused_prologue", mutates_args=()
+    )
+    def _nemochonk_mtp_fused_prologue_op(
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        model_id: int,
+        shard_size: int,
+        mask_bos_pos0: int,
+    ) -> torch.Tensor:
+        return _apply_registered_mtp_prologue_impl(
+            input_ids, positions, hidden_states, model_id, shard_size, mask_bos_pos0
+        )
+
+    @_nemochonk_mtp_fused_prologue_op.register_fake
+    def _nemochonk_mtp_fused_prologue_fake(
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        model_id: int,
+        shard_size: int,
+        mask_bos_pos0: int,
+    ) -> torch.Tensor:
+        return _apply_registered_mtp_prologue_fake(
+            input_ids, positions, hidden_states, model_id, shard_size, mask_bos_pos0
+        )
+
+else:
+    _nemochonk_mtp_fused_prologue_op = None
+
+
+def ensure_mtp_prologue_custom_op_registered() -> bool:
+    global _MTP_PROLOGUE_VLLM_OP_REGISTERED
+    if _MTP_PROLOGUE_VLLM_OP_REGISTERED:
+        return True
+    if torch is None:
+        return False
+    try:
+        from vllm.utils.torch_utils import direct_register_custom_op
+    except ImportError:
+        return _nemochonk_mtp_fused_prologue_op is not None
+
+    if not hasattr(getattr(torch.ops, "vllm", None), "nemochonk_mtp_fused_prologue"):
+        direct_register_custom_op(
+            op_name="nemochonk_mtp_fused_prologue",
+            op_func=_apply_registered_mtp_prologue_impl,
+            fake_impl=_apply_registered_mtp_prologue_fake,
+        )
+    _MTP_PROLOGUE_VLLM_OP_REGISTERED = True
+    return True
+
+
+def mtp_fused_prologue_op(
+    mtp_model: Any,
+    input_ids: Any,
+    positions: Any,
+    hidden_states: Any,
+    *,
+    mask_bos_pos0: bool = False,
+) -> Any:
+    """Opaque custom-op entrypoint for `MistralLarge5MTPModel` prologue (`[M_d, shard_size]` output)."""
+    ensure_mtp_prologue_custom_op_registered()
+    mid = getattr(mtp_model, "_nemochonk_mtp_prologue_id", None)
+    if mid is None:
+        mid = register_mtp_prologue_model(mtp_model)
+        mtp_model._nemochonk_mtp_prologue_id = mid
+    eagle_lin = mtp_model.eagle_linear
+    tp_size = int(getattr(eagle_lin, "tp_size", 1))
+    total_size = int(getattr(eagle_lin, "input_size", 2 * int(hidden_states.shape[-1])))
+    shard_size = total_size // max(1, tp_size)
+    pos_t = positions if positions is not None else input_ids
+    mask_flag = 1 if (mask_bos_pos0 and positions is not None) else 0
+    vllm_ns = getattr(torch.ops, "vllm", None) if torch is not None else None
+    if vllm_ns is not None and hasattr(vllm_ns, "nemochonk_mtp_fused_prologue"):
+        return vllm_ns.nemochonk_mtp_fused_prologue(
+            input_ids, pos_t, hidden_states, int(mid), int(shard_size), mask_flag
+        )
+    if _nemochonk_mtp_fused_prologue_op is not None:
+        return torch.ops.spark_nemochonk.nemochonk_mtp_fused_prologue(
+            input_ids, pos_t, hidden_states, int(mid), int(shard_size), mask_flag
+        )
+    return _apply_registered_mtp_prologue_impl(
+        input_ids, pos_t, hidden_states, int(mid), int(shard_size), mask_flag
+    )
 
 
 def shard_padded_eagle_inputs(
@@ -1711,20 +2156,25 @@ __all__ = [
     "clear_eagle_shard_buffers",
     "compute_tp_geometry",
     "compute_vit_tp_geometry",
+    "ensure_mtp_prologue_custom_op_registered",
     "install_pretrim_moe_hook",
     "install_tp_padding_model_config_hook",
     "install_trim_padded_moe_hook",
     "install_vocab_parallel_tp_padding_hook",
+    "is_mtp_fused_prologue_enabled",
     "is_pretrim_moe_enabled",
     "is_trim_padded_moe_enabled",
     "is_vit_tp_weights_enabled",
+    "mtp_fused_prologue_op",
     "pad_and_permute_nemochonk_vision_weight",
     "pad_and_permute_nemochonk_vision_weights",
     "pad_and_permute_nemochonk_weight",
+    "register_mtp_prologue_model",
     "resolve_layer_moe_intermediate_size",
     "resolve_layer_moe_shard_info",
     "resolve_moe_rank_extent",
     "shard_padded_eagle_inputs",
     "trim_padded_moe_layer",
     "trim_padded_moe_model",
+    "try_fused_mtp_prologue",
 ]

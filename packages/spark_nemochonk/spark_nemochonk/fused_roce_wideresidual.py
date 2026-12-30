@@ -71,6 +71,16 @@ def is_l2_pin_streams_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "off", "no", "")
 
 
+def is_bf12_fused_roce_doorbell_enabled() -> bool:
+    raw = os.environ.get("VLLM_NEMOCHONK_BF12_FUSED_ROCE_DOORBELL", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
+def is_mtp_fused_roce_norm_enabled() -> bool:
+    raw = os.environ.get("VLLM_NEMOCHONK_MTP_FUSED_ROCE_NORM", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
 def l2_pin_streams_max_tokens() -> int:
     return max(0, int(os.environ.get("VLLM_NEMOCHONK_L2_PIN_STREAMS_MAX_M", "48")))
 
@@ -97,13 +107,13 @@ def reset_fused_roce_wr_lib_cache() -> None:
 
 
 def frwr_loaded_abi() -> int:
-    """Return loaded `libfused_roce_wideresidual.so` ABI version (`1` or `2`), or `0` if unloaded."""
+    """Return loaded `libfused_roce_wideresidual.so` ABI version (`1`, `2`, or `3`), or `0` if unloaded."""
     load_fused_roce_wr_lib()
     return _FRWR_ABI_LOADED
 
 
 def load_fused_roce_wr_lib() -> ctypes.CDLL | None:
-    """Load `/opt/spark-nemochonk/libfused_roce_wideresidual.so` (`ABI v1` or `v2`) if present."""
+    """Load `/opt/spark-nemochonk/libfused_roce_wideresidual.so` (`ABI v1`, `v2`, or `v3`) if present."""
     global _FRWR_LIB, _FRWR_LIB_PATH_LOADED, _FRWR_ABI_LOADED
     path = fused_roce_lib_path()
     if _FRWR_LIB_PATH_LOADED == path:
@@ -118,7 +128,7 @@ def load_fused_roce_wr_lib() -> ctypes.CDLL | None:
         lib.frwr_abi_version.argtypes = []
         lib.frwr_abi_version.restype = ctypes.c_int
         abi = int(lib.frwr_abi_version())
-        if abi not in (1, 2):
+        if abi not in (1, 2, 3):
             logger.warning("[fused_roce_wideresidual] ABI mismatch in %s (got %d)", path, abi)
             return None
 
@@ -167,6 +177,52 @@ def load_fused_roce_wr_lib() -> ctypes.CDLL | None:
                 vp, ci64, ci, vp,
             ]
             lib.sparknet_direct_wait_reduce_bf16_launch.restype = ci
+
+        if abi >= 3:
+            lib.fused_roce_wideresidual_consumer_only_launch.argtypes = [
+                vp, cu64, ci64, ci64, ci64, ci64, ci64,
+                ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci,
+                vp, vp, vp, vp, cf,
+                vp, vp, cf, ci,
+                vp, vp, cf, ci, ci,
+                vp, vp, vp,
+                ci, ci, ci, vp, ci64,
+            ]
+            lib.fused_roce_wideresidual_consumer_only_launch.restype = ci
+
+            lib.fused_roce_add_rmsnorm_h5632_consumer_launch.argtypes = [
+                vp, cu64, ci64, ci64, ci64, ci64, ci64,
+                ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci,
+                vp, vp, vp, cf, vp,
+                ci, ci, vp,
+            ]
+            lib.fused_roce_add_rmsnorm_h5632_consumer_launch.restype = ci
+
+            lib.fused_roce_add_rmsnorm_h5632_launch.argtypes = [
+                vp, cu64, ci64, ci64, ci64, ci64, ci64,
+                ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci,
+                vp, vp, vp, vp, cf, vp,
+                ci, ci, vp,
+            ]
+            lib.fused_roce_add_rmsnorm_h5632_launch.restype = ci
+
+            lib.mtp_vocab_embed_doorbell_producer_launch.argtypes = [
+                vp, cu64, ci64, ci64, ci64,
+                ci, ci, ci,
+                vp, ci, vp, ci, ci,
+                vp, ci64, ci64, ci64, ci64, ci64, ci64,
+                ci, ci, ci, vp,
+            ]
+            lib.mtp_vocab_embed_doorbell_producer_launch.restype = ci
+
+            lib.mtp_roce_enorm_hnorm_eagle_shard_consumer_launch.argtypes = [
+                vp, cu64, ci64, ci64, ci64, ci64, ci64,
+                ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci,
+                vp, ci, ci,
+                vp, vp, cf, vp, cf, vp,
+                ci, ci, ci, ci, vp,
+            ]
+            lib.mtp_roce_enorm_hnorm_eagle_shard_consumer_launch.restype = ci
 
         _FRWR_LIB = lib
         _FRWR_ABI_LOADED = abi
@@ -1040,7 +1096,187 @@ def run_high_priority_roce_overlap(
 
 
 # ---------------------------------------------------------------------------
-# Fused SparkNet RoCE + 3-Stream FP32 WideResidual + Dual RMSNorm (`ABI v1/v2`)
+# Track 10A-1 & 10A-2: Zero-Alloc Sentinel Handshake for Fused BF12 -> RoCE Doorbell
+# ---------------------------------------------------------------------------
+
+# Keyed by (dev_type, dev_idx, hidden_size) -> static contiguous `bf16[16, hidden_size]` sentinel tensor
+_BF12_DOORBELL_SENTINEL_ARENA: dict[tuple[str, int, int], Any] = {}
+# Keyed by (dev_type, dev_idx) -> (comm, handle, sentinel_ptr, stream_ptr, m_tokens, hidden_size)
+_PENDING_BF12_ROCE_DOORBELL: dict[tuple[str, int], tuple[Any, Any, int, int, int, int]] = {}
+_BF12_ROCE_DOORBELL_STATS: dict[str, int] = {
+    "bf12_doorbell_producers": 0,
+    "consumer_only_wr_launches": 0,
+    "consumer_only_mtp_norm_launches": 0,
+    "mtp_2kernel_norm_launches": 0,
+    "fail_stop_errors": 0,
+}
+
+
+def clear_bf12_roce_doorbell_state() -> None:
+    """Clear pending fused BF12->RoCE sentinel state and counters (for tests & resets)."""
+    _BF12_DOORBELL_SENTINEL_ARENA.clear()
+    _PENDING_BF12_ROCE_DOORBELL.clear()
+    for k in _BF12_ROCE_DOORBELL_STATS:
+        _BF12_ROCE_DOORBELL_STATS[k] = 0
+
+
+def get_bf12_roce_doorbell_stats() -> dict[str, int]:
+    return dict(_BF12_ROCE_DOORBELL_STATS)
+
+
+def has_pending_bf12_roce_doorbell(device: Any = None) -> bool:
+    dkey = _device_key(device if device is not None else "cuda")
+    return dkey in _PENDING_BF12_ROCE_DOORBELL
+
+
+def _get_or_alloc_bf12_doorbell_sentinel(device: Any, m: int, hidden_size: int) -> Any:
+    if torch is None:
+        raise RuntimeError("PyTorch is required for _BF12_DOORBELL_SENTINEL_ARENA")
+    dkey = _device_key(device)
+    akey = (dkey[0], dkey[1], int(hidden_size))
+    arena = _BF12_DOORBELL_SENTINEL_ARENA.get(akey)
+    if arena is None:
+        arena = torch.empty((16, int(hidden_size)), dtype=torch.bfloat16, device=device)
+        _BF12_DOORBELL_SENTINEL_ARENA[akey] = arena
+    return arena[: int(m)]
+
+
+def begin_bf12_fused_roce_doorbell_op(
+    device: Any,
+    *,
+    m: int,
+    hidden_size: int,
+    for_mtp_norm: bool = False,
+    comm_override: Any = None,
+    allow_cpu_for_sim: bool = False,
+) -> tuple[Any, Any, Any, int, int] | None:
+    """Prepare a zero-alloc fused `BF12 GEMV -> send[seq & 1] + RDMA doorbell` operation.
+
+    Returns `(comm, handle, sentinel_bf16_view, stream_ptr, enable_pdl)` when eligible
+    (`VLLM_NEMOCHONK_BF12_FUSED_ROCE_DOORBELL=1`, `1 <= M <= 16`, `tp_size == 3`,
+    `frwr_abi_version() >= 3`, and `SparknetDirectHandle` active), else `None`.
+    """
+    if torch is None or not is_bf12_fused_roce_doorbell_enabled():
+        return None
+    if for_mtp_norm:
+        if not is_mtp_fused_roce_norm_enabled() or int(hidden_size) != 5632:
+            return None
+    else:
+        if not is_fused_roce_wideresidual_enabled():
+            return None
+    if m < 1 or m > 16 or m > fused_roce_max_tokens():
+        return None
+    if hidden_size <= 0 or hidden_size > 8192 or (hidden_size % 16) != 0:
+        return None
+
+    dev = torch.device(device) if not isinstance(device, torch.device) else device
+    if dev.type != "cuda" and not (allow_cpu_for_sim or _COMM_OVERRIDE_FOR_TESTS is not None):
+        return None
+    with contextlib.suppress(Exception):
+        import vllm.envs as envs
+
+        if bool(getattr(envs, "VLLM_BATCH_INVARIANT", False)):
+            return None
+
+    dkey = _device_key(dev)
+    if dkey in _PENDING_BF12_ROCE_DOORBELL:
+        _BF12_ROCE_DOORBELL_STATS["fail_stop_errors"] += 1
+        stale = _PENDING_BF12_ROCE_DOORBELL.pop(dkey)
+        with contextlib.suppress(Exception):
+            stale[0].finish_direct_op()
+        raise RuntimeError(
+            f"Unconsumed fused BF12->RoCE doorbell sentinel detected on {dkey} "
+            f"(expected consumer for M={stale[4]}, H={stale[5]}, stream={stale[3]})!"
+        )
+
+    lib = load_fused_roce_wr_lib()
+    if lib is None or _FRWR_ABI_LOADED < 3:
+        return None
+    comm = comm_override if comm_override is not None else _resolve_tp_sparknet_comm()
+    if comm is None:
+        return None
+    probe_h = comm.direct_handle()
+    if probe_h is None or int(probe_h.world) != 3:
+        return None
+
+    nbytes = int(m) * int(hidden_size) * 2
+    handle = comm.prepare_direct_op(nbytes)
+    if handle is None:
+        return None
+    if int(handle.world) != 3:
+        comm.finish_direct_op()
+        return None
+
+    sentinel = _get_or_alloc_bf12_doorbell_sentinel(dev, int(m), int(hidden_size))
+    stream_ptr = _stream_ptr(dev)
+    enable_pdl = _pdl_flag_for_device(dev)
+    return (comm, handle, sentinel, stream_ptr, enable_pdl)
+
+
+def commit_bf12_fused_roce_doorbell_op(
+    device: Any,
+    *,
+    comm: Any,
+    handle: Any,
+    sentinel: Any,
+    stream_ptr: int,
+    m: int,
+    hidden_size: int,
+) -> Any:
+    """Arm the pending `(stream_ptr, M, H, sentinel_ptr)` token right after `bf12ug_gemv_*_v5` rings `ctrl[0]`."""
+    dkey = _device_key(device)
+    _PENDING_BF12_ROCE_DOORBELL[dkey] = (
+        comm,
+        handle,
+        int(sentinel.data_ptr()),
+        int(stream_ptr),
+        int(m),
+        int(hidden_size),
+    )
+    _BF12_ROCE_DOORBELL_STATS["bf12_doorbell_producers"] += 1
+    return sentinel
+
+
+def abort_bf12_fused_roce_doorbell_op(comm: Any) -> None:
+    """Cleanly release `prepare_direct_op` if the producer kernel failed before ringing the doorbell."""
+    with contextlib.suppress(Exception):
+        comm.finish_direct_op()
+
+
+def _pop_and_validate_pending_bf12_doorbell(
+    *,
+    device: Any,
+    update: Any,
+    expected_m: int,
+    expected_h: int,
+) -> tuple[Any, Any] | None:
+    """Pop pending BF12->RoCE token on `device` with strict fail-stop `(stream_ptr, M, H, sentinel_ptr)` checks."""
+    dkey = _device_key(device)
+    pending = _PENDING_BF12_ROCE_DOORBELL.pop(dkey, None)
+    if pending is None:
+        return None
+    p_comm, p_handle, p_sentinel_ptr, p_stream_ptr, p_m, p_h = pending
+    cur_stream_ptr = _stream_ptr(device)
+    upd_ptr = int(update.data_ptr()) if (torch is not None and isinstance(update, torch.Tensor)) else -1
+    if (
+        cur_stream_ptr != p_stream_ptr
+        or int(expected_m) != p_m
+        or int(expected_h) != p_h
+        or upd_ptr != p_sentinel_ptr
+    ):
+        _BF12_ROCE_DOORBELL_STATS["fail_stop_errors"] += 1
+        with contextlib.suppress(Exception):
+            p_comm.finish_direct_op()
+        raise RuntimeError(
+            "Fail-stop fused BF12->RoCE doorbell token mismatch: "
+            f"producer=(stream={p_stream_ptr}, M={p_m}, H={p_h}, ptr={p_sentinel_ptr:#x}) vs "
+            f"consumer=(stream={cur_stream_ptr}, M={expected_m}, H={expected_h}, ptr={upd_ptr:#x})"
+        )
+    return (p_comm, p_handle)
+
+
+# ---------------------------------------------------------------------------
+# Fused SparkNet RoCE + 3-Stream FP32 WideResidual + Dual RMSNorm (`ABI v1/v2/v3`)
 # ---------------------------------------------------------------------------
 
 
@@ -1174,14 +1410,39 @@ def try_fused_roce_wide_write_read_rms_norm(
     allow_cpu_for_sim: bool = False,
 ) -> Any | None:
     """Execute fused SparkNet RoCE all-reduce + FP32 3-stream WideResidual + dual RMSNorm, or return None to fall back."""
+    pending_dev = getattr(streams, "device", getattr(update, "device", None))
+    has_pending = (
+        torch is not None
+        and pending_dev is not None
+        and has_pending_bf12_roce_doorbell(pending_dev)
+    )
+    if allow_cpu_for_sim or _COMM_OVERRIDE_FOR_TESTS is not None:
+        allow_cpu_for_sim = True
+
+    def _fail_stop_if_pending(reason: str) -> None:
+        if has_pending and pending_dev is not None:
+            dkey = _device_key(pending_dev)
+            stale = _PENDING_BF12_ROCE_DOORBELL.pop(dkey, None)
+            _BF12_ROCE_DOORBELL_STATS["fail_stop_errors"] += 1
+            if stale is not None:
+                with contextlib.suppress(Exception):
+                    stale[0].finish_direct_op()
+            raise RuntimeError(
+                f"Fail-stop: fused BF12->RoCE doorbell already in flight on {dkey}, "
+                f"cannot decline WideResidual consumer ({reason})!"
+            )
+
     if not is_fused_roce_wideresidual_enabled() or torch is None:
+        _fail_stop_if_pending("fused_roce_wideresidual disabled")
         return None
     if alloc_outputs_fn is None:
         alloc_outputs_fn = _default_alloc_wr_outputs
     if update is None or write_logit is None or retention_logit is None:
+        _fail_stop_if_pending("missing update/write_logit/retention_logit")
         return None
     read2 = read_logit2 is not None
     if quantize or (read2 and quantize2):
+        _fail_stop_if_pending("quantize requested")
         return None
 
     num_tokens, width = int(streams.shape[0]), int(streams.shape[1])
@@ -1194,6 +1455,7 @@ def try_fused_roce_wide_write_read_rms_norm(
         or (hidden_size % 8) != 0
         or width != 3 * hidden_size
     ):
+        _fail_stop_if_pending(f"invalid geometry M={num_tokens}, H={hidden_size}, width={width}")
         return None
 
     if (
@@ -1212,6 +1474,7 @@ def try_fused_roce_wide_write_read_rms_norm(
         or read_logit.dtype != torch.float32
         or not read_logit.is_contiguous()
     ):
+        _fail_stop_if_pending("dtype/contiguity/shape check failed")
         return None
 
     if extra_update is not None and (
@@ -1219,6 +1482,7 @@ def try_fused_roce_wide_write_read_rms_norm(
         or not extra_update.is_contiguous()
         or tuple(extra_update.shape) != (num_tokens, hidden_size)
     ):
+        _fail_stop_if_pending("extra_update check failed")
         return None
 
     if read2 and (
@@ -1229,19 +1493,37 @@ def try_fused_roce_wide_write_read_rms_norm(
         or read_logit2.dtype != torch.float32
         or not read_logit2.is_contiguous()
     ):
+        _fail_stop_if_pending("read2 check failed")
         return None
 
     lib = load_fused_roce_wr_lib()
     if lib is None:
-        return None
-    comm = comm_override if comm_override is not None else _resolve_tp_sparknet_comm()
-    if comm is None:
+        _fail_stop_if_pending("libfused_roce_wideresidual unavailable")
         return None
 
-    nbytes = num_tokens * hidden_size * 2
-    handle = comm.prepare_direct_op(nbytes)
-    if handle is None:
-        return None
+    validated_doorbell = _pop_and_validate_pending_bf12_doorbell(
+        device=streams.device,
+        update=update,
+        expected_m=num_tokens,
+        expected_h=hidden_size,
+    )
+    if validated_doorbell is not None:
+        if _FRWR_ABI_LOADED < 3:
+            _BF12_ROCE_DOORBELL_STATS["fail_stop_errors"] += 1
+            with contextlib.suppress(Exception):
+                validated_doorbell[0].finish_direct_op()
+            raise RuntimeError("ABI v3 libfused_roce_wideresidual.so required for consumer_only_launch")
+        comm, handle = validated_doorbell
+        consumer_only = True
+    else:
+        consumer_only = False
+        comm = comm_override if comm_override is not None else _resolve_tp_sparknet_comm()
+        if comm is None:
+            return None
+        nbytes = num_tokens * hidden_size * 2
+        handle = comm.prepare_direct_op(nbytes)
+        if handle is None:
+            return None
 
     pinned = (
         resolve_inplace_pinned_streams(
@@ -1298,59 +1580,107 @@ def try_fused_roce_wide_write_read_rms_norm(
     enable_pdl = _pdl_flag_for_device(in_streams.device)
     st = ctypes.c_void_p(_stream_ptr(in_streams.device))
 
-    base_args = (
-        ctypes.c_void_p(handle.counters.data_ptr()),
-        ctypes.c_uint64(int(handle.region_base)),
-        ctypes.c_int64(int(handle.recv_off)),
-        ctypes.c_int64(int(handle.flag_off)),
-        ctypes.c_int64(int(handle.send_off)),
-        ctypes.c_int64(int(handle.ctrl_off)),
-        ctypes.c_int64(int(handle.slot_bytes)),
-        int(handle.stage_idx),
-        int(handle.tail_idx),
-        int(handle.rung_idx),
-        int(handle.arrival_idx),
-        int(handle.poller_idx),
-        int(handle.rank),
-        int(handle.world),
-        int(handle.single_lane_max_bytes),
-        1 if bool(handle.ring4) else 0,
-        int(handle.lanes),
-        int(handle.neighbor_lanes),
-        int(handle.slots),
-        int(handle.flag_stride),
-        ctypes.c_void_p(in_streams.data_ptr()),
-        ctypes.c_void_p(update.data_ptr()),
-        ctypes.c_void_p(extra_update.data_ptr()) if extra_update is not None else ctypes.c_void_p(0),
-        ctypes.c_void_p(write_logit.data_ptr()),
-        ctypes.c_void_p(retention_logit.data_ptr()),
-        ctypes.c_float(float(max_forget)),
-        ctypes.c_void_p(read_logit.data_ptr()),
-        ctypes.c_void_p(weight.data_ptr()),
-        ctypes.c_float(float(eps)),
-        1 if store_normed else 0,
-        ctypes.c_void_p(read_logit2.data_ptr()) if read2 else ctypes.c_void_p(0),
-        ctypes.c_void_p(weight2.data_ptr()) if (read2 and weight2 is not None) else ctypes.c_void_p(0),
-        ctypes.c_float(float(eps2) if read2 else 0.0),
-        1 if read2 else 0,
-        1 if (read2 and store_normed2) else 0,
-        ctypes.c_void_p(new_streams.data_ptr()),
-        ctypes.c_void_p(out1.data_ptr()) if store_normed else ctypes.c_void_p(0),
-        ctypes.c_void_p(out2.data_ptr()) if (read2 and store_normed2) else ctypes.c_void_p(0),
-        num_tokens,
-        hidden_size,
-        enable_pdl,
-        st,
-    )
-    if _FRWR_ABI_LOADED >= 2:
+    if consumer_only:
         err = int(
-            lib.fused_roce_wideresidual_v2_launch(
-                *base_args,
+            lib.fused_roce_wideresidual_consumer_only_launch(
+                ctypes.c_void_p(handle.counters.data_ptr()),
+                ctypes.c_uint64(int(handle.region_base)),
+                ctypes.c_int64(int(handle.recv_off)),
+                ctypes.c_int64(int(handle.flag_off)),
+                ctypes.c_int64(int(handle.send_off)),
+                ctypes.c_int64(int(handle.ctrl_off)),
+                ctypes.c_int64(int(handle.slot_bytes)),
+                int(handle.tail_idx),
+                int(handle.rung_idx),
+                int(handle.arrival_idx),
+                int(handle.poller_idx),
+                int(handle.rank),
+                int(handle.world),
+                int(handle.single_lane_max_bytes),
+                1 if bool(handle.ring4) else 0,
+                int(handle.lanes),
+                int(handle.neighbor_lanes),
+                int(handle.slots),
+                int(handle.flag_stride),
+                ctypes.c_void_p(in_streams.data_ptr()),
+                ctypes.c_void_p(extra_update.data_ptr()) if extra_update is not None else ctypes.c_void_p(0),
+                ctypes.c_void_p(write_logit.data_ptr()),
+                ctypes.c_void_p(retention_logit.data_ptr()),
+                ctypes.c_float(float(max_forget)),
+                ctypes.c_void_p(read_logit.data_ptr()),
+                ctypes.c_void_p(weight.data_ptr()),
+                ctypes.c_float(float(eps)),
+                1 if store_normed else 0,
+                ctypes.c_void_p(read_logit2.data_ptr()) if read2 else ctypes.c_void_p(0),
+                ctypes.c_void_p(weight2.data_ptr()) if (read2 and weight2 is not None) else ctypes.c_void_p(0),
+                ctypes.c_float(float(eps2) if read2 else 0.0),
+                1 if read2 else 0,
+                1 if (read2 and store_normed2) else 0,
+                ctypes.c_void_p(new_streams.data_ptr()),
+                ctypes.c_void_p(out1.data_ptr()) if store_normed else ctypes.c_void_p(0),
+                ctypes.c_void_p(out2.data_ptr()) if (read2 and store_normed2) else ctypes.c_void_p(0),
+                num_tokens,
+                hidden_size,
+                enable_pdl,
+                st,
                 ctypes.c_int64(int(pin_bytes)),
             )
         )
+        _BF12_ROCE_DOORBELL_STATS["consumer_only_wr_launches"] += 1
     else:
-        err = int(lib.fused_roce_wideresidual_launch(*base_args))
+        base_args = (
+            ctypes.c_void_p(handle.counters.data_ptr()),
+            ctypes.c_uint64(int(handle.region_base)),
+            ctypes.c_int64(int(handle.recv_off)),
+            ctypes.c_int64(int(handle.flag_off)),
+            ctypes.c_int64(int(handle.send_off)),
+            ctypes.c_int64(int(handle.ctrl_off)),
+            ctypes.c_int64(int(handle.slot_bytes)),
+            int(handle.stage_idx),
+            int(handle.tail_idx),
+            int(handle.rung_idx),
+            int(handle.arrival_idx),
+            int(handle.poller_idx),
+            int(handle.rank),
+            int(handle.world),
+            int(handle.single_lane_max_bytes),
+            1 if bool(handle.ring4) else 0,
+            int(handle.lanes),
+            int(handle.neighbor_lanes),
+            int(handle.slots),
+            int(handle.flag_stride),
+            ctypes.c_void_p(in_streams.data_ptr()),
+            ctypes.c_void_p(update.data_ptr()),
+            ctypes.c_void_p(extra_update.data_ptr()) if extra_update is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(write_logit.data_ptr()),
+            ctypes.c_void_p(retention_logit.data_ptr()),
+            ctypes.c_float(float(max_forget)),
+            ctypes.c_void_p(read_logit.data_ptr()),
+            ctypes.c_void_p(weight.data_ptr()),
+            ctypes.c_float(float(eps)),
+            1 if store_normed else 0,
+            ctypes.c_void_p(read_logit2.data_ptr()) if read2 else ctypes.c_void_p(0),
+            ctypes.c_void_p(weight2.data_ptr()) if (read2 and weight2 is not None) else ctypes.c_void_p(0),
+            ctypes.c_float(float(eps2) if read2 else 0.0),
+            1 if read2 else 0,
+            1 if (read2 and store_normed2) else 0,
+            ctypes.c_void_p(new_streams.data_ptr()),
+            ctypes.c_void_p(out1.data_ptr()) if store_normed else ctypes.c_void_p(0),
+            ctypes.c_void_p(out2.data_ptr()) if (read2 and store_normed2) else ctypes.c_void_p(0),
+            num_tokens,
+            hidden_size,
+            enable_pdl,
+            st,
+        )
+        if _FRWR_ABI_LOADED >= 2:
+            err = int(
+                lib.fused_roce_wideresidual_v2_launch(
+                    *base_args,
+                    ctypes.c_int64(int(pin_bytes)),
+                )
+            )
+        else:
+            err = int(lib.fused_roce_wideresidual_launch(*base_args))
 
     comm.finish_direct_op()
     if err != 0:
@@ -1363,6 +1693,203 @@ def try_fused_roce_wide_write_read_rms_norm(
             fail_msg or f"fused_roce_wideresidual_launch failed with CUDA error {err}"
         )
     return outputs
+
+
+def try_fused_roce_add_rmsnorm_h5632(
+    update: Any,
+    weight: Any,
+    eps: float = 1e-5,
+    *,
+    residual: Any = None,
+    store_residual_out: bool | None = None,
+    comm_override: Any = None,
+    allow_cpu_for_sim: bool = False,
+) -> tuple[Any, Any | None] | None:
+    """Track 10A-2 (`ABI v3`): Fused SparkNet RoCE `AllReduce` (+ optional `residual` add) + `704`-thread `RMSNorm(5632)`.
+
+    Consumes either an already-staged `10A-1` fused `BF12` doorbell sentinel token
+    (`fused_roce_add_rmsnorm_h5632_consumer_launch`, 1 kernel total!) or a raw `[M, 5632]`
+    BF16 TP partial (`fused_roce_add_rmsnorm_h5632_launch`, 2 PDL-overlapped kernels).
+    Returns `(norm_out, residual_out)` on success, or `None` to fall back cleanly.
+    """
+    pending_dev = getattr(update, "device", None)
+    has_pending = (
+        torch is not None
+        and pending_dev is not None
+        and has_pending_bf12_roce_doorbell(pending_dev)
+    )
+    if allow_cpu_for_sim or _COMM_OVERRIDE_FOR_TESTS is not None:
+        allow_cpu_for_sim = True
+
+    def _fail_stop_if_pending(reason: str) -> None:
+        if has_pending and pending_dev is not None:
+            dkey = _device_key(pending_dev)
+            stale = _PENDING_BF12_ROCE_DOORBELL.pop(dkey, None)
+            _BF12_ROCE_DOORBELL_STATS["fail_stop_errors"] += 1
+            if stale is not None:
+                with contextlib.suppress(Exception):
+                    stale[0].finish_direct_op()
+            raise RuntimeError(
+                f"Fail-stop: fused BF12->RoCE doorbell already in flight on {dkey}, "
+                f"cannot decline MTP RMSNorm consumer ({reason})!"
+            )
+
+    if not is_mtp_fused_roce_norm_enabled() or torch is None:
+        _fail_stop_if_pending("mtp_fused_roce_norm disabled")
+        return None
+    if not isinstance(update, torch.Tensor) or not isinstance(weight, torch.Tensor):
+        _fail_stop_if_pending("non-tensor inputs")
+        return None
+    if update.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        _fail_stop_if_pending("non-bf16 dtype")
+        return None
+    if not (update.is_cuda or allow_cpu_for_sim):
+        _fail_stop_if_pending("non-cuda tensor")
+        return None
+
+    orig_shape = update.shape
+    flat_upd = update if update.ndim == 2 else update.reshape(-1, orig_shape[-1])
+    if not flat_upd.is_contiguous() or not weight.is_contiguous():
+        _fail_stop_if_pending("non-contiguous tensor")
+        return None
+    m, h = int(flat_upd.shape[0]), int(flat_upd.shape[1])
+    if h != 5632 or tuple(weight.shape) != (5632,) or m <= 0 or m > fused_roce_max_tokens():
+        _fail_stop_if_pending(f"invalid shape M={m}, H={h}")
+        return None
+
+    flat_res: Any = None
+    if residual is not None:
+        if not isinstance(residual, torch.Tensor) or residual.dtype != torch.bfloat16:
+            _fail_stop_if_pending("invalid residual dtype")
+            return None
+        flat_res = residual if residual.ndim == 2 else residual.reshape(-1, residual.shape[-1])
+        if not flat_res.is_contiguous() or tuple(flat_res.shape) != (m, 5632):
+            _fail_stop_if_pending("invalid residual shape/contiguity")
+            return None
+
+    lib = load_fused_roce_wr_lib()
+    if lib is None or _FRWR_ABI_LOADED < 3:
+        _fail_stop_if_pending("ABI v3 libfused_roce_wideresidual unavailable")
+        return None
+
+    validated_doorbell = _pop_and_validate_pending_bf12_doorbell(
+        device=flat_upd.device,
+        update=flat_upd,
+        expected_m=m,
+        expected_h=5632,
+    )
+    if validated_doorbell is not None:
+        comm, handle = validated_doorbell
+        consumer_only = True
+    else:
+        consumer_only = False
+        comm = comm_override if comm_override is not None else _resolve_tp_sparknet_comm()
+        if comm is None:
+            return None
+        handle = comm.prepare_direct_op(m * 5632 * 2)
+        if handle is None:
+            return None
+
+    want_res_out = (residual is not None) if store_residual_out is None else bool(store_residual_out)
+    norm_out_2d = torch.empty((m, 5632), dtype=torch.bfloat16, device=flat_upd.device)
+    if want_res_out:
+        res_out_2d = flat_res if flat_res is not None else torch.empty((m, 5632), dtype=torch.bfloat16, device=flat_upd.device)
+        res_out_ptr = ctypes.c_void_p(res_out_2d.data_ptr())
+    else:
+        res_out_2d = None
+        res_out_ptr = ctypes.c_void_p(0)
+
+    res_in_ptr = ctypes.c_void_p(flat_res.data_ptr()) if flat_res is not None else ctypes.c_void_p(0)
+    enable_pdl = _pdl_flag_for_device(flat_upd.device)
+    st = ctypes.c_void_p(_stream_ptr(flat_upd.device))
+
+    if consumer_only:
+        err = int(
+            lib.fused_roce_add_rmsnorm_h5632_consumer_launch(
+                ctypes.c_void_p(handle.counters.data_ptr()),
+                ctypes.c_uint64(int(handle.region_base)),
+                ctypes.c_int64(int(handle.recv_off)),
+                ctypes.c_int64(int(handle.flag_off)),
+                ctypes.c_int64(int(handle.send_off)),
+                ctypes.c_int64(int(handle.ctrl_off)),
+                ctypes.c_int64(int(handle.slot_bytes)),
+                int(handle.tail_idx),
+                int(handle.rung_idx),
+                int(handle.arrival_idx),
+                int(handle.poller_idx),
+                int(handle.rank),
+                int(handle.world),
+                int(handle.single_lane_max_bytes),
+                1 if bool(handle.ring4) else 0,
+                int(handle.lanes),
+                int(handle.neighbor_lanes),
+                int(handle.slots),
+                int(handle.flag_stride),
+                res_in_ptr,
+                res_out_ptr,
+                ctypes.c_void_p(weight.data_ptr()),
+                ctypes.c_float(float(eps)),
+                ctypes.c_void_p(norm_out_2d.data_ptr()),
+                m,
+                enable_pdl,
+                st,
+            )
+        )
+        _BF12_ROCE_DOORBELL_STATS["consumer_only_mtp_norm_launches"] += 1
+    else:
+        err = int(
+            lib.fused_roce_add_rmsnorm_h5632_launch(
+                ctypes.c_void_p(handle.counters.data_ptr()),
+                ctypes.c_uint64(int(handle.region_base)),
+                ctypes.c_int64(int(handle.recv_off)),
+                ctypes.c_int64(int(handle.flag_off)),
+                ctypes.c_int64(int(handle.send_off)),
+                ctypes.c_int64(int(handle.ctrl_off)),
+                ctypes.c_int64(int(handle.slot_bytes)),
+                int(handle.stage_idx),
+                int(handle.tail_idx),
+                int(handle.rung_idx),
+                int(handle.arrival_idx),
+                int(handle.poller_idx),
+                int(handle.rank),
+                int(handle.world),
+                int(handle.single_lane_max_bytes),
+                1 if bool(handle.ring4) else 0,
+                int(handle.lanes),
+                int(handle.neighbor_lanes),
+                int(handle.slots),
+                int(handle.flag_stride),
+                ctypes.c_void_p(flat_upd.data_ptr()),
+                res_in_ptr,
+                res_out_ptr,
+                ctypes.c_void_p(weight.data_ptr()),
+                ctypes.c_float(float(eps)),
+                ctypes.c_void_p(norm_out_2d.data_ptr()),
+                m,
+                enable_pdl,
+                st,
+            )
+        )
+        _BF12_ROCE_DOORBELL_STATS["mtp_2kernel_norm_launches"] += 1
+
+    comm.finish_direct_op()
+    if err != 0:
+        fail_msg = None
+        fail_fn = getattr(comm, "failure", None)
+        if callable(fail_fn):
+            with contextlib.suppress(Exception):
+                fail_msg = fail_fn()
+        raise RuntimeError(
+            fail_msg or f"fused_roce_add_rmsnorm_h5632 failed with CUDA error {err}"
+        )
+
+    norm_out = norm_out_2d if update.ndim == 2 else norm_out_2d.reshape(orig_shape)
+    res_out = (
+        None
+        if res_out_2d is None
+        else (res_out_2d if update.ndim == 2 else res_out_2d.reshape(orig_shape))
+    )
+    return (norm_out, res_out)
 
 
 _HOOK_INSTALLED = False
@@ -1699,24 +2226,72 @@ def reference_unfused_roce_wideresidual(
     return new_s.reshape(m, 3 * h), norm1_u16, norm2_u16
 
 
+def reference_rmsnorm_1024_butterfly_bf16(
+    x_bf16_u16: np.ndarray,
+    weight_bf16_u16: np.ndarray,
+    eps: float = 1e-5,
+    *,
+    residual_bf16_u16: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact 1024-thread (`32`-warp, `VEC_SIZE = 8`) `vllm` butterfly `RMSNorm` / `fused_add_rms_norm` reference (`H = 5632`)."""
+    m, h = x_bf16_u16.shape
+    assert h == 5632 and weight_bf16_u16.shape == (5632,)
+    xf = _bf16_u16_to_f32(x_bf16_u16)
+    if residual_bf16_u16 is not None:
+        rf = _bf16_u16_to_f32(residual_bf16_u16)
+        res_u16 = _f32_to_bf16_u16_rne((xf + rf).astype(np.float32))
+    else:
+        res_u16 = np.ascontiguousarray(x_bf16_u16, dtype=np.uint16).copy()
+
+    val_f32 = _bf16_u16_to_f32(res_u16)
+    # 1024-thread (`32` warps x `32` lanes) vectorized butterfly tree (`tid < 704` active, `704..1023` = `+0.0f`):
+    thread_sq = np.zeros((m, 1024), dtype=np.float32)
+    x2 = (val_f32 * val_f32).astype(np.float32).reshape(m, 704, 8)
+    acc704 = x2[:, :, 0].copy()
+    for i in range(1, 8):
+        acc704 = (acc704 + x2[:, :, i]).astype(np.float32)
+    thread_sq[:, :704] = acc704
+
+    warps = thread_sq.reshape(m, 32, 32)
+    for off in (16, 8, 4, 2, 1):
+        warps[:, :, :off] = (warps[:, :, :off] + warps[:, :, off : 2 * off]).astype(np.float32)
+    wsum = warps[:, :, 0].copy()
+    for off in (16, 8, 4, 2, 1):
+        wsum[:, :off] = (wsum[:, :off] + wsum[:, off : 2 * off]).astype(np.float32)
+
+    var = (wsum[:, 0] / np.float32(5632.0)).astype(np.float32)
+    inv_rms = (np.float32(1.0) / np.sqrt((var + np.float32(eps)).astype(np.float32))).astype(np.float32)
+    gf = _bf16_u16_to_f32(weight_bf16_u16)[None, :]
+    norm_u16 = _f32_to_bf16_u16_rne(((val_f32 * inv_rms[:, None]).astype(np.float32) * gf).astype(np.float32))
+    return norm_u16, res_u16
+
+
 __all__ = [
+    "abort_bf12_fused_roce_doorbell_op",
+    "begin_bf12_fused_roce_doorbell_op",
     "can_use_sparknet_direct_doorbell",
+    "clear_bf12_roce_doorbell_state",
     "clear_doorbell_stats",
     "clear_pinned_streams_state",
+    "commit_bf12_fused_roce_doorbell_op",
     "ensure_doorbell_custom_ops_registered",
     "ensure_persisting_l2_configured",
     "frwr_loaded_abi",
     "fused_roce_lib_path",
     "fused_roce_max_tokens",
+    "get_bf12_roce_doorbell_stats",
     "get_doorbell_stats",
     "get_or_alloc_pinned_streams_arena",
     "get_pinned_streams_stats",
+    "has_pending_bf12_roce_doorbell",
     "install_fused_roce_wideresidual_hook",
+    "is_bf12_fused_roce_doorbell_enabled",
     "is_fused_roce_pdl_enabled",
     "is_fused_roce_wideresidual_active",
     "is_fused_roce_wideresidual_enabled",
     "is_l2_pin_streams_enabled",
     "is_moe_doorbell_first_enabled",
+    "is_mtp_fused_roce_norm_enabled",
     "l2_persist_limit_bytes",
     "l2_persist_limit_mb",
     "l2_pin_streams_max_tokens",
@@ -1725,6 +2300,7 @@ __all__ = [
     "load_fused_roce_wr_lib",
     "prepare_pinned_streams_for_read_only",
     "reference_rank_ordered_bf16_allreduce",
+    "reference_rmsnorm_1024_butterfly_bf16",
     "reference_unfused_roce_wideresidual",
     "reset_fused_roce_wr_lib_cache",
     "reset_persisting_l2_stream_policy",
@@ -1733,6 +2309,7 @@ __all__ = [
     "roce_doorbell_end_op",
     "run_high_priority_roce_overlap",
     "set_test_sparknet_comm_override",
+    "try_fused_roce_add_rmsnorm_h5632",
     "try_fused_roce_wide_write_read_rms_norm",
     "try_pinned_wide_write_read_rms_norm",
     "warmup_fused_roce_wideresidual",
