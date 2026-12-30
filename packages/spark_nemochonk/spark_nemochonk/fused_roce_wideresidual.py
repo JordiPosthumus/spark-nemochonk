@@ -76,6 +76,13 @@ def is_bf12_fused_roce_doorbell_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "off", "no", "")
 
 
+def bf12_fused_roce_doorbell_max_m() -> int:
+    return max(
+        0,
+        int(os.environ.get("VLLM_NEMOCHONK_BF12_FUSED_ROCE_DOORBELL_MAX_M", "128")),
+    )
+
+
 def is_mtp_fused_roce_norm_enabled() -> bool:
     raw = os.environ.get("VLLM_NEMOCHONK_MTP_FUSED_ROCE_NORM", "1")
     return raw.strip().lower() not in ("0", "false", "off", "no", "")
@@ -107,13 +114,13 @@ def reset_fused_roce_wr_lib_cache() -> None:
 
 
 def frwr_loaded_abi() -> int:
-    """Return loaded `libfused_roce_wideresidual.so` ABI version (`1`, `2`, or `3`), or `0` if unloaded."""
+    """Return loaded `libfused_roce_wideresidual.so` ABI version (`1`..`4`), or `0` if unloaded."""
     load_fused_roce_wr_lib()
     return _FRWR_ABI_LOADED
 
 
 def load_fused_roce_wr_lib() -> ctypes.CDLL | None:
-    """Load `/opt/spark-nemochonk/libfused_roce_wideresidual.so` (`ABI v1`, `v2`, or `v3`) if present."""
+    """Load `/opt/spark-nemochonk/libfused_roce_wideresidual.so` (`ABI v1`..`v4`) if present."""
     global _FRWR_LIB, _FRWR_LIB_PATH_LOADED, _FRWR_ABI_LOADED
     path = fused_roce_lib_path()
     if _FRWR_LIB_PATH_LOADED == path:
@@ -128,7 +135,7 @@ def load_fused_roce_wr_lib() -> ctypes.CDLL | None:
         lib.frwr_abi_version.argtypes = []
         lib.frwr_abi_version.restype = ctypes.c_int
         abi = int(lib.frwr_abi_version())
-        if abi not in (1, 2, 3):
+        if abi not in (1, 2, 3, 4):
             logger.warning("[fused_roce_wideresidual] ABI mismatch in %s (got %d)", path, abi)
             return None
 
@@ -223,6 +230,38 @@ def load_fused_roce_wr_lib() -> ctypes.CDLL | None:
                 ci, ci, ci, ci, vp,
             ]
             lib.mtp_roce_enorm_hnorm_eagle_shard_consumer_launch.restype = ci
+
+        if abi >= 4:
+            lib.sparknet_direct_reduce_scatter_0ulp_launch.argtypes = [
+                vp, cu64, ci64, ci64, ci64, ci64, ci64,
+                ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci,
+                vp, vp,
+                ci, ci, ci, ci, ci, vp,
+            ]
+            lib.sparknet_direct_reduce_scatter_0ulp_launch.restype = ci
+
+            lib.sparknet_direct_column_alltoall_0ulp_launch.argtypes = [
+                vp, cu64, ci64, ci64, ci64, ci64, ci64,
+                ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci, ci,
+                vp, vp,
+                ci, ci, ci, ci, vp,
+            ]
+            lib.sparknet_direct_column_alltoall_0ulp_launch.restype = ci
+
+            if hasattr(lib, "frwr_sim_proxy_create"):
+                lib.frwr_sim_proxy_create.argtypes = [
+                    ci, vp, ci64, ci64, ci64, ci64, ci64,
+                    ci, ci, ci, ci, ci, ci,
+                ]
+                lib.frwr_sim_proxy_create.restype = vp
+                lib.frwr_sim_proxy_failed.argtypes = [vp]
+                lib.frwr_sim_proxy_failed.restype = ci
+                lib.frwr_sim_proxy_ops_posted.argtypes = [vp, ci]
+                lib.frwr_sim_proxy_ops_posted.restype = ci64
+                lib.frwr_sim_proxy_bytes_posted.argtypes = [vp, ci]
+                lib.frwr_sim_proxy_bytes_posted.restype = ci64
+                lib.frwr_sim_proxy_destroy.argtypes = [vp]
+                lib.frwr_sim_proxy_destroy.restype = None
 
         _FRWR_LIB = lib
         _FRWR_ABI_LOADED = abi
@@ -878,6 +917,222 @@ def launch_sparknet_direct_wait_reduce_bf16(
     return dst
 
 
+def launch_sparknet_direct_reduce_scatter_0ulp(
+    full_2d: Any,
+    *,
+    num_tokens: int,
+    tp_size: int,
+    tp_rank: int,
+    comm: Any = None,
+    tile_shard: int = 0,
+    double_slot: bool = True,
+    out: Any = None,
+    allow_cpu_for_sim: bool = False,
+) -> Any | None:
+    """AoT Zero-Copy DirectMesh Multi-Tile `0-ULP` `reduce_scatter` (`ABI v4`, `ROCE_MODE_EXCHANGE`)."""
+    if torch is None or not isinstance(full_2d, torch.Tensor):
+        return None
+    if full_2d.ndim != 2 or full_2d.dtype != torch.bfloat16 or not full_2d.is_contiguous():
+        return None
+    if not (full_2d.is_cuda or allow_cpu_for_sim or _COMM_OVERRIDE_FOR_TESTS is not None):
+        return None
+    rows, width = int(full_2d.shape[0]), int(full_2d.shape[1])
+    if rows != int(num_tokens) or rows <= 0 or width <= 0 or (width & 7) != 0:
+        return None
+    if tp_size <= 1 or tp_size > 8 or not (0 <= tp_rank < tp_size):
+        return None
+
+    lib = load_fused_roce_wr_lib()
+    if lib is None or _FRWR_ABI_LOADED < 4:
+        return None
+    eff_comm = comm if comm is not None else _resolve_tp_sparknet_comm()
+    if eff_comm is None:
+        return None
+    probe_h = eff_comm.direct_handle()
+    if probe_h is None or int(probe_h.world) != tp_size or int(probe_h.rank) != tp_rank:
+        return None
+
+    slot_bytes = int(probe_h.slot_bytes)
+    cap_bytes = min(slot_bytes, 2097152)
+    row_bytes = width * 2
+    m_shard = (num_tokens + tp_size - 1) // tp_size
+    eff_tile_shard = int(tile_shard)
+    if eff_tile_shard <= 0:
+        raw_max_rows = cap_bytes // row_bytes
+        if row_bytes == 5632 * 2 and cap_bytes >= 2097152:
+            raw_max_rows = min(raw_max_rows, 184)
+        eff_tile_shard = int(raw_max_rows // tp_size)
+    eff_tile_shard = min(eff_tile_shard, m_shard)
+    if eff_tile_shard < 1:
+        return None
+
+    tile_total_bytes = tp_size * eff_tile_shard * row_bytes
+    if tile_total_bytes <= 0 or tile_total_bytes > slot_bytes or (tile_total_bytes & 15) != 0:
+        return None
+
+    handle = eff_comm.prepare_direct_op(tile_total_bytes)
+    if handle is None:
+        return None
+
+    dst = (
+        out
+        if out is not None
+        else torch.empty((m_shard, width), dtype=torch.bfloat16, device=full_2d.device)
+    )
+    enable_pdl = _pdl_flag_for_device(full_2d.device)
+    st = ctypes.c_void_p(_stream_ptr(full_2d.device))
+    err = int(
+        lib.sparknet_direct_reduce_scatter_0ulp_launch(
+            ctypes.c_void_p(handle.counters.data_ptr()),
+            ctypes.c_uint64(int(handle.region_base)),
+            ctypes.c_int64(int(handle.recv_off)),
+            ctypes.c_int64(int(handle.flag_off)),
+            ctypes.c_int64(int(handle.send_off)),
+            ctypes.c_int64(int(handle.ctrl_off)),
+            ctypes.c_int64(int(handle.slot_bytes)),
+            int(handle.stage_idx),
+            int(handle.tail_idx),
+            int(handle.rung_idx),
+            int(handle.arrival_idx),
+            int(handle.poller_idx),
+            int(handle.rank),
+            int(handle.world),
+            int(handle.single_lane_max_bytes),
+            1 if bool(handle.ring4) else 0,
+            int(handle.lanes),
+            int(handle.neighbor_lanes),
+            int(handle.slots),
+            int(handle.flag_stride),
+            ctypes.c_void_p(full_2d.data_ptr()),
+            ctypes.c_void_p(dst.data_ptr()),
+            int(num_tokens),
+            int(width),
+            int(eff_tile_shard),
+            1 if bool(double_slot) else 0,
+            enable_pdl,
+            st,
+        )
+    )
+    eff_comm.finish_direct_op()
+    if err != 0:
+        fail_msg = None
+        fail_fn = getattr(eff_comm, "failure", None)
+        if callable(fail_fn):
+            with contextlib.suppress(Exception):
+                fail_msg = fail_fn()
+        raise RuntimeError(
+            fail_msg or f"sparknet_direct_reduce_scatter_0ulp_launch failed with CUDA error {err}"
+        )
+    return dst
+
+
+def launch_sparknet_direct_column_alltoall_0ulp(
+    local_in: Any,
+    *,
+    num_tokens: int,
+    tp_size: int,
+    tp_rank: int,
+    comm: Any = None,
+    out: Any = None,
+    allow_cpu_for_sim: bool = False,
+) -> Any | None:
+    """`1 / tp_size` Column-Sliced DirectMesh Transpose (`ABI v4`, `[m_shard, tp_size * col_shard] -> [num_tokens, col_shard]`)."""
+    if torch is None or not isinstance(local_in, torch.Tensor):
+        return None
+    if local_in.ndim != 2 or local_in.dtype != torch.bfloat16 or not local_in.is_contiguous():
+        return None
+    if not (local_in.is_cuda or allow_cpu_for_sim or _COMM_OVERRIDE_FOR_TESTS is not None):
+        return None
+    if tp_size <= 1 or tp_size > 8 or not (0 <= tp_rank < tp_size) or num_tokens <= 0:
+        return None
+    m_shard, total_cols = int(local_in.shape[0]), int(local_in.shape[1])
+    expected_m_shard = (int(num_tokens) + tp_size - 1) // tp_size
+    if m_shard != expected_m_shard or total_cols <= 0 or (total_cols % tp_size) != 0:
+        return None
+    col_shard = total_cols // tp_size
+    if col_shard <= 0 or (col_shard & 7) != 0:
+        return None
+
+    lib = load_fused_roce_wr_lib()
+    if lib is None or _FRWR_ABI_LOADED < 4:
+        return None
+    eff_comm = comm if comm is not None else _resolve_tp_sparknet_comm()
+    if eff_comm is None:
+        return None
+    probe_h = eff_comm.direct_handle()
+    if probe_h is None or int(probe_h.world) != tp_size or int(probe_h.rank) != tp_rank:
+        return None
+
+    slot_bytes = int(probe_h.slot_bytes)
+    cap_bytes = min(slot_bytes, 2097152)
+    slice_row_bytes = col_shard * 2
+    max_tile_rows = cap_bytes // (tp_size * slice_row_bytes)
+    if max_tile_rows < 1:
+        return None
+    tile_rows = min(m_shard, max_tile_rows)
+    tile_total_bytes = tp_size * tile_rows * slice_row_bytes
+    if tile_total_bytes <= 0 or tile_total_bytes > slot_bytes or (tile_total_bytes & 15) != 0:
+        return None
+
+    handle = eff_comm.prepare_direct_op(tile_total_bytes)
+    if handle is None:
+        return None
+
+    dst = (
+        out
+        if out is not None
+        else torch.empty(
+            (int(num_tokens), col_shard),
+            dtype=torch.bfloat16,
+            device=local_in.device,
+        )
+    )
+    enable_pdl = _pdl_flag_for_device(local_in.device)
+    st = ctypes.c_void_p(_stream_ptr(local_in.device))
+    err = int(
+        lib.sparknet_direct_column_alltoall_0ulp_launch(
+            ctypes.c_void_p(handle.counters.data_ptr()),
+            ctypes.c_uint64(int(handle.region_base)),
+            ctypes.c_int64(int(handle.recv_off)),
+            ctypes.c_int64(int(handle.flag_off)),
+            ctypes.c_int64(int(handle.send_off)),
+            ctypes.c_int64(int(handle.ctrl_off)),
+            ctypes.c_int64(int(handle.slot_bytes)),
+            int(handle.stage_idx),
+            int(handle.tail_idx),
+            int(handle.rung_idx),
+            int(handle.arrival_idx),
+            int(handle.poller_idx),
+            int(handle.rank),
+            int(handle.world),
+            int(handle.single_lane_max_bytes),
+            1 if bool(handle.ring4) else 0,
+            int(handle.lanes),
+            int(handle.neighbor_lanes),
+            int(handle.slots),
+            int(handle.flag_stride),
+            ctypes.c_void_p(local_in.data_ptr()),
+            ctypes.c_void_p(dst.data_ptr()),
+            int(num_tokens),
+            int(m_shard),
+            int(col_shard),
+            enable_pdl,
+            st,
+        )
+    )
+    eff_comm.finish_direct_op()
+    if err != 0:
+        fail_msg = None
+        fail_fn = getattr(eff_comm, "failure", None)
+        if callable(fail_fn):
+            with contextlib.suppress(Exception):
+                fail_msg = fail_fn()
+        raise RuntimeError(
+            fail_msg or f"sparknet_direct_column_alltoall_0ulp_launch failed with CUDA error {err}"
+        )
+    return dst
+
+
 def _resolve_default_ar_fn() -> Callable[[Any], Any]:
     if _DOORBELL_DEFAULT_AR_FN is not None:
         return _DOORBELL_DEFAULT_AR_FN
@@ -1132,11 +1387,12 @@ def has_pending_bf12_roce_doorbell(device: Any = None) -> bool:
 def _get_or_alloc_bf12_doorbell_sentinel(device: Any, m: int, hidden_size: int) -> Any:
     if torch is None:
         raise RuntimeError("PyTorch is required for _BF12_DOORBELL_SENTINEL_ARENA")
+    req_rows = max(128, int(m))
     dkey = _device_key(device)
     akey = (dkey[0], dkey[1], int(hidden_size))
     arena = _BF12_DOORBELL_SENTINEL_ARENA.get(akey)
-    if arena is None:
-        arena = torch.empty((16, int(hidden_size)), dtype=torch.bfloat16, device=device)
+    if arena is None or int(arena.shape[0]) < req_rows:
+        arena = torch.empty((req_rows, int(hidden_size)), dtype=torch.bfloat16, device=device)
         _BF12_DOORBELL_SENTINEL_ARENA[akey] = arena
     return arena[: int(m)]
 
@@ -1150,10 +1406,11 @@ def begin_bf12_fused_roce_doorbell_op(
     comm_override: Any = None,
     allow_cpu_for_sim: bool = False,
 ) -> tuple[Any, Any, Any, int, int] | None:
-    """Prepare a zero-alloc fused `BF12 GEMV -> send[seq & 1] + RDMA doorbell` operation.
+    """Prepare a zero-alloc fused `BF12 GEMV/TC -> send[seq & 1] + RDMA doorbell` operation.
 
     Returns `(comm, handle, sentinel_bf16_view, stream_ptr, enable_pdl)` when eligible
-    (`VLLM_NEMOCHONK_BF12_FUSED_ROCE_DOORBELL=1`, `1 <= M <= 16`, `tp_size == 3`,
+    (`VLLM_NEMOCHONK_BF12_FUSED_ROCE_DOORBELL=1`, `1 <= M <= bf12_fused_roce_doorbell_max_m()`
+    clamped by `min(fused_roce_max_tokens(), slot_bytes // (2 * hidden_size))`, `tp_size == 3`,
     `frwr_abi_version() >= 3`, and `SparknetDirectHandle` active), else `None`.
     """
     if torch is None or not is_bf12_fused_roce_doorbell_enabled():
@@ -1164,9 +1421,10 @@ def begin_bf12_fused_roce_doorbell_op(
     else:
         if not is_fused_roce_wideresidual_enabled():
             return None
-    if m < 1 or m > 16 or m > fused_roce_max_tokens():
-        return None
     if hidden_size <= 0 or hidden_size > 8192 or (hidden_size % 16) != 0:
+        return None
+    max_m_cfg = min(bf12_fused_roce_doorbell_max_m(), fused_roce_max_tokens())
+    if m < 1 or m > max_m_cfg:
         return None
 
     dev = torch.device(device) if not isinstance(device, torch.device) else device
@@ -1197,6 +1455,10 @@ def begin_bf12_fused_roce_doorbell_op(
         return None
     probe_h = comm.direct_handle()
     if probe_h is None or int(probe_h.world) != 3:
+        return None
+    slot_bytes = int(getattr(probe_h, "slot_bytes", 0) or 0)
+    slot_max_m = slot_bytes // (2 * int(hidden_size)) if slot_bytes > 0 else 0
+    if m > min(max_m_cfg, slot_max_m):
         return None
 
     nbytes = int(m) * int(hidden_size) * 2
@@ -2655,6 +2917,7 @@ def reference_rmsnorm_1024_butterfly_bf16(
 __all__ = [
     "abort_bf12_fused_roce_doorbell_op",
     "begin_bf12_fused_roce_doorbell_op",
+    "bf12_fused_roce_doorbell_max_m",
     "can_use_sparknet_direct_doorbell",
     "clear_bf12_roce_doorbell_state",
     "clear_doorbell_stats",
@@ -2684,6 +2947,8 @@ __all__ = [
     "l2_persist_limit_bytes",
     "l2_persist_limit_mb",
     "l2_pin_streams_max_tokens",
+    "launch_sparknet_direct_column_alltoall_0ulp",
+    "launch_sparknet_direct_reduce_scatter_0ulp",
     "launch_sparknet_direct_stage_doorbell",
     "launch_sparknet_direct_wait_reduce_bf16",
     "load_fused_roce_wr_lib",

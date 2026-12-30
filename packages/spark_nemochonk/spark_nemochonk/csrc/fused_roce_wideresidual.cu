@@ -1822,6 +1822,616 @@ void mtp_roce_enorm_hnorm_eagle_shard_consumer_kernel(
     pdl_trigger();
 }
 
+// Multi-tile resident-grid (`grid <= 48`, CTA 0 always resident) peer arrival wait:
+// CTA 0 waits on `rung == seq` and active peer RDMA flags, then releases `arrival = seq`
+// so `stage_counter`, `rung`, and `arrival` remain strictly causal across multi-tile loops.
+__device__ __forceinline__ void roce_wait_peers_block0_rt(
+    int bidx,
+    int tidx,
+    uint32_t grid,
+    const uint8_t* flags,
+    uint32_t seq,
+    uint8_t* ctrl,
+    const void* rung,
+    void* arrival,
+    uint32_t nbytes,
+    int world,
+    int rank,
+    int lanes,
+    int neighbor_lanes,
+    int ring4,
+    int single_lane_max_bytes,
+    int slots,
+    int flag_stride
+) {
+    if (bidx == 0) {
+        if (tidx < world * lanes) {
+            if (grid > 1u) {
+                roce_wait_device_eq(rung, seq, ctrl);
+            }
+            roce_wait_flags_rt(
+                tidx, flags, seq, ctrl, nbytes, world, rank, lanes,
+                neighbor_lanes, ring4, single_lane_max_bytes, slots, flag_stride
+            );
+        }
+        __syncthreads();
+        if (grid > 1u && tidx == 0) {
+            roce_st_release_gpu_u32(arrival, seq);
+        }
+    } else {
+        if (tidx == 0) {
+            roce_wait_device_eq(arrival, seq, ctrl);
+        }
+        __syncthreads();
+    }
+}
+
+// Strict `0-ULP` ascending rank-ordered (`source = 0 .. world - 1`) FP32 sum -> BF16x8 RNE pack
+// reading `source == rank` directly from register-loaded GPU DRAM `self_pack` (zero host bounce).
+__device__ __forceinline__ roce_pack roce_reduce_rs_pack_bf16_packed_rt(
+    roce_pack self_pack,
+    const uint8_t* recv_slot_base,
+    int64_t peer_stride,
+    int rank,
+    int world,
+    int64_t byte_off
+) {
+    float acc[8];
+    if (world == 3) {
+        roce_pack p0 = (rank == 0)
+            ? self_pack
+            : roce_ld_relaxed_sys_pack(recv_slot_base + 0ll * peer_stride + byte_off);
+        roce_pack p1 = (rank == 1)
+            ? self_pack
+            : roce_ld_relaxed_sys_pack(recv_slot_base + 1ll * peer_stride + byte_off);
+        roce_pack p2 = (rank == 2)
+            ? self_pack
+            : roce_ld_relaxed_sys_pack(recv_slot_base + 2ll * peer_stride + byte_off);
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            float lo0, hi0, lo1, hi1, lo2, hi2;
+            roce_unpack_bf16x2(p0.w[w], lo0, hi0);
+            roce_unpack_bf16x2(p1.w[w], lo1, hi1);
+            roce_unpack_bf16x2(p2.w[w], lo2, hi2);
+            acc[2 * w]     = __fadd_rn(__fadd_rn(lo0, lo1), lo2);
+            acc[2 * w + 1] = __fadd_rn(__fadd_rn(hi0, hi1), hi2);
+        }
+    } else if (world == 4) {
+        roce_pack p0 = (rank == 0)
+            ? self_pack
+            : roce_ld_relaxed_sys_pack(recv_slot_base + 0ll * peer_stride + byte_off);
+        roce_pack p1 = (rank == 1)
+            ? self_pack
+            : roce_ld_relaxed_sys_pack(recv_slot_base + 1ll * peer_stride + byte_off);
+        roce_pack p2 = (rank == 2)
+            ? self_pack
+            : roce_ld_relaxed_sys_pack(recv_slot_base + 2ll * peer_stride + byte_off);
+        roce_pack p3 = (rank == 3)
+            ? self_pack
+            : roce_ld_relaxed_sys_pack(recv_slot_base + 3ll * peer_stride + byte_off);
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            float lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+            roce_unpack_bf16x2(p0.w[w], lo0, hi0);
+            roce_unpack_bf16x2(p1.w[w], lo1, hi1);
+            roce_unpack_bf16x2(p2.w[w], lo2, hi2);
+            roce_unpack_bf16x2(p3.w[w], lo3, hi3);
+            acc[2 * w]     = __fadd_rn(__fadd_rn(__fadd_rn(lo0, lo1), lo2), lo3);
+            acc[2 * w + 1] = __fadd_rn(__fadd_rn(__fadd_rn(hi0, hi1), hi2), hi3);
+        }
+    } else {
+        for (int src = 0; src < world; ++src) {
+            roce_pack p = (src == rank)
+                ? self_pack
+                : roce_ld_relaxed_sys_pack(
+                      recv_slot_base + static_cast<int64_t>(src) * peer_stride + byte_off
+                  );
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                float lo, hi;
+                roce_unpack_bf16x2(p.w[w], lo, hi);
+                if (src == 0) {
+                    acc[2 * w] = lo;
+                    acc[2 * w + 1] = hi;
+                } else {
+                    acc[2 * w]     = __fadd_rn(acc[2 * w], lo);
+                    acc[2 * w + 1] = __fadd_rn(acc[2 * w + 1], hi);
+                }
+            }
+        }
+    }
+    roce_pack out_pack;
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        out_pack.w[w] = roce_pack_f32x2_to_bf16x2(acc[2 * w], acc[2 * w + 1]);
+    }
+    return out_pack;
+}
+
+// ABI v4 Kernel 4A: AoT Zero-Copy DirectMesh Multi-Tile `0-ULP` `reduce_scatter`
+// (`48` persistent CTAs = `1` wave on GB10's `48` SMs, `__launch_bounds__(256, 3)`, `Carveout = 100`).
+// Supports both single-slot sequential and 2-slot double-buffered pipelined execution
+// preserving SparkNet's `ROCE_SLOTS = 2` (`pending <= 2`) & `recv` consumption invariants.
+__global__ __launch_bounds__(256, 3)
+void sparknet_direct_reduce_scatter_0ulp_kernel(
+    int32_t* counters,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int stage_idx,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    const uint8_t* full_bytes,
+    uint8_t* out_local_bytes,
+    int num_tokens,
+    int m_shard,
+    int row_packs,
+    int tile_shard,
+    int num_tiles,
+    uint32_t chunk_bytes,
+    int double_slot
+) {
+    pdl_wait();
+    const uint32_t epoch = roce_ld_relaxed_gpu_u32(&counters[0]);
+    uint8_t* region = roce_ptr(region_base);
+    uint8_t* ctrl = region + ctrl_off;
+    const uint8_t* flags = region + flag_off;
+    const int64_t peer_stride = static_cast<int64_t>(slots) * slot_bytes;
+    const uint32_t grid = static_cast<uint32_t>(gridDim.x);
+    const int bidx = static_cast<int>(blockIdx.x);
+    const int tidx = static_cast<int>(threadIdx.x);
+    const int idx0 = bidx * 256 + tidx;
+    const int stride = static_cast<int>(grid) * 256;
+    const roce_pack zero_pack = {{0u, 0u, 0u, 0u}};
+
+    auto stage_remote_tile = [&](int t_idx, uint8_t* send_slot) {
+        const int t_row_off = t_idx * tile_shard;
+        const int rem_rows = m_shard - t_row_off;
+        const int v_chunk = (rem_rows < tile_shard) ? rem_rows : tile_shard;
+        const int v_packs = v_chunk * row_packs;
+        for (int p_idx = idx0; p_idx < v_packs; p_idx += stride) {
+            const int r = p_idx / row_packs;
+            const int col_pack = p_idx - r * row_packs;
+            const int64_t dst_off = static_cast<int64_t>(p_idx) * 16ll;
+            for (int step = 1; step < world; ++step) {
+                int dest_r = rank + step;
+                if (dest_r >= world) dest_r -= world;
+                const int g_row = dest_r * m_shard + t_row_off + r;
+                const roce_pack pv = (g_row < num_tokens)
+                    ? roce_ld_global_pack(
+                          full_bytes + (static_cast<int64_t>(g_row) * row_packs + col_pack) * 16ll
+                      )
+                    : zero_pack;
+                roce_st_global_pack(
+                    send_slot + static_cast<int64_t>(dest_r) * static_cast<int64_t>(chunk_bytes) + dst_off,
+                    pv
+                );
+            }
+        }
+    };
+
+    if (double_slot != 0 && num_tiles > 1) {
+        constexpr int kPipePacks = 4;
+        roce_pack pipe_buf[kPipePacks];
+        #pragma unroll
+        for (int k = 0; k < kPipePacks; ++k) {
+            pipe_buf[k] = zero_pack;
+        }
+
+        // Prologue: stage `tile 0` into `slot ((epoch + 1) & 1)` & ring `ROCE_MODE_EXCHANGE` doorbell,
+        // then preload `tile 0` local rank slice (`dest_r == rank`) while RDMA transfers `tile 0`.
+        const uint32_t seq0 = epoch + 1u;
+        stage_remote_tile(0, region + send_off + static_cast<int64_t>(seq0 & 1u) * slot_bytes);
+        __syncthreads();
+        if (tidx == 0) {
+            roce_doorbell_anygrid_rt(
+                &counters[stage_idx],
+                grid,
+                ctrl,
+                chunk_bytes | kRoceModeExchange,
+                seq0,
+                single_lane_max_bytes,
+                &counters[rung_idx]
+            );
+        }
+        const int v_chunk0 = (m_shard < tile_shard) ? m_shard : tile_shard;
+        const int v_packs0 = v_chunk0 * row_packs;
+        #pragma unroll
+        for (int k = 0; k < kPipePacks; ++k) {
+            const int p_idx = idx0 + k * stride;
+            if (p_idx < v_packs0) {
+                const int r = p_idx / row_packs;
+                const int col_pack = p_idx - r * row_packs;
+                const int g_row_self = rank * m_shard + r;
+                pipe_buf[k] = (g_row_self < num_tokens)
+                    ? roce_ld_global_pack(
+                          full_bytes + (static_cast<int64_t>(g_row_self) * row_packs + col_pack) * 16ll
+                      )
+                    : zero_pack;
+            }
+        }
+
+        for (int t = 0; t < num_tiles; ++t) {
+            const uint32_t seq = epoch + 1u + static_cast<uint32_t>(t);
+            const int64_t slot = static_cast<int64_t>(seq & 1u);
+            roce_wait_peers_block0_rt(
+                bidx, tidx, grid, flags, seq, ctrl,
+                &counters[rung_idx], &counters[arrival_idx],
+                chunk_bytes, world, rank, lanes, neighbor_lanes,
+                ring4, single_lane_max_bytes, slots, flag_stride
+            );
+
+            const uint8_t* recv_slot_base = region + recv_off + slot * slot_bytes;
+            const int t_row_off = t * tile_shard;
+            const int rem_rows = m_shard - t_row_off;
+            const int v_chunk = (rem_rows < tile_shard) ? rem_rows : tile_shard;
+            const int v_packs = v_chunk * row_packs;
+            uint8_t* out_tile_base =
+                out_local_bytes + static_cast<int64_t>(t_row_off) * row_packs * 16ll;
+
+            if ((t + 1) < num_tiles) {
+                // 1. Consume `recv_slot_base` (`slot`) into `pipe_buf` BEFORE ringing `seq + 1`
+                //    so fast peers advancing to `seq + 2` can never race `recv[:, slot]`.
+                #pragma unroll
+                for (int k = 0; k < kPipePacks; ++k) {
+                    const int p_idx = idx0 + k * stride;
+                    if (p_idx < v_packs) {
+                        pipe_buf[k] = roce_reduce_rs_pack_bf16_packed_rt(
+                            pipe_buf[k],
+                            recv_slot_base,
+                            peer_stride,
+                            rank,
+                            world,
+                            static_cast<int64_t>(p_idx) * 16ll
+                        );
+                    }
+                }
+                for (int p_idx = idx0 + kPipePacks * stride; p_idx < v_packs; p_idx += stride) {
+                    const int r = p_idx / row_packs;
+                    const int col_pack = p_idx - r * row_packs;
+                    const int g_row_self = rank * m_shard + t_row_off + r;
+                    const roce_pack self_p = (g_row_self < num_tokens)
+                        ? roce_ld_global_pack(
+                              full_bytes + (static_cast<int64_t>(g_row_self) * row_packs + col_pack) * 16ll
+                          )
+                        : zero_pack;
+                    const roce_pack red_p = roce_reduce_rs_pack_bf16_packed_rt(
+                        self_p,
+                        recv_slot_base,
+                        peer_stride,
+                        rank,
+                        world,
+                        static_cast<int64_t>(p_idx) * 16ll
+                    );
+                    roce_st_global_pack(out_tile_base + static_cast<int64_t>(p_idx) * 16ll, red_p);
+                }
+
+                // 2. Stage `tile t + 1` into alternate slot `((seq + 1) & 1)` (now guaranteed free
+                //    by `roce_wait_peers_block0_rt(seq)` -> `pending <= 2 == ROCE_SLOTS` always!)
+                //    and ring `ctrl[0] = seq + 1`.
+                const uint32_t next_seq = seq + 1u;
+                stage_remote_tile(
+                    t + 1,
+                    region + send_off + static_cast<int64_t>(next_seq & 1u) * slot_bytes
+                );
+                __syncthreads();
+                if (tidx == 0) {
+                    roce_doorbell_anygrid_rt(
+                        &counters[stage_idx],
+                        grid,
+                        ctrl,
+                        chunk_bytes | kRoceModeExchange,
+                        next_seq,
+                        single_lane_max_bytes,
+                        &counters[rung_idx]
+                    );
+                }
+                if ((t + 1) == (num_tiles - 1)) {
+                    pdl_trigger();
+                }
+
+                // 3. Overlapped with `tile t + 1` RDMA wire transfer: flush `pipe_buf` -> `out_local[t]`
+                //    and preload `tile t + 1`'s local rank slice into `pipe_buf`.
+                const int next_row_off = (t + 1) * tile_shard;
+                const int next_rem = m_shard - next_row_off;
+                const int next_v_chunk = (next_rem < tile_shard) ? next_rem : tile_shard;
+                const int next_v_packs = next_v_chunk * row_packs;
+                #pragma unroll
+                for (int k = 0; k < kPipePacks; ++k) {
+                    const int p_idx = idx0 + k * stride;
+                    if (p_idx < v_packs) {
+                        roce_st_global_pack(
+                            out_tile_base + static_cast<int64_t>(p_idx) * 16ll,
+                            pipe_buf[k]
+                        );
+                    }
+                    if (p_idx < next_v_packs) {
+                        const int r = p_idx / row_packs;
+                        const int col_pack = p_idx - r * row_packs;
+                        const int g_row_self = rank * m_shard + next_row_off + r;
+                        pipe_buf[k] = (g_row_self < num_tokens)
+                            ? roce_ld_global_pack(
+                                  full_bytes + (static_cast<int64_t>(g_row_self) * row_packs + col_pack) * 16ll
+                              )
+                            : zero_pack;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int k = 0; k < kPipePacks; ++k) {
+                    const int p_idx = idx0 + k * stride;
+                    if (p_idx < v_packs) {
+                        const roce_pack red_p = roce_reduce_rs_pack_bf16_packed_rt(
+                            pipe_buf[k],
+                            recv_slot_base,
+                            peer_stride,
+                            rank,
+                            world,
+                            static_cast<int64_t>(p_idx) * 16ll
+                        );
+                        roce_st_global_pack(
+                            out_tile_base + static_cast<int64_t>(p_idx) * 16ll,
+                            red_p
+                        );
+                    }
+                }
+                for (int p_idx = idx0 + kPipePacks * stride; p_idx < v_packs; p_idx += stride) {
+                    const int r = p_idx / row_packs;
+                    const int col_pack = p_idx - r * row_packs;
+                    const int g_row_self = rank * m_shard + t_row_off + r;
+                    const roce_pack self_p = (g_row_self < num_tokens)
+                        ? roce_ld_global_pack(
+                              full_bytes + (static_cast<int64_t>(g_row_self) * row_packs + col_pack) * 16ll
+                          )
+                        : zero_pack;
+                    const roce_pack red_p = roce_reduce_rs_pack_bf16_packed_rt(
+                        self_p,
+                        recv_slot_base,
+                        peer_stride,
+                        rank,
+                        world,
+                        static_cast<int64_t>(p_idx) * 16ll
+                    );
+                    roce_st_global_pack(out_tile_base + static_cast<int64_t>(p_idx) * 16ll, red_p);
+                }
+            }
+        }
+    } else {
+        for (int t = 0; t < num_tiles; ++t) {
+            const uint32_t seq = epoch + 1u + static_cast<uint32_t>(t);
+            const int64_t slot = static_cast<int64_t>(seq & 1u);
+            stage_remote_tile(t, region + send_off + slot * slot_bytes);
+            __syncthreads();
+            if (tidx == 0) {
+                roce_doorbell_anygrid_rt(
+                    &counters[stage_idx],
+                    grid,
+                    ctrl,
+                    chunk_bytes | kRoceModeExchange,
+                    seq,
+                    single_lane_max_bytes,
+                    &counters[rung_idx]
+                );
+            }
+            if (t == (num_tiles - 1)) {
+                pdl_trigger();
+            }
+
+            roce_wait_peers_block0_rt(
+                bidx, tidx, grid, flags, seq, ctrl,
+                &counters[rung_idx], &counters[arrival_idx],
+                chunk_bytes, world, rank, lanes, neighbor_lanes,
+                ring4, single_lane_max_bytes, slots, flag_stride
+            );
+
+            const uint8_t* recv_slot_base = region + recv_off + slot * slot_bytes;
+            const int t_row_off = t * tile_shard;
+            const int rem_rows = m_shard - t_row_off;
+            const int v_chunk = (rem_rows < tile_shard) ? rem_rows : tile_shard;
+            const int v_packs = v_chunk * row_packs;
+            uint8_t* out_tile_base =
+                out_local_bytes + static_cast<int64_t>(t_row_off) * row_packs * 16ll;
+            for (int p_idx = idx0; p_idx < v_packs; p_idx += stride) {
+                const int r = p_idx / row_packs;
+                const int col_pack = p_idx - r * row_packs;
+                const int g_row_self = rank * m_shard + t_row_off + r;
+                const roce_pack self_p = (g_row_self < num_tokens)
+                    ? roce_ld_global_pack(
+                          full_bytes + (static_cast<int64_t>(g_row_self) * row_packs + col_pack) * 16ll
+                      )
+                    : zero_pack;
+                const roce_pack red_p = roce_reduce_rs_pack_bf16_packed_rt(
+                    self_p,
+                    recv_slot_base,
+                    peer_stride,
+                    rank,
+                    world,
+                    static_cast<int64_t>(p_idx) * 16ll
+                );
+                roce_st_global_pack(out_tile_base + static_cast<int64_t>(p_idx) * 16ll, red_p);
+            }
+            __syncthreads();
+        }
+    }
+
+    __syncthreads();
+    if (tidx == 0) {
+        roce_tail_anygrid_rt(
+            &counters[tail_idx],
+            grid,
+            &counters[0],
+            epoch + static_cast<uint32_t>(num_tiles)
+        );
+    }
+}
+
+// ABI v4 Kernel 4B: `1 / tp_size` Column-Sliced DirectMesh Transpose (`ROCE_MODE_EXCHANGE`)
+// Transposes & exchanges `[m_shard, world * col_shard]` into `[num_tokens, col_shard]`
+// (`rank`'s exact `routed_expert_up_proj` column slice `[rank * col_shard : (rank + 1) * col_shard]`),
+// sending ONLY `1 / world` of the columns over RoCE (`3.0x` less wire traffic on `TP=3`).
+__global__ __launch_bounds__(256, 3)
+void sparknet_direct_column_alltoall_0ulp_kernel(
+    int32_t* counters,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int stage_idx,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    const uint8_t* local_in_bytes,
+    uint8_t* out_sliced_bytes,
+    int num_tokens,
+    int m_shard,
+    int col_shard_packs,
+    int tile_rows,
+    int num_tiles,
+    uint32_t chunk_bytes
+) {
+    pdl_wait();
+    const uint32_t epoch = roce_ld_relaxed_gpu_u32(&counters[0]);
+    uint8_t* region = roce_ptr(region_base);
+    uint8_t* ctrl = region + ctrl_off;
+    const uint8_t* flags = region + flag_off;
+    const int64_t peer_stride = static_cast<int64_t>(slots) * slot_bytes;
+    const uint32_t grid = static_cast<uint32_t>(gridDim.x);
+    const int bidx = static_cast<int>(blockIdx.x);
+    const int tidx = static_cast<int>(threadIdx.x);
+    const int idx0 = bidx * 256 + tidx;
+    const int stride = static_cast<int>(grid) * 256;
+    const int full_row_packs = world * col_shard_packs;
+
+    for (int t = 0; t < num_tiles; ++t) {
+        const uint32_t seq = epoch + 1u + static_cast<uint32_t>(t);
+        const int64_t slot = static_cast<int64_t>(seq & 1u);
+        uint8_t* send_slot = region + send_off + slot * slot_bytes;
+        const int t_row_off = t * tile_rows;
+        const int rem_rows = m_shard - t_row_off;
+        const int v_rows = (rem_rows < tile_rows) ? rem_rows : tile_rows;
+        const int v_packs = v_rows * col_shard_packs;
+
+        // 1. Stage each remote peer's `[v_rows, col_shard]` column slice into `send_slot + dest_r * chunk_bytes`:
+        for (int p_idx = idx0; p_idx < v_packs; p_idx += stride) {
+            const int r_loc = p_idx / col_shard_packs;
+            const int c_pack = p_idx - r_loc * col_shard_packs;
+            const int in_row = t_row_off + r_loc;
+            const int64_t dst_off = static_cast<int64_t>(p_idx) * 16ll;
+            for (int step = 1; step < world; ++step) {
+                int dest_r = rank + step;
+                if (dest_r >= world) dest_r -= world;
+                const int64_t src_pack_idx =
+                    static_cast<int64_t>(in_row) * full_row_packs
+                    + static_cast<int64_t>(dest_r) * col_shard_packs
+                    + c_pack;
+                const roce_pack pv = roce_ld_global_pack(local_in_bytes + src_pack_idx * 16ll);
+                roce_st_global_pack(
+                    send_slot + static_cast<int64_t>(dest_r) * static_cast<int64_t>(chunk_bytes) + dst_off,
+                    pv
+                );
+            }
+        }
+        __syncthreads();
+        if (tidx == 0) {
+            roce_doorbell_anygrid_rt(
+                &counters[stage_idx],
+                grid,
+                ctrl,
+                chunk_bytes | kRoceModeExchange,
+                seq,
+                single_lane_max_bytes,
+                &counters[rung_idx]
+            );
+        }
+        if (t == (num_tiles - 1)) {
+            pdl_trigger();
+        }
+
+        // 2. While RDMA transfers remote column slices on the wire, copy local rank's own
+        //    `[v_rows, col_shard]` slice directly in GPU DRAM (`0` host bounce):
+        for (int p_idx = idx0; p_idx < v_packs; p_idx += stride) {
+            const int r_loc = p_idx / col_shard_packs;
+            const int c_pack = p_idx - r_loc * col_shard_packs;
+            const int in_row = t_row_off + r_loc;
+            const int g_row_self = rank * m_shard + in_row;
+            if (g_row_self < num_tokens) {
+                const int64_t src_pack_idx =
+                    static_cast<int64_t>(in_row) * full_row_packs
+                    + static_cast<int64_t>(rank) * col_shard_packs
+                    + c_pack;
+                const int64_t dst_pack_idx =
+                    static_cast<int64_t>(g_row_self) * col_shard_packs + c_pack;
+                roce_st_global_pack(
+                    out_sliced_bytes + dst_pack_idx * 16ll,
+                    roce_ld_global_pack(local_in_bytes + src_pack_idx * 16ll)
+                );
+            }
+        }
+
+        // 3. Wait for active peer RDMA flags and scatter received `[v_rows, col_shard]` slices
+        //    into `out_sliced[src_r * m_shard + in_row, :]` (`g_row < num_tokens`):
+        roce_wait_peers_block0_rt(
+            bidx, tidx, grid, flags, seq, ctrl,
+            &counters[rung_idx], &counters[arrival_idx],
+            chunk_bytes, world, rank, lanes, neighbor_lanes,
+            ring4, single_lane_max_bytes, slots, flag_stride
+        );
+
+        const uint8_t* recv_slot_base = region + recv_off + slot * slot_bytes;
+        for (int p_idx = idx0; p_idx < v_packs; p_idx += stride) {
+            const int r_loc = p_idx / col_shard_packs;
+            const int c_pack = p_idx - r_loc * col_shard_packs;
+            const int in_row = t_row_off + r_loc;
+            const int64_t rx_off = static_cast<int64_t>(p_idx) * 16ll;
+            for (int step = 1; step < world; ++step) {
+                int src_r = rank + step;
+                if (src_r >= world) src_r -= world;
+                const int g_row = src_r * m_shard + in_row;
+                if (g_row < num_tokens) {
+                    const roce_pack rx_p = roce_ld_relaxed_sys_pack(
+                        recv_slot_base + static_cast<int64_t>(src_r) * peer_stride + rx_off
+                    );
+                    const int64_t dst_pack_idx =
+                        static_cast<int64_t>(g_row) * col_shard_packs + c_pack;
+                    roce_st_global_pack(out_sliced_bytes + dst_pack_idx * 16ll, rx_p);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tidx == 0) {
+        roce_tail_anygrid_rt(
+            &counters[tail_idx],
+            grid,
+            &counters[0],
+            epoch + static_cast<uint32_t>(num_tiles)
+        );
+    }
+}
+
 static std::atomic<uint64_t> s_roce_carveout_mask{0ULL};
 static std::atomic<size_t> s_max_apw_bytes[64];
 
@@ -1917,6 +2527,16 @@ inline size_t ensure_frwr_device_setup() {
                 cudaFuncAttributePreferredSharedMemoryCarveout,
                 100
             );
+            (void)cudaFuncSetAttribute(
+                sparknet_direct_reduce_scatter_0ulp_kernel,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
+            (void)cudaFuncSetAttribute(
+                sparknet_direct_column_alltoall_0ulp_kernel,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100
+            );
             cudaDeviceProp prop{};
             if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
                 s_max_apw_bytes[dev].store(
@@ -1936,7 +2556,7 @@ inline size_t ensure_frwr_device_setup() {
 }  // namespace
 
 extern "C" int frwr_abi_version() {
-    return 3;
+    return 4;
 }
 
 extern "C" int frwr_configure_persisting_l2(size_t target_bytes) {
@@ -3131,7 +3751,258 @@ extern "C" int mtp_roce_enorm_hnorm_eagle_shard_consumer_launch(
     return static_cast<int>(err);
 }
 
-#else  // !__CUDACC__: Exact Bit-Accurate C++17 Multi-CTA Host Simulator (`ABI v3`)
+extern "C" int sparknet_direct_reduce_scatter_0ulp_launch(
+    void* counters_ptr,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int stage_idx,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int poller_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    const void* full_bf16,
+    void* out_local_bf16,
+    int num_tokens,
+    int width,
+    int tile_shard,
+    int double_slot,
+    int enable_pdl,
+    void* stream
+) {
+    (void)poller_idx;
+    if (
+        counters_ptr == nullptr
+        || full_bf16 == nullptr
+        || out_local_bf16 == nullptr
+        || num_tokens <= 0
+        || width <= 0
+        || (width & 7) != 0
+        || slot_bytes <= 0
+        || world <= 1
+        || world > 8
+        || rank < 0
+        || rank >= world
+        || slots < 2
+        || lanes < 1
+    ) {
+        return -2;
+    }
+    const int m_pad = ((num_tokens + world - 1) / world) * world;
+    const int m_shard = m_pad / world;
+    const int64_t cap_bytes = std::min<int64_t>(slot_bytes, 2097152ll);
+    const int64_t row_bytes = static_cast<int64_t>(width) * 2ll;
+    int eff_tile_shard = tile_shard;
+    if (eff_tile_shard <= 0) {
+        int64_t raw_max_rows = cap_bytes / row_bytes;
+        if (row_bytes == 5632ll * 2ll && cap_bytes >= 2097152ll && raw_max_rows > 184ll) {
+            raw_max_rows = 184ll;
+        }
+        eff_tile_shard = static_cast<int>(raw_max_rows / static_cast<int64_t>(world));
+    }
+    if (eff_tile_shard > m_shard) {
+        eff_tile_shard = m_shard;
+    }
+    if (eff_tile_shard < 1) {
+        return -2;
+    }
+    const int64_t chunk_bytes64 = static_cast<int64_t>(eff_tile_shard) * row_bytes;
+    if (
+        chunk_bytes64 <= 0
+        || (chunk_bytes64 & 15ll) != 0ll
+        || chunk_bytes64 * static_cast<int64_t>(world) > slot_bytes
+        || chunk_bytes64 > 0x3FFFFFFFll
+    ) {
+        return -2;
+    }
+    const int num_tiles = (m_shard + eff_tile_shard - 1) / eff_tile_shard;
+    (void)ensure_frwr_device_setup();
+
+    cudaLaunchAttribute attr_pdl = {};
+    attr_pdl.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr_pdl.val.programmaticStreamSerializationAllowed = 1;
+
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(48u, 1u, 1u);
+    cfg.blockDim = dim3(256u, 1u, 1u);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = static_cast<cudaStream_t>(stream);
+    if (enable_pdl != 0) {
+        cfg.attrs = &attr_pdl;
+        cfg.numAttrs = 1u;
+    }
+
+    cudaError_t err = cudaLaunchKernelEx(
+        &cfg,
+        sparknet_direct_reduce_scatter_0ulp_kernel,
+        static_cast<int32_t*>(counters_ptr),
+        region_base,
+        recv_off,
+        flag_off,
+        send_off,
+        ctrl_off,
+        slot_bytes,
+        stage_idx,
+        tail_idx,
+        rung_idx,
+        arrival_idx,
+        rank,
+        world,
+        single_lane_max_bytes,
+        ring4,
+        lanes,
+        neighbor_lanes,
+        slots,
+        flag_stride,
+        static_cast<const uint8_t*>(full_bf16),
+        static_cast<uint8_t*>(out_local_bf16),
+        num_tokens,
+        m_shard,
+        width >> 3,
+        eff_tile_shard,
+        num_tiles,
+        static_cast<uint32_t>(chunk_bytes64),
+        double_slot
+    );
+    return static_cast<int>(err);
+}
+
+extern "C" int sparknet_direct_column_alltoall_0ulp_launch(
+    void* counters_ptr,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int stage_idx,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int poller_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    const void* local_in_bf16,
+    void* out_sliced_bf16,
+    int num_tokens,
+    int m_shard,
+    int col_shard,
+    int enable_pdl,
+    void* stream
+) {
+    (void)poller_idx;
+    if (
+        counters_ptr == nullptr
+        || local_in_bf16 == nullptr
+        || out_sliced_bf16 == nullptr
+        || num_tokens <= 0
+        || m_shard <= 0
+        || col_shard <= 0
+        || (col_shard & 7) != 0
+        || slot_bytes <= 0
+        || world <= 1
+        || world > 8
+        || rank < 0
+        || rank >= world
+        || slots < 2
+        || lanes < 1
+    ) {
+        return -2;
+    }
+    const int expected_m_shard = (num_tokens + world - 1) / world;
+    if (m_shard != expected_m_shard) {
+        return -2;
+    }
+    const int64_t cap_bytes = std::min<int64_t>(slot_bytes, 2097152ll);
+    const int64_t slice_row_bytes = static_cast<int64_t>(col_shard) * 2ll;
+    const int max_tile_rows = static_cast<int>(
+        cap_bytes / (static_cast<int64_t>(world) * slice_row_bytes)
+    );
+    if (max_tile_rows < 1) {
+        return -2;
+    }
+    const int tile_rows = (m_shard < max_tile_rows) ? m_shard : max_tile_rows;
+    const int num_tiles = (m_shard + tile_rows - 1) / tile_rows;
+    const int64_t chunk_bytes64 = static_cast<int64_t>(tile_rows) * slice_row_bytes;
+    if (
+        chunk_bytes64 <= 0
+        || (chunk_bytes64 & 15ll) != 0ll
+        || chunk_bytes64 * static_cast<int64_t>(world) > slot_bytes
+        || chunk_bytes64 > 0x3FFFFFFFll
+    ) {
+        return -2;
+    }
+    (void)ensure_frwr_device_setup();
+
+    cudaLaunchAttribute attr_pdl = {};
+    attr_pdl.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr_pdl.val.programmaticStreamSerializationAllowed = 1;
+
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(48u, 1u, 1u);
+    cfg.blockDim = dim3(256u, 1u, 1u);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = static_cast<cudaStream_t>(stream);
+    if (enable_pdl != 0) {
+        cfg.attrs = &attr_pdl;
+        cfg.numAttrs = 1u;
+    }
+
+    cudaError_t err = cudaLaunchKernelEx(
+        &cfg,
+        sparknet_direct_column_alltoall_0ulp_kernel,
+        static_cast<int32_t*>(counters_ptr),
+        region_base,
+        recv_off,
+        flag_off,
+        send_off,
+        ctrl_off,
+        slot_bytes,
+        stage_idx,
+        tail_idx,
+        rung_idx,
+        arrival_idx,
+        rank,
+        world,
+        single_lane_max_bytes,
+        ring4,
+        lanes,
+        neighbor_lanes,
+        slots,
+        flag_stride,
+        static_cast<const uint8_t*>(local_in_bf16),
+        static_cast<uint8_t*>(out_sliced_bf16),
+        num_tokens,
+        m_shard,
+        col_shard >> 3,
+        tile_rows,
+        num_tiles,
+        static_cast<uint32_t>(chunk_bytes64)
+    );
+    return static_cast<int>(err);
+}
+
+#else  // !__CUDACC__: Exact Bit-Accurate C++17 Multi-CTA & Multi-Rank Proxy Host Simulator (`ABI v4`)
+
+#include <chrono>
+#include <thread>
 
 namespace {
 
@@ -3248,12 +4119,115 @@ inline void host_stage_doorbell_sim(
             ) {
                 raw |= kRoceModeSingleLane;
             }
-            std::memcpy(ctrl + 4, &raw, sizeof(uint32_t));
-            std::memcpy(ctrl + 16 + slot * 4, &raw, sizeof(uint32_t));
-            std::memcpy(ctrl, &seq, sizeof(uint32_t));
+            __atomic_store_n(reinterpret_cast<uint32_t*>(ctrl + 4), raw, __ATOMIC_RELAXED);
+            __atomic_store_n(reinterpret_cast<uint32_t*>(ctrl + 16 + slot * 4), raw, __ATOMIC_RELAXED);
+            __atomic_store_n(reinterpret_cast<uint32_t*>(ctrl), seq, __ATOMIC_RELEASE);
             u_counters[rung_idx] = seq;
         }
     }
+}
+
+inline void host_ring_doorbell_word_sim(
+    uint8_t* ctrl,
+    uint32_t raw_in,
+    uint32_t seq,
+    int single_lane_max_bytes,
+    uint32_t* rung_word
+) {
+    uint32_t raw = raw_in;
+    if (
+        single_lane_max_bytes > 0
+        && (raw & ~(kRoceModeExchange | kRoceModeSingleLane)) <= static_cast<uint32_t>(single_lane_max_bytes)
+    ) {
+        raw |= kRoceModeSingleLane;
+    }
+    const int64_t slot = static_cast<int64_t>(seq & 1u);
+    __atomic_store_n(reinterpret_cast<uint32_t*>(ctrl + 4), raw, __ATOMIC_RELAXED);
+    __atomic_store_n(reinterpret_cast<uint32_t*>(ctrl + 16 + slot * 4), raw, __ATOMIC_RELAXED);
+    __atomic_store_n(reinterpret_cast<uint32_t*>(ctrl), seq, __ATOMIC_RELEASE);
+    if (rung_word != nullptr) {
+        *rung_word = seq;
+    }
+}
+
+inline int host_wait_flags_with_ctrl_sim(
+    const uint32_t* u_counters,
+    uint8_t* region,
+    int64_t flag_off,
+    int64_t ctrl_off,
+    uint32_t seq,
+    uint32_t nbytes,
+    int rung_idx,
+    int world,
+    int rank,
+    int lanes,
+    int neighbor_lanes,
+    int ring4,
+    int single_lane_max_bytes,
+    int slots,
+    int flag_stride
+) {
+    if (u_counters[rung_idx] != seq) {
+        return -10;
+    }
+    const uint8_t* flags = region + flag_off;
+    uint8_t* ctrl = region + ctrl_off;
+    const int64_t slot = static_cast<int64_t>(seq & 1u);
+    for (int tidx = 0; tidx < world * lanes; ++tidx) {
+        const int peer = tidx / lanes;
+        const int hca = tidx - peer * lanes;
+        bool active = (peer != rank);
+        if (neighbor_lanes != lanes) {
+            active = active && ((peer == (rank + 2) % world) || (hca < neighbor_lanes));
+        }
+        if (single_lane_max_bytes > 0 && nbytes <= static_cast<uint32_t>(single_lane_max_bytes)) {
+            if (ring4 != 0) {
+                active = active && (hca < ((peer == (rank + 2) % world) ? 2 : 1));
+            } else {
+                active = active && (hca == 0);
+            }
+        }
+        if (!active) {
+            continue;
+        }
+        const uint32_t* flag_ptr = reinterpret_cast<const uint32_t*>(
+            flags + (((static_cast<int64_t>(peer) * slots + slot) * lanes + hca) * flag_stride)
+        );
+        if (__atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE) == seq) {
+            continue;
+        }
+        const uint32_t timeout_us = __atomic_load_n(
+            reinterpret_cast<const uint32_t*>(ctrl + kRoceCtrlTimeoutUs),
+            __ATOMIC_RELAXED
+        );
+        if (timeout_us == 0u) {
+            return -11;
+        }
+        const auto t_start = std::chrono::steady_clock::now();
+        for (uint32_t polls = 1u;; ++polls) {
+            if (__atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE) == seq) {
+                break;
+            }
+            if ((polls & 63u) == 0u) {
+                if (__atomic_load_n(reinterpret_cast<const uint32_t*>(ctrl + 8), __ATOMIC_ACQUIRE) != 0u) {
+                    return -11;
+                }
+                const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t_start
+                ).count();
+                if (elapsed_us >= static_cast<int64_t>(timeout_us)) {
+                    const uint32_t waited = elapsed_us <= 0 ? 1u : static_cast<uint32_t>(elapsed_us);
+                    __atomic_store_n(reinterpret_cast<uint32_t*>(ctrl + 12), static_cast<uint32_t>(peer), __ATOMIC_RELAXED);
+                    __atomic_store_n(reinterpret_cast<uint32_t*>(ctrl + 24), static_cast<uint32_t>(hca), __ATOMIC_RELAXED);
+                    __atomic_store_n(reinterpret_cast<uint32_t*>(ctrl + kRoceCtrlWaitedUs), waited, __ATOMIC_RELAXED);
+                    __atomic_store_n(reinterpret_cast<uint32_t*>(ctrl + 8), seq, __ATOMIC_RELEASE);
+                    return -11;
+                }
+                std::this_thread::yield();
+            }
+        }
+    }
+    return 0;
 }
 
 inline int host_verify_wait_flags_sim(
@@ -3272,10 +4246,10 @@ inline int host_verify_wait_flags_sim(
     int slots,
     int flag_stride
 ) {
+    const uint8_t* flags = region + flag_off;
     if (u_counters[rung_idx] != seq) {
         return -10;
     }
-    const uint8_t* flags = region + flag_off;
     const int64_t slot = static_cast<int64_t>(seq & 1u);
     for (int tidx = 0; tidx < world * lanes; ++tidx) {
         const int peer = tidx / lanes;
@@ -3292,16 +4266,54 @@ inline int host_verify_wait_flags_sim(
             }
         }
         if (active) {
-            const uint8_t* flag = flags +
-                (((static_cast<int64_t>(peer) * slots + slot) * lanes + hca) * flag_stride);
-            uint32_t seen = 0u;
-            std::memcpy(&seen, flag, sizeof(uint32_t));
-            if (seen != seq) {
+            const uint32_t* flag = reinterpret_cast<const uint32_t*>(
+                flags + (((static_cast<int64_t>(peer) * slots + slot) * lanes + hca) * flag_stride)
+            );
+            if (__atomic_load_n(flag, __ATOMIC_ACQUIRE) != seq) {
                 return -11;
             }
         }
     }
     return 0;
+}
+
+inline roce_pack host_reduce_rs_pack_bf16_packed(
+    roce_pack self_pack,
+    const uint8_t* recv_slot_base,
+    int64_t peer_stride,
+    int rank,
+    int world,
+    int64_t byte_off
+) {
+    float acc[8] = {};
+    for (int src = 0; src < world; ++src) {
+        roce_pack p{};
+        if (src == rank) {
+            p = self_pack;
+        } else {
+            std::memcpy(
+                &p,
+                recv_slot_base + static_cast<int64_t>(src) * peer_stride + byte_off,
+                sizeof(roce_pack)
+            );
+        }
+        for (int w = 0; w < 4; ++w) {
+            float lo = 0.0f, hi = 0.0f;
+            host_unpack_bf16x2(p.w[w], lo, hi);
+            if (src == 0) {
+                acc[2 * w] = lo;
+                acc[2 * w + 1] = hi;
+            } else {
+                acc[2 * w] = acc[2 * w] + lo;
+                acc[2 * w + 1] = acc[2 * w + 1] + hi;
+            }
+        }
+    }
+    roce_pack out_p{};
+    for (int w = 0; w < 4; ++w) {
+        out_p.w[w] = host_pack_f32x2_to_bf16x2(acc[2 * w], acc[2 * w + 1]);
+    }
+    return out_p;
 }
 
 inline roce_pack host_reduce_pack_bf16_packed(
@@ -3399,7 +4411,7 @@ inline int64_t host_resolve_vocab_parallel_local_row(
 }  // namespace
 
 extern "C" int frwr_abi_version() {
-    return 3;
+    return 4;
 }
 
 extern "C" size_t frwr_host_last_persisting_l2_bytes() {
@@ -4881,6 +5893,613 @@ extern "C" int mtp_roce_enorm_hnorm_eagle_shard_consumer_launch(
         }
     }
     return 0;
+}
+
+extern "C" int sparknet_direct_reduce_scatter_0ulp_launch(
+    void* counters_ptr,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int stage_idx,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int poller_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    const void* full_bf16,
+    void* out_local_bf16,
+    int num_tokens,
+    int width,
+    int tile_shard,
+    int double_slot,
+    int enable_pdl,
+    void* stream
+) {
+    (void)poller_idx;
+    (void)enable_pdl;
+    (void)stream;
+    if (
+        counters_ptr == nullptr
+        || full_bf16 == nullptr
+        || out_local_bf16 == nullptr
+        || num_tokens <= 0
+        || width <= 0
+        || (width & 7) != 0
+        || slot_bytes <= 0
+        || world <= 1
+        || world > 8
+        || rank < 0
+        || rank >= world
+        || slots < 2
+        || lanes < 1
+    ) {
+        return -2;
+    }
+    const int m_pad = ((num_tokens + world - 1) / world) * world;
+    const int m_shard = m_pad / world;
+    const int64_t cap_bytes = std::min<int64_t>(slot_bytes, 2097152ll);
+    const int64_t row_bytes = static_cast<int64_t>(width) * 2ll;
+    int eff_tile_shard = tile_shard;
+    if (eff_tile_shard <= 0) {
+        int64_t raw_max_rows = cap_bytes / row_bytes;
+        if (row_bytes == 5632ll * 2ll && cap_bytes >= 2097152ll && raw_max_rows > 184ll) {
+            raw_max_rows = 184ll;
+        }
+        eff_tile_shard = static_cast<int>(raw_max_rows / static_cast<int64_t>(world));
+    }
+    if (eff_tile_shard > m_shard) {
+        eff_tile_shard = m_shard;
+    }
+    if (eff_tile_shard < 1) {
+        return -2;
+    }
+    const int64_t chunk_bytes64 = static_cast<int64_t>(eff_tile_shard) * row_bytes;
+    if (
+        chunk_bytes64 <= 0
+        || (chunk_bytes64 & 15ll) != 0ll
+        || chunk_bytes64 * static_cast<int64_t>(world) > slot_bytes
+        || chunk_bytes64 > 0x3FFFFFFFll
+    ) {
+        return -2;
+    }
+    const uint32_t chunk_bytes = static_cast<uint32_t>(chunk_bytes64);
+    const int num_tiles = (m_shard + eff_tile_shard - 1) / eff_tile_shard;
+    const int row_packs = width >> 3;
+    constexpr int kGrid = 48;
+    constexpr int kThreads = 256;
+    constexpr int kStride = kGrid * kThreads;
+
+    uint32_t* u_counters = static_cast<uint32_t*>(counters_ptr);
+    uint8_t* region = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(region_base));
+    uint8_t* ctrl = region + ctrl_off;
+    const uint8_t* full_bytes = static_cast<const uint8_t*>(full_bf16);
+    uint8_t* out_local_bytes = static_cast<uint8_t*>(out_local_bf16);
+    const int64_t peer_stride = static_cast<int64_t>(slots) * slot_bytes;
+    const uint32_t epoch = u_counters[0];
+    const roce_pack zero_pack = {{0u, 0u, 0u, 0u}};
+
+    auto stage_tile_sim = [&](int t_idx, uint32_t seq) {
+        const int64_t slot = static_cast<int64_t>(seq & 1u);
+        uint8_t* send_slot = region + send_off + slot * slot_bytes;
+        const int t_row_off = t_idx * eff_tile_shard;
+        const int rem_rows = m_shard - t_row_off;
+        const int v_chunk = (rem_rows < eff_tile_shard) ? rem_rows : eff_tile_shard;
+        const int v_packs = v_chunk * row_packs;
+        for (int cta = 0; cta < kGrid; ++cta) {
+            for (int tid = 0; tid < kThreads; ++tid) {
+                const int idx0 = cta * kThreads + tid;
+                for (int p_idx = idx0; p_idx < v_packs; p_idx += kStride) {
+                    const int r = p_idx / row_packs;
+                    const int col_pack = p_idx - r * row_packs;
+                    const int64_t dst_off = static_cast<int64_t>(p_idx) * 16ll;
+                    for (int step = 1; step < world; ++step) {
+                        int dest_r = rank + step;
+                        if (dest_r >= world) dest_r -= world;
+                        const int g_row = dest_r * m_shard + t_row_off + r;
+                        roce_pack pv = zero_pack;
+                        if (g_row < num_tokens) {
+                            std::memcpy(
+                                &pv,
+                                full_bytes + (static_cast<int64_t>(g_row) * row_packs + col_pack) * 16ll,
+                                sizeof(roce_pack)
+                            );
+                        }
+                        std::memcpy(
+                            send_slot + static_cast<int64_t>(dest_r) * static_cast<int64_t>(chunk_bytes) + dst_off,
+                            &pv,
+                            sizeof(roce_pack)
+                        );
+                    }
+                }
+            }
+            uint32_t prior = host_atomic_inc_mod_u32(
+                &u_counters[stage_idx],
+                static_cast<uint32_t>(kGrid - 1)
+            );
+            if (prior == static_cast<uint32_t>(kGrid - 1)) {
+                host_ring_doorbell_word_sim(
+                    ctrl,
+                    chunk_bytes | kRoceModeExchange,
+                    seq,
+                    single_lane_max_bytes,
+                    &u_counters[rung_idx]
+                );
+            }
+        }
+    };
+
+    auto reduce_tile_sim = [&](int t_idx, uint32_t seq) {
+        const int64_t slot = static_cast<int64_t>(seq & 1u);
+        const uint8_t* recv_slot_base = region + recv_off + slot * slot_bytes;
+        const int t_row_off = t_idx * eff_tile_shard;
+        const int rem_rows = m_shard - t_row_off;
+        const int v_chunk = (rem_rows < eff_tile_shard) ? rem_rows : eff_tile_shard;
+        const int v_packs = v_chunk * row_packs;
+        uint8_t* out_tile_base =
+            out_local_bytes + static_cast<int64_t>(t_row_off) * row_packs * 16ll;
+        for (int p_idx = 0; p_idx < v_packs; ++p_idx) {
+            const int r = p_idx / row_packs;
+            const int col_pack = p_idx - r * row_packs;
+            const int g_row_self = rank * m_shard + t_row_off + r;
+            roce_pack self_p = zero_pack;
+            if (g_row_self < num_tokens) {
+                std::memcpy(
+                    &self_p,
+                    full_bytes + (static_cast<int64_t>(g_row_self) * row_packs + col_pack) * 16ll,
+                    sizeof(roce_pack)
+                );
+            }
+            const roce_pack red_p = host_reduce_rs_pack_bf16_packed(
+                self_p,
+                recv_slot_base,
+                peer_stride,
+                rank,
+                world,
+                static_cast<int64_t>(p_idx) * 16ll
+            );
+            std::memcpy(out_tile_base + static_cast<int64_t>(p_idx) * 16ll, &red_p, sizeof(roce_pack));
+        }
+    };
+
+    if (double_slot != 0 && num_tiles > 1) {
+        stage_tile_sim(0, epoch + 1u);
+        for (int t = 0; t < num_tiles; ++t) {
+            const uint32_t seq = epoch + 1u + static_cast<uint32_t>(t);
+            const int rc = host_wait_flags_with_ctrl_sim(
+                u_counters, region, flag_off, ctrl_off, seq, chunk_bytes,
+                rung_idx, world, rank, lanes, neighbor_lanes, ring4,
+                single_lane_max_bytes, slots, flag_stride
+            );
+            if (rc != 0) {
+                return rc;
+            }
+            u_counters[arrival_idx] = seq;
+            reduce_tile_sim(t, seq);
+            if ((t + 1) < num_tiles) {
+                stage_tile_sim(t + 1, seq + 1u);
+            }
+        }
+    } else {
+        for (int t = 0; t < num_tiles; ++t) {
+            const uint32_t seq = epoch + 1u + static_cast<uint32_t>(t);
+            stage_tile_sim(t, seq);
+            const int rc = host_wait_flags_with_ctrl_sim(
+                u_counters, region, flag_off, ctrl_off, seq, chunk_bytes,
+                rung_idx, world, rank, lanes, neighbor_lanes, ring4,
+                single_lane_max_bytes, slots, flag_stride
+            );
+            if (rc != 0) {
+                return rc;
+            }
+            u_counters[arrival_idx] = seq;
+            reduce_tile_sim(t, seq);
+        }
+    }
+
+    for (int cta = 0; cta < kGrid; ++cta) {
+        uint32_t prior = host_atomic_inc_mod_u32(
+            &u_counters[tail_idx],
+            static_cast<uint32_t>(kGrid - 1)
+        );
+        if (prior == static_cast<uint32_t>(kGrid - 1)) {
+            u_counters[0] = epoch + static_cast<uint32_t>(num_tiles);
+        }
+    }
+    return 0;
+}
+
+extern "C" int sparknet_direct_column_alltoall_0ulp_launch(
+    void* counters_ptr,
+    uint64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int stage_idx,
+    int tail_idx,
+    int rung_idx,
+    int arrival_idx,
+    int poller_idx,
+    int rank,
+    int world,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride,
+    const void* local_in_bf16,
+    void* out_sliced_bf16,
+    int num_tokens,
+    int m_shard,
+    int col_shard,
+    int enable_pdl,
+    void* stream
+) {
+    (void)poller_idx;
+    (void)enable_pdl;
+    (void)stream;
+    if (
+        counters_ptr == nullptr
+        || local_in_bf16 == nullptr
+        || out_sliced_bf16 == nullptr
+        || num_tokens <= 0
+        || m_shard <= 0
+        || col_shard <= 0
+        || (col_shard & 7) != 0
+        || slot_bytes <= 0
+        || world <= 1
+        || world > 8
+        || rank < 0
+        || rank >= world
+        || slots < 2
+        || lanes < 1
+    ) {
+        return -2;
+    }
+    const int expected_m_shard = (num_tokens + world - 1) / world;
+    if (m_shard != expected_m_shard) {
+        return -2;
+    }
+    const int64_t cap_bytes = std::min<int64_t>(slot_bytes, 2097152ll);
+    const int64_t slice_row_bytes = static_cast<int64_t>(col_shard) * 2ll;
+    const int max_tile_rows = static_cast<int>(
+        cap_bytes / (static_cast<int64_t>(world) * slice_row_bytes)
+    );
+    if (max_tile_rows < 1) {
+        return -2;
+    }
+    const int tile_rows = (m_shard < max_tile_rows) ? m_shard : max_tile_rows;
+    const int num_tiles = (m_shard + tile_rows - 1) / tile_rows;
+    const int64_t chunk_bytes64 = static_cast<int64_t>(tile_rows) * slice_row_bytes;
+    if (
+        chunk_bytes64 <= 0
+        || (chunk_bytes64 & 15ll) != 0ll
+        || chunk_bytes64 * static_cast<int64_t>(world) > slot_bytes
+        || chunk_bytes64 > 0x3FFFFFFFll
+    ) {
+        return -2;
+    }
+    const uint32_t chunk_bytes = static_cast<uint32_t>(chunk_bytes64);
+    const int col_shard_packs = col_shard >> 3;
+    const int full_row_packs = world * col_shard_packs;
+    constexpr int kGrid = 48;
+    constexpr int kThreads = 256;
+    constexpr int kStride = kGrid * kThreads;
+
+    uint32_t* u_counters = static_cast<uint32_t*>(counters_ptr);
+    uint8_t* region = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(region_base));
+    uint8_t* ctrl = region + ctrl_off;
+    const uint8_t* local_in_bytes = static_cast<const uint8_t*>(local_in_bf16);
+    uint8_t* out_sliced_bytes = static_cast<uint8_t*>(out_sliced_bf16);
+    const int64_t peer_stride = static_cast<int64_t>(slots) * slot_bytes;
+    const uint32_t epoch = u_counters[0];
+
+    for (int t = 0; t < num_tiles; ++t) {
+        const uint32_t seq = epoch + 1u + static_cast<uint32_t>(t);
+        const int64_t slot = static_cast<int64_t>(seq & 1u);
+        uint8_t* send_slot = region + send_off + slot * slot_bytes;
+        const int t_row_off = t * tile_rows;
+        const int rem_rows = m_shard - t_row_off;
+        const int v_rows = (rem_rows < tile_rows) ? rem_rows : tile_rows;
+        const int v_packs = v_rows * col_shard_packs;
+
+        for (int cta = 0; cta < kGrid; ++cta) {
+            for (int tid = 0; tid < kThreads; ++tid) {
+                const int idx0 = cta * kThreads + tid;
+                for (int p_idx = idx0; p_idx < v_packs; p_idx += kStride) {
+                    const int r_loc = p_idx / col_shard_packs;
+                    const int c_pack = p_idx - r_loc * col_shard_packs;
+                    const int in_row = t_row_off + r_loc;
+                    const int64_t dst_off = static_cast<int64_t>(p_idx) * 16ll;
+                    for (int step = 1; step < world; ++step) {
+                        int dest_r = rank + step;
+                        if (dest_r >= world) dest_r -= world;
+                        const int64_t src_pack_idx =
+                            static_cast<int64_t>(in_row) * full_row_packs
+                            + static_cast<int64_t>(dest_r) * col_shard_packs
+                            + c_pack;
+                        std::memcpy(
+                            send_slot + static_cast<int64_t>(dest_r) * static_cast<int64_t>(chunk_bytes) + dst_off,
+                            local_in_bytes + src_pack_idx * 16ll,
+                            sizeof(roce_pack)
+                        );
+                    }
+                }
+            }
+            uint32_t prior = host_atomic_inc_mod_u32(
+                &u_counters[stage_idx],
+                static_cast<uint32_t>(kGrid - 1)
+            );
+            if (prior == static_cast<uint32_t>(kGrid - 1)) {
+                host_ring_doorbell_word_sim(
+                    ctrl,
+                    chunk_bytes | kRoceModeExchange,
+                    seq,
+                    single_lane_max_bytes,
+                    &u_counters[rung_idx]
+                );
+            }
+        }
+
+        // Local self-slice copy (`dest_r == rank`) overlapped with RDMA transfer:
+        for (int p_idx = 0; p_idx < v_packs; ++p_idx) {
+            const int r_loc = p_idx / col_shard_packs;
+            const int c_pack = p_idx - r_loc * col_shard_packs;
+            const int in_row = t_row_off + r_loc;
+            const int g_row_self = rank * m_shard + in_row;
+            if (g_row_self < num_tokens) {
+                const int64_t src_pack_idx =
+                    static_cast<int64_t>(in_row) * full_row_packs
+                    + static_cast<int64_t>(rank) * col_shard_packs
+                    + c_pack;
+                const int64_t dst_pack_idx =
+                    static_cast<int64_t>(g_row_self) * col_shard_packs + c_pack;
+                std::memcpy(
+                    out_sliced_bytes + dst_pack_idx * 16ll,
+                    local_in_bytes + src_pack_idx * 16ll,
+                    sizeof(roce_pack)
+                );
+            }
+        }
+
+        const int rc = host_wait_flags_with_ctrl_sim(
+            u_counters, region, flag_off, ctrl_off, seq, chunk_bytes,
+            rung_idx, world, rank, lanes, neighbor_lanes, ring4,
+            single_lane_max_bytes, slots, flag_stride
+        );
+        if (rc != 0) {
+            return rc;
+        }
+        u_counters[arrival_idx] = seq;
+
+        const uint8_t* recv_slot_base = region + recv_off + slot * slot_bytes;
+        for (int p_idx = 0; p_idx < v_packs; ++p_idx) {
+            const int r_loc = p_idx / col_shard_packs;
+            const int c_pack = p_idx - r_loc * col_shard_packs;
+            const int in_row = t_row_off + r_loc;
+            const int64_t rx_off = static_cast<int64_t>(p_idx) * 16ll;
+            for (int step = 1; step < world; ++step) {
+                int src_r = rank + step;
+                if (src_r >= world) src_r -= world;
+                const int g_row = src_r * m_shard + in_row;
+                if (g_row < num_tokens) {
+                    const int64_t dst_pack_idx =
+                        static_cast<int64_t>(g_row) * col_shard_packs + c_pack;
+                    std::memcpy(
+                        out_sliced_bytes + dst_pack_idx * 16ll,
+                        recv_slot_base + static_cast<int64_t>(src_r) * peer_stride + rx_off,
+                        sizeof(roce_pack)
+                    );
+                }
+            }
+        }
+    }
+
+    for (int cta = 0; cta < kGrid; ++cta) {
+        uint32_t prior = host_atomic_inc_mod_u32(
+            &u_counters[tail_idx],
+            static_cast<uint32_t>(kGrid - 1)
+        );
+        if (prior == static_cast<uint32_t>(kGrid - 1)) {
+            u_counters[0] = epoch + static_cast<uint32_t>(num_tiles);
+        }
+    }
+    return 0;
+}
+
+namespace {
+
+struct FrwrSimProxyCluster {
+    int world = 0;
+    uint8_t* regions[8] = {};
+    int64_t recv_off = 0;
+    int64_t flag_off = 0;
+    int64_t send_off = 0;
+    int64_t ctrl_off = 0;
+    int64_t slot_bytes = 0;
+    int single_lane_max_bytes = 0;
+    int ring4 = 0;
+    int lanes = 0;
+    int neighbor_lanes = 0;
+    int slots = 0;
+    int flag_stride = 0;
+    std::atomic<bool> running{true};
+    std::atomic<int> failed_code{0};
+    std::atomic<int64_t> ops_posted[8];
+    std::atomic<int64_t> bytes_posted[8];
+    std::thread workers[8];
+
+    FrwrSimProxyCluster() {
+        for (int i = 0; i < 8; ++i) {
+            ops_posted[i].store(0, std::memory_order_relaxed);
+            bytes_posted[i].store(0, std::memory_order_relaxed);
+        }
+    }
+};
+
+inline void frwr_sim_proxy_worker_loop(FrwrSimProxyCluster* ctx, int r) {
+    uint32_t* ctrl_r = reinterpret_cast<uint32_t*>(ctx->regions[r] + ctx->ctrl_off);
+    uint32_t last_seq = __atomic_load_n(&ctrl_r[0], __ATOMIC_ACQUIRE);
+    while (ctx->running.load(std::memory_order_relaxed)) {
+        const uint32_t seq = __atomic_load_n(&ctrl_r[0], __ATOMIC_ACQUIRE);
+        if (seq == last_seq) {
+            std::this_thread::yield();
+            continue;
+        }
+        uint32_t pending = seq - last_seq;
+        if (pending > static_cast<uint32_t>(ctx->slots)) {
+            ctx->failed_code.store(-30, std::memory_order_release);
+            ctx->running.store(false, std::memory_order_release);
+            return;
+        }
+        for (uint32_t s = last_seq + 1u; pending > 0u; ++s, --pending) {
+            const uint32_t raw_nbytes = __atomic_load_n(&ctrl_r[4u + (s & 1u)], __ATOMIC_RELAXED);
+            const bool exchange = (raw_nbytes & kRoceModeExchange) != 0u;
+            const bool single_lane = (raw_nbytes & kRoceModeSingleLane) != 0u;
+            const uint32_t nbytes = raw_nbytes & ~(kRoceModeExchange | kRoceModeSingleLane);
+            const int64_t req_bytes = exchange
+                ? (static_cast<int64_t>(ctx->world) * static_cast<int64_t>(nbytes))
+                : static_cast<int64_t>(nbytes);
+            if (nbytes == 0u || (nbytes & 15u) != 0u || req_bytes > ctx->slot_bytes) {
+                ctx->failed_code.store(-31, std::memory_order_release);
+                ctx->running.store(false, std::memory_order_release);
+                return;
+            }
+            const int64_t slot = static_cast<int64_t>(s & 1u);
+            const uint8_t* send_base = ctx->regions[r] + ctx->send_off + slot * ctx->slot_bytes;
+            for (int step = 1; step < ctx->world; ++step) {
+                int peer = r + step;
+                if (peer >= ctx->world) peer -= ctx->world;
+                const uint8_t* src_ptr = send_base + (
+                    exchange ? (static_cast<int64_t>(peer) * static_cast<int64_t>(nbytes)) : 0ll
+                );
+                uint8_t* dst_ptr =
+                    ctx->regions[peer] + ctx->recv_off
+                    + (static_cast<int64_t>(r) * ctx->slots + slot) * ctx->slot_bytes;
+                std::memcpy(dst_ptr, src_ptr, static_cast<size_t>(nbytes));
+                ctx->bytes_posted[r].fetch_add(static_cast<int64_t>(nbytes), std::memory_order_relaxed);
+
+                for (int hca = 0; hca < ctx->lanes; ++hca) {
+                    bool active = true;
+                    if (ctx->neighbor_lanes != ctx->lanes) {
+                        active = active && ((r == (peer + 2) % ctx->world) || (hca < ctx->neighbor_lanes));
+                    }
+                    if (single_lane) {
+                        if (ctx->ring4 != 0) {
+                            active = active && (hca < ((r == (peer + 2) % ctx->world) ? 2 : 1));
+                        } else {
+                            active = active && (hca == 0);
+                        }
+                    }
+                    if (active) {
+                        uint32_t* flag_word = reinterpret_cast<uint32_t*>(
+                            ctx->regions[peer] + ctx->flag_off +
+                            (((static_cast<int64_t>(r) * ctx->slots + slot) * ctx->lanes + hca) * ctx->flag_stride)
+                        );
+                        __atomic_store_n(flag_word, s, __ATOMIC_RELEASE);
+                    }
+                }
+            }
+            ctx->ops_posted[r].fetch_add(1, std::memory_order_relaxed);
+            last_seq = s;
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" void* frwr_sim_proxy_create(
+    int world,
+    const uint64_t* region_bases,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int single_lane_max_bytes,
+    int ring4,
+    int lanes,
+    int neighbor_lanes,
+    int slots,
+    int flag_stride
+) {
+    if (world <= 1 || world > 8 || region_bases == nullptr || slot_bytes <= 0 || slots < 2 || lanes < 1) {
+        return nullptr;
+    }
+    auto* ctx = new FrwrSimProxyCluster();
+    ctx->world = world;
+    for (int r = 0; r < world; ++r) {
+        ctx->regions[r] = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(region_bases[r]));
+        if (ctx->regions[r] == nullptr) {
+            delete ctx;
+            return nullptr;
+        }
+    }
+    ctx->recv_off = recv_off;
+    ctx->flag_off = flag_off;
+    ctx->send_off = send_off;
+    ctx->ctrl_off = ctrl_off;
+    ctx->slot_bytes = slot_bytes;
+    ctx->single_lane_max_bytes = single_lane_max_bytes;
+    ctx->ring4 = ring4;
+    ctx->lanes = lanes;
+    ctx->neighbor_lanes = neighbor_lanes;
+    ctx->slots = slots;
+    ctx->flag_stride = flag_stride;
+    for (int r = 0; r < world; ++r) {
+        ctx->workers[r] = std::thread(frwr_sim_proxy_worker_loop, ctx, r);
+    }
+    return ctx;
+}
+
+extern "C" int frwr_sim_proxy_failed(void* cluster_ptr) {
+    if (cluster_ptr == nullptr) {
+        return -1;
+    }
+    auto* ctx = static_cast<FrwrSimProxyCluster*>(cluster_ptr);
+    return ctx->failed_code.load(std::memory_order_acquire);
+}
+
+extern "C" int64_t frwr_sim_proxy_ops_posted(void* cluster_ptr, int rank) {
+    if (cluster_ptr == nullptr || rank < 0 || rank >= 8) {
+        return -1;
+    }
+    auto* ctx = static_cast<FrwrSimProxyCluster*>(cluster_ptr);
+    return ctx->ops_posted[rank].load(std::memory_order_relaxed);
+}
+
+extern "C" int64_t frwr_sim_proxy_bytes_posted(void* cluster_ptr, int rank) {
+    if (cluster_ptr == nullptr || rank < 0 || rank >= 8) {
+        return -1;
+    }
+    auto* ctx = static_cast<FrwrSimProxyCluster*>(cluster_ptr);
+    return ctx->bytes_posted[rank].load(std::memory_order_relaxed);
+}
+
+extern "C" void frwr_sim_proxy_destroy(void* cluster_ptr) {
+    if (cluster_ptr == nullptr) {
+        return;
+    }
+    auto* ctx = static_cast<FrwrSimProxyCluster*>(cluster_ptr);
+    ctx->running.store(false, std::memory_order_release);
+    for (int r = 0; r < ctx->world; ++r) {
+        if (ctx->workers[r].joinable()) {
+            ctx->workers[r].join();
+        }
+    }
+    delete ctx;
 }
 
 #endif  // __CUDACC__
