@@ -258,20 +258,18 @@ __device__ __forceinline__ void sm121_cp_async_wait() {
 #endif
 }
 
+// Warp-synchronous 32-lane unsigned max via XOR butterfly shuffles.
+// NOTE: SM121/GB10 hardware stalls in `redux.sync.max.u32` inside the indexer's
+// per-row BlockMax-32 warp branch (observed as a 96%-util / low-power hang at
+// warmup and in a standalone m=1 launch). The shuffle tree is bit-exact for
+// max(uint32) and avoids the hardware stall; keep it warp-converged.
 __device__ __forceinline__ uint32_t sm121_warp_redux_max_u32(uint32_t val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (defined(__NVCC__) || defined(__CUDA__))
-    uint32_t out = 0u;
-    asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(out) : "r"(val));
-    return out;
-#else
     for (int mask = 16; mask > 0; mask >>= 1) {
         const uint32_t other = __shfl_xor_sync(0xffffffffu, val, mask);
         if (other > val) val = other;
     }
     return val;
-#endif
 }
-
 // Balanced 32-lane binary summation tree (`off = 16, 8, 4, 2, 1`, broadcast from lane 0)
 // matching the host C++17 `tree[l] = dsa_fadd_rn(tree[l], tree[l + off])` reduction to 0-ULP.
 __device__ __forceinline__ float sm121_warp_tree_sum_f32(float v) {
