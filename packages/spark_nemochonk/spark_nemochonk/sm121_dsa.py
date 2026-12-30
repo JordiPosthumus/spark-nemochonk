@@ -26,8 +26,12 @@ Environment controls:
   `tp_size > 1`) across TP ranks (`3.0x` faster `348k..1M` Indexer on `TP=3`) + `all_gather`.
 - `VLLM_NEMOCHONK_SM121_INDEXER_PROLOGUE` (default `"1"`): enable AoT SM121 fused Indexer
   prologue (`q_input_norm + wk_weights_proj + k_norm + UE8M0 k_cache write`, `1 <= M <= 64`,
-  `-26` launches/step) + AoT SM121 `q_quant_scale_clear` (`1 <= M <= 64`, `-13` Triton
-  dispatcher calls/step = `-39` total Indexer launches/step across `13` DSA layers).
+  `-26` launches/step) + AoT SM121 `q_quant_scale_clear` (`1 <= M <= 65535`, `-13` Triton
+  dispatcher calls/step on decode & `-12` Triton launches per `M=2048` prefill chunk).
+- `VLLM_NEMOCHONK_SM121_TMA_INDEXER` (default `"1"`, also respecting `VLLM_NEMOCHONK_SM121_TMA`):
+  enable Blackwell `sm_121a` `4 + 1` warp-specialized (`160`-thread) 1D Hardware TMA
+  `L2::evict_first` `sm121_indexer_score_kpool_tma_kernel<R>` (`ABI v4`) on 16B-aligned
+  paged FP8 `indexer_k_cache`, with automatic fallback to `128`-thread SIMT `cp.async.cg`.
 - `VLLM_NEMOCHONK_SM121_SPARSE_MQA` (default `"1"`): enable AoT SM121 Sparse MQA.
 - `VLLM_NEMOCHONK_DSA_INLINE_PAGE_TRANSLATE` (default `"1"`): resolve logical request-relative
   `topk_indices` via `block_table` directly in registers inside `sm121_sparse_mqa` (`ABI v3`),
@@ -70,6 +74,7 @@ FP8_MQA_ROW_BYTES = 528
 INDEXER_FP8_ROW_BYTES = 132
 INDEXER_HEAD_DIM = 128
 INDEXER_PROLOGUE_MAX_M = 64
+INDEXER_Q_QUANT_MAX_M = 65535
 MQA_HEAD_DIM = 256
 BLOCKMAX_THRESHOLD = 32768
 INDEXER_TP_SHARD_MIN_TOKENS = 96
@@ -110,6 +115,12 @@ def is_sm121_sparse_mqa_enabled() -> bool:
 
 def is_dsa_inline_page_translate_enabled() -> bool:
     return _env_flag("VLLM_NEMOCHONK_DSA_INLINE_PAGE_TRANSLATE", "1")
+
+
+def is_sm121_tma_indexer_enabled() -> bool:
+    return _env_flag("VLLM_NEMOCHONK_SM121_TMA_INDEXER", "1") and _env_flag(
+        "VLLM_NEMOCHONK_SM121_TMA", "1"
+    )
 
 
 def is_sm121_tma_sparse_mqa_enabled() -> bool:
@@ -161,7 +172,7 @@ def _configure_dsa_cdll(lib: ctypes.CDLL) -> bool:
         lib.sdsa_abi_version.argtypes = []
         lib.sdsa_abi_version.restype = ctypes.c_int
         sdsa_abi = int(lib.sdsa_abi_version())
-        if sdsa_abi not in (1, 2, 3):
+        if sdsa_abi not in (1, 2, 3, 4):
             return False
         abi = max(abi, sdsa_abi)
 
@@ -251,6 +262,38 @@ def _configure_dsa_cdll(lib: ctypes.CDLL) -> bool:
             lib.sm121_sparse_mqa_last_used_tma.argtypes = []
             lib.sm121_sparse_mqa_last_used_tma.restype = ci
 
+    if abi >= 4:
+        if hasattr(lib, "sdsa_has_sm121_tma"):
+            lib.sdsa_has_sm121_tma.argtypes = []
+            lib.sdsa_has_sm121_tma.restype = ci
+
+        lib.sm121_indexer_v4_launch.argtypes = [
+            vp, ci64, ci64,          # q_fp8, q_stride_row, q_stride_head
+            vp, ci64,                # weights, w_stride_row
+            vp, ci, ci, ci64, ci,    # k_cache, num_pages, page_size, page_stride_bytes, use_mx_scale
+            vp, ci, ci64, ci,        # block_table, bt_rows, bt_stride, table_width
+            vp, vp, ci,              # seq_lens, row_to_batch, batch_group_div
+            vp, ci, vp, vp,          # cu_seq_lens, num_reqs, cu_seqlen_ks, cu_seqlen_ke
+            vp, ci64,                # topk_out, topk_stride
+            vp, csz,                 # scratch, scratch_bytes
+            ci, ci, ci, ci, ci, ci,  # total_m, h_q, topk, max_width, row_group, blockmax_threshold
+            ci, vp,                  # enable_tma, stream_ptr
+        ]
+        lib.sm121_indexer_v4_launch.restype = ci
+
+        if hasattr(lib, "sm121_indexer_last_used_tma"):
+            lib.sm121_indexer_last_used_tma.argtypes = []
+            lib.sm121_indexer_last_used_tma.restype = ci
+        if hasattr(lib, "sm121_indexer_last_tma_bytes"):
+            lib.sm121_indexer_last_tma_bytes.argtypes = []
+            lib.sm121_indexer_last_tma_bytes.restype = ci64
+        if hasattr(lib, "sm121_indexer_last_tma_microsteps"):
+            lib.sm121_indexer_last_tma_microsteps.argtypes = []
+            lib.sm121_indexer_last_tma_microsteps.restype = ci64
+        if hasattr(lib, "sm121_indexer_last_stream_cs_stores"):
+            lib.sm121_indexer_last_stream_cs_stores.argtypes = []
+            lib.sm121_indexer_last_stream_cs_stores.restype = ci64
+
     lib._sm121_dsa_abi = abi  # type: ignore[attr-defined]
     return True
 
@@ -292,6 +335,7 @@ def _restore_sm121_dsa_lib_for_testing(prev: tuple[Any | None, bool]) -> None:
 
 _INDEXER_SCRATCH: dict[Any, Any] = {}
 _INDEXER_TP_LOCAL_BUF: dict[Any, Any] = {}
+_INDEXER_TP_QIN_BUF: dict[Any, tuple[Any, int, int]] = {}
 _MQA_SCRATCH: dict[Any, Any] = {}
 _PROLOGUE_SCRATCH: dict[Any, Any] = {}
 
@@ -646,6 +690,29 @@ def _get_indexer_tp_local_buf(device: Any, rows_per_rank: int, topk_tokens: int)
     return buf[:rows_per_rank]
 
 
+def _get_indexer_tp_qin_buf(
+    device: Any,
+    m_total: int,
+    h_dim: int,
+    tp_rank: int,
+    rank_s: int,
+    rank_e: int,
+) -> Any:
+    """Return a `[m_total, h_dim]` BF16 buffer zeroed outside `[rank_s:rank_e]` for batch-invariant `wq_b`."""
+    assert torch is not None
+    key = (device, int(h_dim), int(tp_rank))
+    entry = _INDEXER_TP_QIN_BUF.get(key)
+    if entry is None or int(entry[0].shape[0]) < m_total:
+        cap_rows = max(m_total, 2048)
+        buf = torch.zeros((cap_rows, h_dim), dtype=torch.bfloat16, device=device)
+    else:
+        buf, dirty_s, dirty_e = entry
+        if dirty_e > dirty_s and (dirty_s != rank_s or dirty_e != rank_e):
+            buf[dirty_s:dirty_e].zero_()
+    _INDEXER_TP_QIN_BUF[key] = (buf, rank_s, rank_e)
+    return buf[:m_total]
+
+
 def try_sm121_dsa_indexer_from_metadata(
     *,
     q_fp8: Any,
@@ -659,6 +726,8 @@ def try_sm121_dsa_indexer_from_metadata(
     tp_size: int | None = None,
     tp_rank: int | None = None,
     tp_group: Any | None = None,
+    enable_tma: bool | None = None,
+    q_tp_shard_offset: int | None = None,
     allow_cpu_for_testing: bool = False,
 ) -> bool:
     """Execute AoT SM121 Lightning Indexer across decode + prefill chunks; return False on fallback."""
@@ -677,7 +746,8 @@ def try_sm121_dsa_indexer_from_metadata(
         and isinstance(topk_indices_buffer, torch.Tensor)
     ):
         return False
-    if q_fp8.device.type != "cuda" and not (allow_cpu_for_testing and q_fp8.device.type == "cpu"):
+    allow_cpu_exec = bool(allow_cpu_for_testing or _allow_dsa_cpu_host_execution())
+    if q_fp8.device.type != "cuda" and not (allow_cpu_exec and q_fp8.device.type == "cpu"):
         return False
     dev = q_fp8.device
     if weights.device != dev or kv_cache.device != dev or topk_indices_buffer.device != dev:
@@ -698,7 +768,10 @@ def try_sm121_dsa_indexer_from_metadata(
         return False
     if tuple(int(x) for x in weights.shape) != (num_tokens, h_q):
         return False
-    if int(q_fp8.stride(-1)) != 1 or int(weights.stride(-1)) != 1 or int(topk_indices_buffer.stride(-1)) != 1:
+    if (
+        (num_tokens > 0 and (int(q_fp8.stride(-1)) != 1 or int(weights.stride(-1)) != 1))
+        or int(topk_indices_buffer.stride(-1)) != 1
+    ):
         return False
 
     num_pages, page_size, row_bytes = int(kv_cache.shape[0]), int(kv_cache.shape[1]), int(kv_cache.shape[2])
@@ -706,16 +779,28 @@ def try_sm121_dsa_indexer_from_metadata(
         return False
     if topk_tokens <= 0 or topk_tokens > 4096:
         return False
-    if int(topk_indices_buffer.shape[0]) < num_tokens or int(topk_indices_buffer.shape[1]) < topk_tokens:
+    if int(topk_indices_buffer.shape[1]) < topk_tokens:
         return False
-    if num_tokens == 0:
-        return True
+    if q_tp_shard_offset is None:
+        if int(topk_indices_buffer.shape[0]) < num_tokens:
+            return False
+        if num_tokens == 0:
+            return True
 
     num_decode_tokens = int(getattr(metadata, "num_decode_tokens", 0) or 0)
     num_decodes = int(getattr(metadata, "num_decodes", 0) or 0)
     num_prefill_tokens = int(getattr(metadata, "num_prefill_tokens", 0) or 0)
     dec_meta = getattr(metadata, "decode", None)
     pf_meta = getattr(metadata, "prefill", None)
+
+    if q_tp_shard_offset is not None:
+        if num_decode_tokens > 0 or num_prefill_tokens <= 0:
+            return False
+        if int(topk_indices_buffer.shape[0]) < num_prefill_tokens:
+            return False
+        pf_token_bound = num_prefill_tokens
+    else:
+        pf_token_bound = num_tokens
 
     # Pre-validate decode AND all prefill chunks BEFORE mutating `topk_indices_buffer`:
     dec_plan: tuple[Any, Any, int, int, int] | None = None
@@ -774,7 +859,7 @@ def try_sm121_dsa_indexer_from_metadata(
             m_chunk = t_end - t_start
             if m_chunk <= 0:
                 continue
-            if t_start < 0 or t_end > num_tokens:
+            if t_start < 0 or t_end > pf_token_bound:
                 return False
             bt = getattr(chunk, "block_table", None)
             cu_sl = getattr(chunk, "cu_seq_lens", None)
@@ -806,6 +891,105 @@ def try_sm121_dsa_indexer_from_metadata(
     mx_flag = 1 if (use_mx_scale if use_mx_scale is not None else _detect_mx_scales()) else 0
     stream_ptr = _current_cuda_stream_ptr(dev)
     page_stride_bytes = int(kv_cache.stride(0))
+    abi = int(getattr(lib, "_sm121_dsa_abi", 1))
+    has_v4 = abi >= 4 and hasattr(lib, "sm121_indexer_v4_launch")
+    has_tma_hw = (not hasattr(lib, "sdsa_has_sm121_tma")) or (int(lib.sdsa_has_sm121_tma()) != 0)
+    if enable_tma is None:
+        enable_tma_int = 1 if (is_sm121_tma_indexer_enabled() and has_tma_hw) else 0
+    else:
+        enable_tma_int = 1 if (enable_tma and has_tma_hw) else 0
+
+    def _launch_indexer_c(
+        q_t: Any,
+        w_t: Any,
+        bt_t: Any,
+        sl_ptr: int,
+        bg_div: int,
+        cu_sl_ptr: int,
+        n_reqs_val: int,
+        ks_ptr: int,
+        ke_ptr: int,
+        out_t: Any,
+        s_ptr_val: int,
+        s_bytes_val: int,
+        m_val: int,
+        max_w_val: int,
+        rg_val: int,
+    ) -> int:
+        if has_v4:
+            return int(
+                lib.sm121_indexer_v4_launch(
+                    ctypes.c_void_p(int(q_t.data_ptr())),
+                    int(q_t.stride(0)),
+                    int(q_t.stride(1)),
+                    ctypes.c_void_p(int(w_t.data_ptr())),
+                    int(w_t.stride(0)),
+                    ctypes.c_void_p(int(kv_cache.data_ptr())),
+                    num_pages,
+                    page_size,
+                    page_stride_bytes,
+                    mx_flag,
+                    ctypes.c_void_p(int(bt_t.data_ptr())),
+                    int(bt_t.shape[0]),
+                    int(bt_t.stride(0)),
+                    int(bt_t.shape[1]),
+                    ctypes.c_void_p(sl_ptr),
+                    ctypes.c_void_p(0),
+                    bg_div,
+                    ctypes.c_void_p(cu_sl_ptr),
+                    n_reqs_val,
+                    ctypes.c_void_p(ks_ptr),
+                    ctypes.c_void_p(ke_ptr),
+                    ctypes.c_void_p(int(out_t.data_ptr())),
+                    int(out_t.stride(0)),
+                    ctypes.c_void_p(s_ptr_val),
+                    s_bytes_val,
+                    m_val,
+                    h_q,
+                    topk_tokens,
+                    max_w_val,
+                    rg_val,
+                    BLOCKMAX_THRESHOLD,
+                    enable_tma_int,
+                    ctypes.c_void_p(stream_ptr),
+                )
+            )
+        return int(
+            lib.sm121_indexer_launch(
+                ctypes.c_void_p(int(q_t.data_ptr())),
+                int(q_t.stride(0)),
+                int(q_t.stride(1)),
+                ctypes.c_void_p(int(w_t.data_ptr())),
+                int(w_t.stride(0)),
+                ctypes.c_void_p(int(kv_cache.data_ptr())),
+                num_pages,
+                page_size,
+                page_stride_bytes,
+                mx_flag,
+                ctypes.c_void_p(int(bt_t.data_ptr())),
+                int(bt_t.shape[0]),
+                int(bt_t.stride(0)),
+                int(bt_t.shape[1]),
+                ctypes.c_void_p(sl_ptr),
+                ctypes.c_void_p(0),
+                bg_div,
+                ctypes.c_void_p(cu_sl_ptr),
+                n_reqs_val,
+                ctypes.c_void_p(ks_ptr),
+                ctypes.c_void_p(ke_ptr),
+                ctypes.c_void_p(int(out_t.data_ptr())),
+                int(out_t.stride(0)),
+                ctypes.c_void_p(s_ptr_val),
+                s_bytes_val,
+                m_val,
+                h_q,
+                topk_tokens,
+                max_w_val,
+                rg_val,
+                BLOCKMAX_THRESHOLD,
+                ctypes.c_void_p(stream_ptr),
+            )
+        )
 
     if dec_plan is not None:
         bt, sl_1d, batch_group_div, dec_max_w, dec_rg = dec_plan
@@ -813,51 +997,31 @@ def try_sm121_dsa_indexer_from_metadata(
         if scratch_info is None:
             return False
         s_ptr, s_bytes = scratch_info
-        rc = int(
-            lib.sm121_indexer_launch(
-                ctypes.c_void_p(int(q_fp8.data_ptr())),
-                int(q_fp8.stride(0)),
-                int(q_fp8.stride(1)),
-                ctypes.c_void_p(int(weights.data_ptr())),
-                int(weights.stride(0)),
-                ctypes.c_void_p(int(kv_cache.data_ptr())),
-                num_pages,
-                page_size,
-                page_stride_bytes,
-                mx_flag,
-                ctypes.c_void_p(int(bt.data_ptr())),
-                int(bt.shape[0]),
-                int(bt.stride(0)),
-                int(bt.shape[1]),
-                ctypes.c_void_p(int(sl_1d.data_ptr())),
-                ctypes.c_void_p(0),
-                batch_group_div,
-                ctypes.c_void_p(0),
-                0,
-                ctypes.c_void_p(0),
-                ctypes.c_void_p(0),
-                ctypes.c_void_p(int(topk_indices_buffer.data_ptr())),
-                int(topk_indices_buffer.stride(0)),
-                ctypes.c_void_p(s_ptr),
-                s_bytes,
-                num_decode_tokens,
-                h_q,
-                topk_tokens,
-                dec_max_w,
-                dec_rg,
-                BLOCKMAX_THRESHOLD,
-                ctypes.c_void_p(stream_ptr),
-            )
+        rc = _launch_indexer_c(
+            q_fp8,
+            weights,
+            bt,
+            int(sl_1d.data_ptr()),
+            batch_group_div,
+            0,
+            0,
+            0,
+            0,
+            topk_indices_buffer,
+            s_ptr,
+            s_bytes,
+            num_decode_tokens,
+            dec_max_w,
+            dec_rg,
         )
         if rc != 0:
             logger.warning("[sm121_dsa] decode sm121_indexer_launch returned %d; falling back.", rc)
             return False
 
     # TP Query-Sharded Replicated Prefill Indexer (`3.0x` faster `348k..1M` Indexer on TP=3!):
-    # In `MistralLarge5Indexer`, `q_fp8`, `weights`, `k_cache`, and prefill chunk metadata
-    # (`cu_seq_lens`, `cu_seqlen_ks`, `cu_seqlen_ke`, `block_table`) are 100% replicated
-    # across all TP ranks, and `dsa_resolve_row_meta` resolves `(batch_row, ext)` per query
-    # row solely from `(ks[row], ke[row])` + `cu_seq_lens`.
+    # Supports both unsharded `[pf_total_tokens, h_q, 128]` `(q_fp8, weights)` and pre-sharded
+    # `[rank_e - rank_s, h_q, 128]` `(q_fp8_local, weights_local)` produced when
+    # `MistralLarge5Indexer.forward` TP-shards `q_input_norm` + `q_quant_scale_clear`.
     eff_tp_size, eff_tp_rank, eff_tp_group = (
         (int(tp_size), int(tp_rank or 0), tp_group)
         if tp_size is not None
@@ -887,10 +1051,25 @@ def try_sm121_dsa_indexer_from_metadata(
         if pf_total_tokens <= 0 or pf_total_tokens < sm121_indexer_tp_shard_min_tokens():
             can_tp_shard = False
 
+    if q_tp_shard_offset is not None and not can_tp_shard:
+        return False
+
     if can_tp_shard:
         rows_per_rank = (pf_total_tokens + eff_tp_size - 1) // eff_tp_size
-        rank_s = eff_tp_rank * rows_per_rank
-        rank_e = min(pf_total_tokens, rank_s + rows_per_rank)
+        rank_s = min(pf_total_tokens, eff_tp_rank * rows_per_rank)
+        rank_e = min(pf_total_tokens, (eff_tp_rank + 1) * rows_per_rank)
+        m_local = max(0, rank_e - rank_s)
+        if q_tp_shard_offset is not None:
+            if int(q_tp_shard_offset) != eff_tp_rank * rows_per_rank or num_tokens != m_local:
+                return False
+            q_is_local = True
+        elif num_tokens == pf_total_tokens:
+            q_is_local = False
+        elif num_tokens == m_local:
+            q_is_local = True
+        else:
+            return False
+
         local_topk = _get_indexer_tp_local_buf(dev, rows_per_rank, topk_tokens)
 
         for t_start, m_chunk, bt, cu_sl, n_reqs, ks, ke, chunk_max_w in pf_plans:
@@ -906,46 +1085,31 @@ def try_sm121_dsa_indexer_from_metadata(
             s_ptr, s_bytes = scratch_info
             c_off = inter_s - t_start
             buf_off = inter_s - rank_s
-            q_slice = q_fp8[inter_s:inter_e]
-            w_slice = weights[inter_s:inter_e]
+            if q_is_local:
+                q_slice = q_fp8[buf_off : buf_off + m_sub]
+                w_slice = weights[buf_off : buf_off + m_sub]
+            else:
+                q_slice = q_fp8[inter_s:inter_e]
+                w_slice = weights[inter_s:inter_e]
             ks_slice = ks[c_off : c_off + m_sub]
             ke_slice = ke[c_off : c_off + m_sub]
             out_slice = local_topk[buf_off : buf_off + m_sub]
-            rc = int(
-                lib.sm121_indexer_launch(
-                    ctypes.c_void_p(int(q_slice.data_ptr())),
-                    int(q_slice.stride(0)),
-                    int(q_slice.stride(1)),
-                    ctypes.c_void_p(int(w_slice.data_ptr())),
-                    int(w_slice.stride(0)),
-                    ctypes.c_void_p(int(kv_cache.data_ptr())),
-                    num_pages,
-                    page_size,
-                    page_stride_bytes,
-                    mx_flag,
-                    ctypes.c_void_p(int(bt.data_ptr())),
-                    int(bt.shape[0]),
-                    int(bt.stride(0)),
-                    int(bt.shape[1]),
-                    ctypes.c_void_p(0),
-                    ctypes.c_void_p(0),
-                    1,
-                    ctypes.c_void_p(int(cu_sl.data_ptr())),
-                    n_reqs,
-                    ctypes.c_void_p(int(ks_slice.data_ptr())),
-                    ctypes.c_void_p(int(ke_slice.data_ptr())),
-                    ctypes.c_void_p(int(out_slice.data_ptr())),
-                    int(out_slice.stride(0)),
-                    ctypes.c_void_p(s_ptr),
-                    s_bytes,
-                    m_sub,
-                    h_q,
-                    topk_tokens,
-                    chunk_max_w,
-                    4,
-                    BLOCKMAX_THRESHOLD,
-                    ctypes.c_void_p(stream_ptr),
-                )
+            rc = _launch_indexer_c(
+                q_slice,
+                w_slice,
+                bt,
+                0,
+                1,
+                int(cu_sl.data_ptr()),
+                n_reqs,
+                int(ks_slice.data_ptr()),
+                int(ke_slice.data_ptr()),
+                out_slice,
+                s_ptr,
+                s_bytes,
+                m_sub,
+                chunk_max_w,
+                4,
             )
             if rc != 0:
                 logger.warning(
@@ -968,41 +1132,22 @@ def try_sm121_dsa_indexer_from_metadata(
         q_slice = q_fp8[t_start : t_start + m_chunk]
         w_slice = weights[t_start : t_start + m_chunk]
         out_slice = topk_indices_buffer[t_start : t_start + m_chunk]
-        rc = int(
-            lib.sm121_indexer_launch(
-                ctypes.c_void_p(int(q_slice.data_ptr())),
-                int(q_slice.stride(0)),
-                int(q_slice.stride(1)),
-                ctypes.c_void_p(int(w_slice.data_ptr())),
-                int(w_slice.stride(0)),
-                ctypes.c_void_p(int(kv_cache.data_ptr())),
-                num_pages,
-                page_size,
-                page_stride_bytes,
-                mx_flag,
-                ctypes.c_void_p(int(bt.data_ptr())),
-                int(bt.shape[0]),
-                int(bt.stride(0)),
-                int(bt.shape[1]),
-                ctypes.c_void_p(0),
-                ctypes.c_void_p(0),
-                1,
-                ctypes.c_void_p(int(cu_sl.data_ptr())),
-                n_reqs,
-                ctypes.c_void_p(int(ks.data_ptr())),
-                ctypes.c_void_p(int(ke.data_ptr())),
-                ctypes.c_void_p(int(out_slice.data_ptr())),
-                int(out_slice.stride(0)),
-                ctypes.c_void_p(s_ptr),
-                s_bytes,
-                m_chunk,
-                h_q,
-                topk_tokens,
-                chunk_max_w,
-                4,
-                BLOCKMAX_THRESHOLD,
-                ctypes.c_void_p(stream_ptr),
-            )
+        rc = _launch_indexer_c(
+            q_slice,
+            w_slice,
+            bt,
+            0,
+            1,
+            int(cu_sl.data_ptr()),
+            n_reqs,
+            int(ks.data_ptr()),
+            int(ke.data_ptr()),
+            out_slice,
+            s_ptr,
+            s_bytes,
+            m_chunk,
+            chunk_max_w,
+            4,
         )
         if rc != 0:
             logger.warning("[sm121_dsa] prefill sm121_indexer_launch returned %d; falling back.", rc)
@@ -1038,7 +1183,7 @@ def try_sm121_indexer_q_quant_scale_clear(
     fp8_dtype: Any = None,
     allow_cpu: bool = False,
 ) -> tuple[Any, Any] | None:
-    """Attempt AoT SM121 `q_quant_scale_clear` (`1 <= M <= 64`); return `None` to fall back cleanly."""
+    """Attempt AoT SM121 `q_quant_scale_clear` (`1 <= M <= 65535`); return `None` to fall back cleanly."""
     if not is_sm121_indexer_prologue_enabled() or torch is None:
         return None
     lib = load_sm121_dsa_lib()
@@ -1049,13 +1194,14 @@ def try_sm121_indexer_q_quant_scale_clear(
     dev = q.device
     if weights.device != dev:
         return None
-    if dev.type != "cuda" and not (allow_cpu and dev.type == "cpu"):
+    allow_cpu_exec = bool(allow_cpu or _allow_dsa_cpu_host_execution())
+    if dev.type != "cuda" and not (allow_cpu_exec and dev.type == "cpu"):
         return None
     if q.ndim != 3 or weights.ndim != 2:
         return None
     if q.dtype != torch.bfloat16 or weights.dtype not in (torch.bfloat16, torch.float32):
         return None
-    if int(q.stride(-1)) != 1 or int(weights.stride(-1)) != 1:
+    if int(q.shape[0]) > 0 and (int(q.stride(-1)) != 1 or int(weights.stride(-1)) != 1):
         return None
 
     m_tok, n_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
@@ -1073,7 +1219,7 @@ def try_sm121_indexer_q_quant_scale_clear(
             torch.empty((0, n_pad, INDEXER_HEAD_DIM), dtype=out_dtype, device=dev),
             torch.empty((0, n_pad), dtype=torch.float32, device=dev),
         )
-    if m_tok < 1 or m_tok > INDEXER_PROLOGUE_MAX_M:
+    if m_tok < 1 or m_tok > INDEXER_Q_QUANT_MAX_M:
         return None
 
     topk_ptr = 0
@@ -1528,6 +1674,8 @@ def apply_registered_ml5_indexer_prologue(
             k_cache_prefix,
             float(getattr(idx_mod, "k_amax_floor", 1e-10)),
         )
+    elif callable(getattr(idx_mod, "_k_norm_cache_write", None)):
+        idx_mod._k_norm_cache_write(k, indexer_k_cache, k_cache_prefix)
     return q_in, weights
 
 
@@ -1593,6 +1741,159 @@ def _ensure_prologue_custom_op_registered() -> bool:
         return False
 
 
+def _resolve_ml5_indexer_tp_prefill_plan(
+    idx_mod: Any,
+    hidden_states: Any,
+    kv_cache: Any,
+    encoded_prefix: Any,
+    raw_prefix: Any,
+) -> tuple[Any, int, int, Any, int, int, int, int] | None:
+    """Validate whether `MistralLarge5Indexer.forward` can `3x` TP-shard `q_input_norm` + `q_quant_scale_clear`."""
+    if (
+        torch is None
+        or not is_sm121_indexer_enabled()
+        or not is_sm121_indexer_tp_shard_enabled()
+        or not isinstance(hidden_states, torch.Tensor)
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.ndim < 2
+    ):
+        return None
+
+    dev = hidden_states.device
+    if dev.type != "cuda" and not (_allow_dsa_cpu_host_execution() and dev.type == "cpu"):
+        return None
+    if _is_stream_capturing(dev) or _detect_dcp_world_size() > 1:
+        return None
+
+    lib = load_sm121_dsa_lib()
+    if lib is None:
+        return None
+
+    fp8_dtypes = {torch.uint8}
+    if hasattr(torch, "float8_e4m3fn"):
+        fp8_dtypes.add(torch.float8_e4m3fn)
+    if (
+        not isinstance(kv_cache, torch.Tensor)
+        or kv_cache.device != dev
+        or kv_cache.dtype not in fp8_dtypes
+        or kv_cache.ndim != 3
+        or int(kv_cache.shape[2]) != INDEXER_FP8_ROW_BYTES
+        or int(kv_cache.shape[1]) <= 0
+        or (int(kv_cache.shape[1]) % 32) != 0
+        or int(kv_cache.stride(-1)) != 1
+    ):
+        return None
+
+    n_heads = int(getattr(idx_mod, "n_heads", 0) or 0)
+    n_pad = int(getattr(idx_mod, "n_heads_padded", n_heads) or 0)
+    head_dim = int(getattr(idx_mod, "head_dim", 0) or 0)
+    if head_dim != INDEXER_HEAD_DIM or n_heads <= 0 or n_pad < n_heads or (n_pad % 8) != 0 or n_pad > 64:
+        return None
+
+    topk_buf = getattr(idx_mod, "topk_indices_buffer", None)
+    if (
+        not isinstance(topk_buf, torch.Tensor)
+        or topk_buf.device != dev
+        or topk_buf.dtype != torch.int32
+        or topk_buf.ndim != 2
+        or int(topk_buf.stride(-1)) != 1
+    ):
+        return None
+    topk_tokens = int(getattr(idx_mod, "topk_tokens", int(topk_buf.shape[1])) or 0)
+    if topk_tokens <= 0 or topk_tokens > 4096 or int(topk_buf.shape[1]) < topk_tokens:
+        return None
+
+    tp_ctx_override = getattr(idx_mod, "_nemochonk_tp_context", None)
+    if (
+        isinstance(tp_ctx_override, tuple)
+        and len(tp_ctx_override) == 3
+    ):
+        eff_tp_size, eff_tp_rank, eff_tp_group = (
+            int(tp_ctx_override[0]),
+            int(tp_ctx_override[1]),
+            tp_ctx_override[2],
+        )
+    else:
+        eff_tp_size, eff_tp_rank, eff_tp_group = _resolve_indexer_tp_context()
+    if (
+        eff_tp_size <= 1
+        or not (0 <= eff_tp_rank < eff_tp_size)
+        or eff_tp_group is None
+        or not hasattr(eff_tp_group, "all_gather")
+    ):
+        return None
+
+    meta = getattr(idx_mod, "_nemochonk_runtime_attn_metadata", None)
+    if meta is None:
+        meta, _ = _resolve_layer_attn_metadata(encoded_prefix)
+    if meta is None and raw_prefix and raw_prefix != encoded_prefix:
+        meta, _ = _resolve_layer_attn_metadata(raw_prefix)
+    if meta is None:
+        return None
+
+    num_decode_tokens = int(getattr(meta, "num_decode_tokens", 0) or 0)
+    num_prefill_tokens = int(getattr(meta, "num_prefill_tokens", 0) or 0)
+    if num_decode_tokens != 0 or num_prefill_tokens < sm121_indexer_tp_shard_min_tokens():
+        return None
+
+    flat_h = hidden_states if hidden_states.ndim == 2 else hidden_states.reshape(-1, hidden_states.shape[-1])
+    m_total = int(flat_h.shape[0])
+    if (
+        m_total != num_prefill_tokens
+        or m_total > INDEXER_Q_QUANT_MAX_M
+        or int(topk_buf.shape[0]) < m_total
+    ):
+        return None
+
+    pf_meta = getattr(meta, "prefill", None)
+    chunks = getattr(pf_meta, "chunks", None) if pf_meta is not None else None
+    if not chunks:
+        return None
+    page_size = int(kv_cache.shape[1])
+    cursor = 0
+    for chunk in chunks:
+        t_start = int(getattr(chunk, "token_start", 0))
+        t_end = int(getattr(chunk, "token_end", 0))
+        m_chunk = t_end - t_start
+        if m_chunk <= 0:
+            continue
+        if t_start != cursor or t_end > m_total:
+            return None
+        bt = getattr(chunk, "block_table", None)
+        cu_sl = getattr(chunk, "cu_seq_lens", None)
+        ks = getattr(chunk, "cu_seqlen_ks", None)
+        ke = getattr(chunk, "cu_seqlen_ke", None)
+        n_reqs = int(getattr(chunk, "num_reqs", 0) or 0)
+        tot_sl = int(getattr(chunk, "total_seq_lens", 0) or 0)
+        if not (
+            isinstance(bt, torch.Tensor)
+            and isinstance(cu_sl, torch.Tensor)
+            and isinstance(ks, torch.Tensor)
+            and isinstance(ke, torch.Tensor)
+        ):
+            return None
+        for t in (bt, cu_sl, ks, ke):
+            if t.device != dev or t.dtype != torch.int32 or int(t.stride(-1)) != 1:
+                return None
+        if bt.ndim != 2 or cu_sl.ndim != 1 or ks.ndim != 1 or ke.ndim != 1:
+            return None
+        if n_reqs <= 0 or int(bt.shape[0]) < n_reqs or int(cu_sl.shape[0]) < (n_reqs + 1):
+            return None
+        if int(ks.shape[0]) < m_chunk or int(ke.shape[0]) < m_chunk:
+            return None
+        chunk_max_w = max(1, min(int(bt.shape[1]) * page_size, max(1, tot_sl)))
+        if _get_indexer_scratch(lib, dev, m_chunk, chunk_max_w) is None:
+            return None
+        cursor += m_chunk
+    if cursor != m_total:
+        return None
+
+    rows_per_rank = (m_total + eff_tp_size - 1) // eff_tp_size
+    rank_s = min(m_total, eff_tp_rank * rows_per_rank)
+    rank_e = min(m_total, (eff_tp_rank + 1) * rows_per_rank)
+    return meta, eff_tp_size, eff_tp_rank, eff_tp_group, rows_per_rank, rank_s, rank_e, topk_tokens
+
+
 def _make_ml5_indexer_forward_wrapper(orig_forward: Any, encode_layer_name_fn: Any = None) -> Any:
     if getattr(orig_forward, "_spark_nemochonk_sm121_prologue_wrapped", False):
         return orig_forward
@@ -1630,7 +1931,111 @@ def _make_ml5_indexer_forward_wrapper(orig_forward: Any, encode_layer_name_fn: A
         )
         k_cache_obj = getattr(self, "k_cache", None)
         kv_cache = getattr(k_cache_obj, "kv_cache", None)
-        encoded_prefix = _encode_prefix(getattr(k_cache_obj, "prefix", ""))
+        raw_prefix = getattr(k_cache_obj, "prefix", "")
+        encoded_prefix = _encode_prefix(raw_prefix)
+
+        # Wave 12B `3x` TP-Sharded Prefill (`q_input_norm` + `q_quant_scale_clear` on `[rank_s:rank_e]`):
+        # - Keeps `wk_weights_proj` + `k_norm_cache_write` full `[M]` so every rank's `indexer_k_cache`
+        #   stays 100% populated.
+        # - Runs `q_input_norm` ONLY on `hidden_states[rank_s:rank_e]` (`LayerNorm` is 100% per-row
+        #   independent -> `0-ULP`!) and keeps `wq_b` batch-invariant on `[M, H]`.
+        # - Passes `q_local` (`[rank_e - rank_s, 8, 128]`) + `weights[rank_s:rank_e]` directly to
+        #   `sm121_indexer_q_quant_scale_clear` (`M <= 65535`, `-12` Triton launches/chunk).
+        tp_plan = (
+            _resolve_ml5_indexer_tp_prefill_plan(
+                self, hidden_states, kv_cache, encoded_prefix, raw_prefix
+            )
+            if not is_compiling
+            else None
+        )
+        if tp_plan is not None:
+            meta, eff_tp_size, eff_tp_rank, eff_tp_group, rows_per_rank, rank_s, rank_e, topk_tokens = tp_plan
+            flat_h = (
+                hidden_states
+                if hidden_states.ndim == 2
+                else hidden_states.reshape(-1, hidden_states.shape[-1])
+            )
+            m_total, h_dim = int(flat_h.shape[0]), int(flat_h.shape[1])
+            m_local = max(0, rank_e - rank_s)
+            n_heads = int(self.n_heads)
+            head_dim = int(self.head_dim)
+            n_pad = int(self.n_heads_padded)
+
+            kw, _ = self.wk_weights_proj(hidden_states)
+            k, weights_full = kw.split([head_dim, n_heads], dim=-1)
+            if (
+                torch is not None
+                and hasattr(torch.ops, "vllm")
+                and hasattr(torch.ops.vllm, "mistral_large5_indexer_k_norm_cache_write")
+            ):
+                torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
+                    k,
+                    self.k_norm.weight,
+                    self.k_norm.bias,
+                    float(getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", 1e-6))),
+                    kv_cache,
+                    encoded_prefix,
+                    float(getattr(self, "k_amax_floor", 1e-10)),
+                )
+            elif callable(getattr(self, "_k_norm_cache_write", None)):
+                self._k_norm_cache_write(k, kv_cache, encoded_prefix)
+
+            if m_local > 0:
+                q_in_local = self.q_input_norm(flat_h[rank_s:rank_e])
+                q_in_buf = _get_indexer_tp_qin_buf(
+                    flat_h.device, m_total, h_dim, eff_tp_rank, rank_s, rank_e
+                )
+                q_in_buf[rank_s:rank_e].copy_(q_in_local)
+                wq_in = q_in_buf if hidden_states.ndim == 2 else q_in_buf.view_as(hidden_states)
+                q_full, _ = self.wq_b(wq_in)
+                q_local = q_full.view(m_total, n_heads, head_dim)[rank_s:rank_e]
+            else:
+                q_local = torch.empty((0, n_heads, head_dim), dtype=torch.bfloat16, device=flat_h.device)
+            weights_local = weights_full.reshape(m_total, n_heads)[rank_s:rank_e]
+
+            local_topk = _get_indexer_tp_local_buf(flat_h.device, rows_per_rank, topk_tokens)
+            local_topk_clear = local_topk[:m_local] if m_local > 0 else None
+            aot_qw = try_sm121_indexer_q_quant_scale_clear(
+                q_local,
+                weights_local,
+                n_pad,
+                float(self.weights_scale),
+                float(self.q_amax_floor),
+                local_topk_clear,
+            )
+            if aot_qw is not None:
+                q_fp8_local, weights_f32_local = aot_qw
+            elif (
+                torch is not None
+                and hasattr(torch.ops, "vllm")
+                and hasattr(torch.ops.vllm, "mistral_large5_indexer_q_quant_scale")
+            ):
+                q_fp8_local, weights_f32_local = torch.ops.vllm.mistral_large5_indexer_q_quant_scale(
+                    q_local,
+                    weights_local,
+                    n_pad,
+                    float(self.weights_scale),
+                    float(self.q_amax_floor),
+                    local_topk_clear,
+                )
+            else:
+                return orig_forward(self, hidden_states)
+
+            topk_buf = self.topk_indices_buffer
+            if try_sm121_dsa_indexer_from_metadata(
+                q_fp8=q_fp8_local,
+                weights=weights_f32_local,
+                kv_cache=kv_cache,
+                metadata=meta,
+                topk_indices_buffer=topk_buf,
+                topk_tokens=topk_tokens,
+                tp_size=eff_tp_size,
+                tp_rank=eff_tp_rank,
+                tp_group=eff_tp_group,
+                q_tp_shard_offset=eff_tp_rank * rows_per_rank,
+            ):
+                return topk_buf
+            return orig_forward(self, hidden_states)
 
         if has_prologue_op and isinstance(kv_cache, torch.Tensor):
             q_in, weights = torch.ops.vllm.nemochonk_sm121_indexer_prologue(
@@ -3110,6 +3515,7 @@ __all__ = [
     "INDEXER_FP8_ROW_BYTES",
     "INDEXER_HEAD_DIM",
     "INDEXER_PROLOGUE_MAX_M",
+    "INDEXER_Q_QUANT_MAX_M",
     "INDEXER_TP_SHARD_MIN_TOKENS",
     "MQA_HEAD_DIM",
     "apply_registered_ml5_indexer_prologue",
@@ -3122,6 +3528,7 @@ __all__ = [
     "is_sm121_indexer_prologue_enabled",
     "is_sm121_indexer_tp_shard_enabled",
     "is_sm121_sparse_mqa_enabled",
+    "is_sm121_tma_indexer_enabled",
     "is_sm121_tma_sparse_mqa_enabled",
     "load_sm121_dsa_lib",
     "prepare_dsa_qkv_fp8_kv_write",

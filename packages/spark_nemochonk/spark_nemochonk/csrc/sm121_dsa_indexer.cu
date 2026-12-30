@@ -21,7 +21,7 @@
 //   and `getrefined/nemochonk-flash-4x-dgx-spark`).
 //
 // Build (AoT in `docker/Dockerfile` Stage 4 — zero runtime JIT heap):
-//   /usr/local/cuda/bin/nvcc -O3 -arch=sm_121 -std=c++17 -shared \
+//   /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared \
 //     -Xcompiler -fPIC -cudart shared \
 //     sm121_dsa_indexer.cu -o /opt/spark-nemochonk/libsm121_dsa_indexer.so
 
@@ -35,8 +35,10 @@ inline void mbarrier_expect_tx_only(uint64_t*, uint32_t) {}
 inline void mbarrier_arrive_u64(uint64_t*) {}
 inline void mbarrier_wait_parity(uint64_t*, uint32_t) {}
 inline void cp_async_bulk_g2s(void*, const void*, uint32_t, uint64_t*) {}
+inline void cp_async_bulk_g2s_evict_first(void*, const void*, uint32_t, uint64_t*) {}
 inline void tma_fence_acq_rel_cta() {}
 inline void tma_fence_view_async_shared() {}
+inline void math_warps_sync_128() {}
 inline void math_warps_sync_256() {}
 }  // namespace spark_nemochonk_tma
 #endif
@@ -54,9 +56,43 @@ namespace {
 
 using namespace spark_nemochonk_dsa;
 
+#if defined(__NVCC__) && defined(__CUDA_ARCH_LIST__)
+constexpr bool sdsa_nvcc_arch_list_has_sm120() {
+    const int archs[] = {__CUDA_ARCH_LIST__};
+    for (size_t i = 0; i < sizeof(archs) / sizeof(archs[0]); ++i) {
+        if (archs[i] < 1200) return false;
+    }
+    return (sizeof(archs) / sizeof(archs[0])) > 0u;
+}
+#endif
+
+static inline int sdsa_compiled_with_sm121_tma() {
+#if defined(__NVCC__)
+#if defined(__CUDA_ARCH_LIST__)
+    return sdsa_nvcc_arch_list_has_sm120() ? 1 : 0;
+#elif defined(__CUDA_ARCH__)
+    return (__CUDA_ARCH__ >= 1200) ? 1 : 0;
+#else
+    return 0;
+#endif
+#elif defined(__CUDACC__) && defined(__CUDA_ARCH__)
+    return (__CUDA_ARCH__ >= 1200) ? 1 : 0;
+#else
+    return 1;
+#endif
+}
+
+constexpr int kIndexerTmaThreads = 160;  // 4 Math Warps (128 threads) + 1 TMA IO Producer Warp (32 threads)
+constexpr int kIndexerQQuantMaxM = 65535;
+static_assert(kIndexerTmaThreads == kIndexerScoreThreads + 32, "4 math warps + 1 TMA IO producer warp");
+
 constexpr int kMqaTmaThreads = 288;  // 8 Math Warps (256 threads) + 1 TMA IO Producer Warp (32 threads)
 static_assert(kMqaTmaThreads == kMqaCtaThreads + 32, "8 math warps + 1 TMA IO producer warp");
 static std::atomic<int> g_last_sparse_mqa_used_tma{0};
+static std::atomic<int> g_last_indexer_used_tma{0};
+static std::atomic<int64_t> g_last_indexer_tma_bytes{0};
+static std::atomic<int64_t> g_last_indexer_tma_microsteps{0};
+static std::atomic<int64_t> g_last_indexer_stream_cs_stores{0};
 
 static inline bool dsa_env_flag_enabled(const char* name, bool default_val = true) {
     const char* raw = std::getenv(name);
@@ -111,6 +147,44 @@ DSA_HD void mqa_resolve_single_key(
 struct alignas(16) Pack16 {
     uint32_t w[4];
 };
+
+// Bank-conflict-free SMEM for `4 + 1` Warp-Specialized (`160`-thread) `sm_121a` 1D TMA Indexer:
+// `k_smem[2][32][9]` uses `144 B` key stride (`36` 32-bit words `== +4` banks/key), giving
+// `0-way` bank conflicts across every 8-lane `LDS.128` phase while keeping strict sequential
+// `c8 = 0..7` `0-ULP` FP32 FMA order (`28,144 B <= 28.5 KiB/CTA` -> `3 CTAs/SM = 82.45 KiB <= 86 KiB`).
+template <int R>
+struct alignas(16) IndexerTmaSmem {
+    float q_smem[R][kIndexerHeadTile][kIndexerHeadDim];
+    float w_smem[R][kIndexerHeadTile];
+    alignas(16) Pack16 k_smem[2][kIndexerSuperblock][9];
+    alignas(16) uint32_t kscale_smem[2][kIndexerSuperblock];
+    float warp_partial_smem[R][4][kIndexerSuperblock + 1];
+    alignas(16) uint64_t mbar_full[2];
+    alignas(16) uint64_t mbar_empty[2];
+    int32_t stage_sb[2];
+    uint8_t stage_row_mask[2];
+    uint8_t stage_is_last_for_sb[2];
+};
+
+static_assert(sizeof(IndexerTmaSmem<4>) <= 29184, "IndexerTmaSmem<4> exceeds 28.5 KiB/CTA budget");
+static_assert(3 * sizeof(IndexerTmaSmem<4>) <= 86 * 1024, "3 CTAs/SM exceeds 86 KiB SMEM budget");
+static_assert((sizeof(Pack16) * 9) == 144, "k_smem key stride must be 144 B (+4 banks/key)");
+
+DSA_HD void dsa_st_global_cs_f32(float* dst, float val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (defined(__NVCC__) || defined(__CUDA__))
+    asm volatile("st.global.cs.f32 [%0], %1;\n" :: "l"(dst), "f"(val) : "memory");
+#else
+    *dst = val;
+#endif
+}
+
+DSA_HD void dsa_store_indexer_score(float* dst, float val, bool stream_cs) {
+    if (stream_cs) {
+        dsa_st_global_cs_f32(dst, val);
+    } else {
+        *dst = val;
+    }
+}
 
 struct MqaDynamicSmem {
     float q[kMqaBlockH][kMqaHeadDim + 4];           // 16 * 260 * 4 = 16,640 B (bank-conflict-free)
@@ -727,6 +801,491 @@ __global__ __launch_bounds__(kIndexerScoreThreads, 3) void sm121_indexer_score_k
             }
             sm121_cp_async_commit();
         }
+    }
+}
+
+// ============================================================================
+// PART 1B (ABI v4, Wave 12B): Blackwell `sm_121a` `4 + 1` Warp-Specialized
+// (`160` Threads = `4` Math Warps + `1` TMA IO Warp, `__launch_bounds__(160, 3)`)
+// 1D Hardware TMA `L2::evict_first` `sm121_indexer_score_kpool_tma_kernel<R>`
+// ============================================================================
+
+template <int R>
+__global__ __launch_bounds__(kIndexerTmaThreads, 3) void sm121_indexer_score_kpool_tma_kernel(
+    const uint8_t* q_fp8,
+    int64_t q_stride_row,
+    int64_t q_stride_head,
+    const float* weights,
+    int64_t w_stride_row,
+    const uint8_t* k_cache,
+    int num_pages,
+    int page_size,
+    int64_t page_stride_bytes,
+    int use_mx_scale,
+    const int32_t* block_table,
+    int bt_rows,
+    int64_t bt_stride,
+    int table_width,
+    const int32_t* seq_lens,
+    const int32_t* row_to_batch,
+    int batch_group_div,
+    const int32_t* cu_seq_lens,
+    int num_reqs,
+    const int32_t* cu_seqlen_ks,
+    const int32_t* cu_seqlen_ke,
+    float* scores_out,
+    int64_t score_stride,
+    uint32_t* bmax_out,
+    int64_t bmax_stride,
+    int m_offset,
+    int m_rows,
+    int total_m,
+    int h_q,
+    int max_width,
+    int blockmax_threshold
+) {
+    const int row_blocks = (m_rows + R - 1) / R;
+    const int num_k_ctas = static_cast<int>(gridDim.x);
+    const int linear_block = static_cast<int>(blockIdx.y) * num_k_ctas + static_cast<int>(blockIdx.x);
+    const int cta = linear_block / row_blocks;
+    const int rb = linear_block % row_blocks;
+    const int local_row0 = rb * R;
+    const int global_row0 = m_offset + local_row0;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    int batch_rows[R];
+    int exts[R];
+    int max_ext = 0;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int grow = global_row0 + r;
+        if (local_row0 + r < m_rows && grow < total_m) {
+            dsa_resolve_row_meta(
+                grow,
+                seq_lens,
+                row_to_batch,
+                batch_group_div,
+                cu_seq_lens,
+                num_reqs,
+                cu_seqlen_ks,
+                cu_seqlen_ke,
+                max_width,
+                batch_rows[r],
+                exts[r]
+            );
+            if (exts[r] > max_ext) max_ext = exts[r];
+        } else {
+            batch_rows[r] = 0;
+            exts[r] = 0;
+        }
+    }
+
+    const int active_num_sb = (max_ext + kIndexerSuperblock - 1) / kIndexerSuperblock;
+    if (max_ext <= 0 || cta >= active_num_sb) {
+        return;
+    }
+
+    __shared__ IndexerTmaSmem<R> sm;
+
+    const bool use_stream_store = (max_ext > blockmax_threshold);
+    const int n_sb_steps = (active_num_sb - 1 - cta) / num_k_ctas + 1;
+
+    auto load_q_head_tile = [&](int h_base) {
+        for (int idx = tid; idx < R * kIndexerHeadTile * kIndexerHeadDim; idx += kIndexerScoreThreads) {
+            const int r = idx / (kIndexerHeadTile * kIndexerHeadDim);
+            const int rem = idx - r * (kIndexerHeadTile * kIndexerHeadDim);
+            const int h = rem >> 7;
+            const int d = rem & 127;
+            const int grow = global_row0 + r;
+            float qv = 0.0f;
+            if (local_row0 + r < m_rows && grow < total_m && (h_base + h) < h_q) {
+                const uint8_t qb = q_fp8[
+                    static_cast<int64_t>(grow) * q_stride_row
+                    + static_cast<int64_t>(h_base + h) * q_stride_head
+                    + d
+                ];
+                qv = dsa_fp8_e4m3fn_to_f32(qb);
+            }
+            sm.q_smem[r][h][d] = qv;
+        }
+        if (tid < R * kIndexerHeadTile) {
+            const int r = tid / kIndexerHeadTile;
+            const int h = tid - r * kIndexerHeadTile;
+            const int grow = global_row0 + r;
+            float wv = 0.0f;
+            if (local_row0 + r < m_rows && grow < total_m && (h_base + h) < h_q) {
+                wv = weights[static_cast<int64_t>(grow) * w_stride_row + (h_base + h)];
+            }
+            sm.w_smem[r][h] = wv;
+        }
+    };
+
+    if (tid < kIndexerScoreThreads && h_q <= kIndexerHeadTile) {
+        load_q_head_tile(0);
+    }
+    if (tid == 0) {
+        spark_nemochonk_tma::mbarrier_init_u64(&sm.mbar_full[0], 1u);
+        spark_nemochonk_tma::mbarrier_init_u64(&sm.mbar_full[1], 1u);
+        spark_nemochonk_tma::mbarrier_init_u64(&sm.mbar_empty[0], 1u);
+        spark_nemochonk_tma::mbarrier_init_u64(&sm.mbar_empty[1], 1u);
+    }
+    __syncthreads();  // Last CTA-wide sync: Producer Warp 4 & Math Warps 0..3 diverge cleanly!
+
+    // -----------------------------------------------------------------------
+    // Unified Micro-Step TMA Producer Queue (Warp 4, `tid in [128, 159]`)
+    // -----------------------------------------------------------------------
+    if (tid >= kIndexerScoreThreads) {
+        const int io_lane = tid - kIndexerScoreThreads;
+        constexpr uint32_t kSbTmaBytes = static_cast<uint32_t>(
+            kIndexerSuperblock * kIndexerHeadDim + kIndexerSuperblock * sizeof(uint32_t)
+        );
+        int ustep = 0;
+
+        for (int sb_idx = 0; sb_idx < n_sb_steps; ++sb_idx) {
+            const int sb = cta + sb_idx * num_k_ctas;
+            const int p0 = sb * kIndexerSuperblock;
+            const int lpage = p0 / page_size;
+            const int page_off0 = p0 % page_size;
+
+            int group_pg[R];
+            uint8_t group_mask[R];
+            int num_groups = 0;
+            #pragma unroll
+            for (int g = 0; g < R; ++g) {
+                group_pg[g] = -1;
+                group_mask[g] = 0u;
+            }
+
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int lrow = local_row0 + r;
+                const int grow = global_row0 + r;
+                if (lrow < m_rows && grow < total_m && p0 < exts[r]) {
+                    const int brow = batch_rows[r];
+                    int pg = -1;
+                    if (brow >= 0 && brow < bt_rows && lpage >= 0 && lpage < table_width) {
+                        const int cand = block_table[static_cast<int64_t>(brow) * bt_stride + lpage];
+                        if (cand >= 0 && cand < num_pages) {
+                            pg = cand;
+                        }
+                    }
+                    if (pg >= 0) {
+                        int matched = -1;
+                        #pragma unroll
+                        for (int g = 0; g < R; ++g) {
+                            if (g < num_groups && group_pg[g] == pg) {
+                                matched = g;
+                            }
+                        }
+                        if (matched >= 0) {
+                            #pragma unroll
+                            for (int g = 0; g < R; ++g) {
+                                if (g == matched) {
+                                    group_mask[g] = static_cast<uint8_t>(group_mask[g] | (1u << r));
+                                }
+                            }
+                        } else {
+                            #pragma unroll
+                            for (int g = 0; g < R; ++g) {
+                                if (g == num_groups) {
+                                    group_pg[g] = pg;
+                                    group_mask[g] = static_cast<uint8_t>(1u << r);
+                                }
+                            }
+                            ++num_groups;
+                        }
+                    } else {
+                        // Unmapped / masked `pg < 0` row: emit 0 TMA bytes, write `-INFINITY` / `kDsaOrdNegInf` directly!
+                        const int j = p0 + io_lane;
+                        if (j < score_stride) {
+                            dsa_store_indexer_score(
+                                scores_out + static_cast<int64_t>(lrow) * score_stride + j,
+                                dsa_neg_inf(),
+                                use_stream_store
+                            );
+                        }
+                        if (io_lane == 0 && sb < bmax_stride) {
+                            bmax_out[static_cast<int64_t>(lrow) * bmax_stride + sb] = kDsaOrdNegInf;
+                        }
+                    }
+                }
+            }
+
+            if (num_groups > 0) {
+                #pragma unroll
+                for (int g = 0; g < R; ++g) {
+                    if (g < num_groups) {
+                        const int buf = ustep & 1;
+                        if (ustep >= 2) {
+                            const uint32_t empty_parity = static_cast<uint32_t>(((ustep - 2) >> 1) & 1);
+                            spark_nemochonk_tma::mbarrier_wait_parity(&sm.mbar_empty[buf], empty_parity);
+                        }
+                        if (io_lane == 0) {
+                            spark_nemochonk_tma::mbarrier_expect_tx_only(&sm.mbar_full[buf], kSbTmaBytes);
+                        }
+                        __syncwarp();
+
+                        const uint8_t* page_base = k_cache + static_cast<int64_t>(group_pg[g]) * page_stride_bytes;
+                        spark_nemochonk_tma::cp_async_bulk_g2s_evict_first(
+                            &sm.k_smem[buf][io_lane][0],
+                            page_base + static_cast<int64_t>(page_off0 + io_lane) * kIndexerHeadDim,
+                            static_cast<uint32_t>(kIndexerHeadDim),
+                            &sm.mbar_full[buf]
+                        );
+                        if (io_lane == 0) {
+                            spark_nemochonk_tma::cp_async_bulk_g2s_evict_first(
+                                &sm.kscale_smem[buf][0],
+                                page_base
+                                    + static_cast<int64_t>(page_size) * kIndexerHeadDim
+                                    + static_cast<int64_t>(page_off0) * 4,
+                                static_cast<uint32_t>(kIndexerSuperblock * sizeof(uint32_t)),
+                                &sm.mbar_full[buf]
+                            );
+                            sm.stage_sb[buf] = sb;
+                            sm.stage_row_mask[buf] = group_mask[g];
+                            sm.stage_is_last_for_sb[buf] = (g + 1 == num_groups) ? 1u : 0u;
+                        }
+
+                        spark_nemochonk_tma::tma_fence_acq_rel_cta();
+                        __syncwarp();
+                        if (io_lane == 0) {
+                            spark_nemochonk_tma::mbarrier_arrive_u64(&sm.mbar_full[buf]);
+                        }
+                        ++ustep;
+                    }
+                }
+            } else {
+                // Zero valid pages at `sb`: advance consumer `sb_done` with 0 TMA bytes!
+                const int buf = ustep & 1;
+                if (ustep >= 2) {
+                    const uint32_t empty_parity = static_cast<uint32_t>(((ustep - 2) >> 1) & 1);
+                    spark_nemochonk_tma::mbarrier_wait_parity(&sm.mbar_empty[buf], empty_parity);
+                }
+                if (io_lane == 0) {
+                    sm.stage_sb[buf] = sb;
+                    sm.stage_row_mask[buf] = 0u;
+                    sm.stage_is_last_for_sb[buf] = 1u;
+                }
+                spark_nemochonk_tma::tma_fence_acq_rel_cta();
+                __syncwarp();
+                if (io_lane == 0) {
+                    spark_nemochonk_tma::mbarrier_arrive_u64(&sm.mbar_full[buf]);
+                }
+                ++ustep;
+            }
+        }
+        return;
+    }
+
+    // -----------------------------------------------------------------------
+    // Consumer Math Warps 0..3 (`tid < 128`, synced via `math_warps_sync_128()`)
+    // -----------------------------------------------------------------------
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int h0 = warp * 2;
+    const int h1 = warp * 2 + 1;
+
+    int ustep = 0;
+    int sb_done = 0;
+    while (sb_done < n_sb_steps) {
+        const int buf = ustep & 1;
+        const uint32_t full_parity = static_cast<uint32_t>((ustep >> 1) & 1);
+        spark_nemochonk_tma::mbarrier_wait_parity(&sm.mbar_full[buf], full_parity);
+
+        const int sb = sm.stage_sb[buf];
+        const uint32_t row_mask = sm.stage_row_mask[buf];
+        const uint8_t is_last_sb = sm.stage_is_last_for_sb[buf];
+
+        if (row_mask != 0u) {
+            const int p0 = sb * kIndexerSuperblock;
+            const float k_scale = dsa_decode_k_scale(sm.kscale_smem[buf][lane], use_mx_scale);
+            const bool is_single_row = ((row_mask & (row_mask - 1u)) == 0u);
+
+            if (is_single_row) {
+                const int r0 = __ffs(static_cast<int>(row_mask)) - 1;
+                float pair_acc = 0.0f;
+
+                for (int h_base = 0; h_base < h_q; h_base += kIndexerHeadTile) {
+                    if (h_q > kIndexerHeadTile) {
+                        spark_nemochonk_tma::math_warps_sync_128();
+                        load_q_head_tile(h_base);
+                        spark_nemochonk_tma::math_warps_sync_128();
+                    }
+                    const float* q_h0 = &sm.q_smem[r0][h0][0];
+                    const float* q_h1 = &sm.q_smem[r0][h1][0];
+                    float dot0 = 0.0f;
+                    float dot1 = 0.0f;
+
+                    // Strict sequential `c8 = 0..7` order preserving 100% `0-ULP` FP32 FMA parity!
+                    #pragma unroll
+                    for (int c8 = 0; c8 < 8; ++c8) {
+                        const Pack16 kp = sm.k_smem[buf][lane][c8];
+                        const int d0 = c8 * 16;
+                        #pragma unroll
+                        for (int q4 = 0; q4 < 4; ++q4) {
+                            float kf0, kf1, kf2, kf3;
+                            dsa_fp8x4_e4m3fn_to_f32x4(kp.w[q4], kf0, kf1, kf2, kf3);
+                            const int du = d0 + q4 * 4;
+                            dot0 = dsa_fmaf_rn(q_h0[du + 0], kf0, dot0);
+                            dot1 = dsa_fmaf_rn(q_h1[du + 0], kf0, dot1);
+                            dot0 = dsa_fmaf_rn(q_h0[du + 1], kf1, dot0);
+                            dot1 = dsa_fmaf_rn(q_h1[du + 1], kf1, dot1);
+                            dot0 = dsa_fmaf_rn(q_h0[du + 2], kf2, dot0);
+                            dot1 = dsa_fmaf_rn(q_h1[du + 2], kf2, dot1);
+                            dot0 = dsa_fmaf_rn(q_h0[du + 3], kf3, dot0);
+                            dot1 = dsa_fmaf_rn(q_h1[du + 3], kf3, dot1);
+                        }
+                    }
+
+                    const float c_even = dsa_indexer_relu_weighted(dot0, sm.w_smem[r0][h0]);
+                    const float c_odd  = dsa_indexer_relu_weighted(dot1, sm.w_smem[r0][h1]);
+                    const float p_sum  = dsa_fadd_rn(c_even, c_odd);
+                    pair_acc = (h_base == 0) ? p_sum : dsa_fadd_rn(pair_acc, p_sum);
+                }
+
+                sm.warp_partial_smem[r0][warp][lane] = pair_acc;
+                spark_nemochonk_tma::math_warps_sync_128();
+
+                if (warp == 0) {
+                    int ext_r0 = 0;
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        if (r == r0) ext_r0 = exts[r];
+                    }
+                    const int lrow = local_row0 + r0;
+                    const int j = p0 + lane;
+                    float score = dsa_neg_inf();
+                    if (j < ext_r0) {
+                        const float sum8 = dsa_indexer_tree_sum4(
+                            sm.warp_partial_smem[r0][0][lane],
+                            sm.warp_partial_smem[r0][1][lane],
+                            sm.warp_partial_smem[r0][2][lane],
+                            sm.warp_partial_smem[r0][3][lane]
+                        );
+                        score = dsa_fmul_rn(sum8, k_scale);
+                    }
+                    if (j < score_stride) {
+                        dsa_store_indexer_score(
+                            scores_out + static_cast<int64_t>(lrow) * score_stride + j,
+                            score,
+                            use_stream_store
+                        );
+                    }
+                    const uint32_t ord = (j < ext_r0) ? dsa_f32_to_ord_u32(score) : kDsaOrdNegInf;
+                    const uint32_t sb_max = sm121_warp_redux_max_u32(ord);
+                    if (lane == 0 && sb < bmax_stride) {
+                        bmax_out[static_cast<int64_t>(lrow) * bmax_stride + sb] = sb_max;
+                    }
+                }
+            } else if constexpr (R > 1) {
+                float pair_acc[R];
+                #pragma unroll
+                for (int r = 0; r < R; ++r) pair_acc[r] = 0.0f;
+
+                for (int h_base = 0; h_base < h_q; h_base += kIndexerHeadTile) {
+                    if (h_q > kIndexerHeadTile) {
+                        spark_nemochonk_tma::math_warps_sync_128();
+                        load_q_head_tile(h_base);
+                        spark_nemochonk_tma::math_warps_sync_128();
+                    }
+
+                    float dot0[R];
+                    float dot1[R];
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        dot0[r] = 0.0f;
+                        dot1[r] = 0.0f;
+                    }
+
+                    // Strict sequential `c8 = 0..7` order preserving 100% `0-ULP` FP32 FMA parity!
+                    #pragma unroll
+                    for (int c8 = 0; c8 < 8; ++c8) {
+                        const Pack16 kp = sm.k_smem[buf][lane][c8];
+                        float kf[16];
+                        #pragma unroll
+                        for (int q4 = 0; q4 < 4; ++q4) {
+                            dsa_fp8x4_e4m3fn_to_f32x4(
+                                kp.w[q4],
+                                kf[q4 * 4 + 0],
+                                kf[q4 * 4 + 1],
+                                kf[q4 * 4 + 2],
+                                kf[q4 * 4 + 3]
+                            );
+                        }
+                        const int d0 = c8 * 16;
+                        #pragma unroll
+                        for (int r = 0; r < R; ++r) {
+                            if ((row_mask & (1u << r)) != 0u) {
+                                #pragma unroll
+                                for (int u = 0; u < 16; ++u) {
+                                    dot0[r] = dsa_fmaf_rn(sm.q_smem[r][h0][d0 + u], kf[u], dot0[r]);
+                                    dot1[r] = dsa_fmaf_rn(sm.q_smem[r][h1][d0 + u], kf[u], dot1[r]);
+                                }
+                            }
+                        }
+                    }
+
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        if ((row_mask & (1u << r)) != 0u) {
+                            const float c_even = dsa_indexer_relu_weighted(dot0[r], sm.w_smem[r][h0]);
+                            const float c_odd  = dsa_indexer_relu_weighted(dot1[r], sm.w_smem[r][h1]);
+                            const float p_sum  = dsa_fadd_rn(c_even, c_odd);
+                            pair_acc[r] = (h_base == 0) ? p_sum : dsa_fadd_rn(pair_acc[r], p_sum);
+                        }
+                    }
+                }
+
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    if ((row_mask & (1u << r)) != 0u) {
+                        sm.warp_partial_smem[r][warp][lane] = pair_acc[r];
+                    }
+                }
+                spark_nemochonk_tma::math_warps_sync_128();
+
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    if (warp == r && ((row_mask & (1u << r)) != 0u)) {
+                        const int lrow = local_row0 + r;
+                        const int j = p0 + lane;
+                        float score = dsa_neg_inf();
+                        if (j < exts[r]) {
+                            const float sum8 = dsa_indexer_tree_sum4(
+                                sm.warp_partial_smem[r][0][lane],
+                                sm.warp_partial_smem[r][1][lane],
+                                sm.warp_partial_smem[r][2][lane],
+                                sm.warp_partial_smem[r][3][lane]
+                            );
+                            score = dsa_fmul_rn(sum8, k_scale);
+                        }
+                        if (j < score_stride) {
+                            dsa_store_indexer_score(
+                                scores_out + static_cast<int64_t>(lrow) * score_stride + j,
+                                score,
+                                use_stream_store
+                            );
+                        }
+                        const uint32_t ord = (j < exts[r]) ? dsa_f32_to_ord_u32(score) : kDsaOrdNegInf;
+                        const uint32_t sb_max = sm121_warp_redux_max_u32(ord);
+                        if (lane == 0 && sb < bmax_stride) {
+                            bmax_out[static_cast<int64_t>(lrow) * bmax_stride + sb] = sb_max;
+                        }
+                    }
+                }
+            }
+        }
+
+        spark_nemochonk_tma::tma_fence_view_async_shared();
+        spark_nemochonk_tma::math_warps_sync_128();
+        if (tid == 0) {
+            spark_nemochonk_tma::mbarrier_arrive_u64(&sm.mbar_empty[buf]);
+        }
+
+        if (is_last_sb != 0u) {
+            ++sb_done;
+        }
+        ++ustep;
     }
 }
 
@@ -2337,6 +2896,21 @@ static void ensure_indexer_smem_carveout() {
     );
     (void)cudaFuncSetAttribute(
         sm121_indexer_score_kpool_kernel<4>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        sm121_indexer_score_kpool_tma_kernel<1>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        sm121_indexer_score_kpool_tma_kernel<3>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    (void)cudaFuncSetAttribute(
+        sm121_indexer_score_kpool_tma_kernel<4>,
         cudaFuncAttributePreferredSharedMemoryCarveout,
         100
     );
@@ -4025,12 +4599,1083 @@ static void host_sparse_mqa_v3(
     }
 }
 
+// ============================================================================
+// Host C++17 `0-ULP` Simulation for `sm121_indexer_v4_launch` (`ABI v4`)
+// Exercises BOTH `160`-thread (`4 + 1` warp-specialized) 2-stage `mbarrier`
+// 1D TMA `L2::evict_first` micro-step queue AND `128`-thread SIMT fallback +
+// 512-thread CTA 4-pass 8-bit `uint32_t` radix `BlockMax-32` Top-`K` selector.
+// ============================================================================
+
+template <typename KeyFn, typename MapIdxFn>
+static int host_cta512_exact_radix_topk_compact(
+    int n_items,
+    int topk,
+    KeyFn load_key,
+    MapIdxFn map_idx,
+    int32_t* out_indices,
+    bool pad_trailing_neg1
+) {
+    if (n_items <= 0) {
+        if (pad_trailing_neg1) {
+            for (int i = 0; i < topk; ++i) out_indices[i] = -1;
+        }
+        return 0;
+    }
+
+    uint32_t thr = kDsaOrdNegInf + 1u;
+    uint32_t need_eq = 0u;
+    uint32_t want_prefix = 0u;
+    uint32_t cur_above = 0u;
+
+    for (int pass = 0; pass < 4; ++pass) {
+        uint32_t hist[257] = {};
+        const int shift = 24 - 8 * pass;
+
+        for (int tx = 0; tx < kIndexerTopKThreads; ++tx) {
+            for (int i = tx; i < n_items; i += kIndexerTopKThreads) {
+                const uint32_t key = load_key(i);
+                if (key > kDsaOrdNegInf) {
+                    if (pass == 0 || (key >> (shift + 8)) == want_prefix) {
+                        const uint32_t digit = (key >> shift) & 0xFFu;
+                        ++hist[digit];
+                    }
+                }
+            }
+        }
+
+        uint32_t running = 0u;
+        for (int b = 255; b >= 0; --b) {
+            running += hist[b];
+            hist[b] = running;
+        }
+        hist[256] = 0u;
+
+        if (pass == 0 && hist[0] <= static_cast<uint32_t>(topk)) {
+            thr = kDsaOrdNegInf + 1u;
+            need_eq = hist[0];
+            break;
+        }
+
+        uint32_t chosen_digit = 0u;
+        for (int b = 0; b < 256; ++b) {
+            const uint32_t ge_b = cur_above + hist[b];
+            const uint32_t gt_b = cur_above + hist[b + 1];
+            if (ge_b >= static_cast<uint32_t>(topk) && gt_b < static_cast<uint32_t>(topk)) {
+                chosen_digit = static_cast<uint32_t>(b);
+            }
+        }
+        cur_above += hist[chosen_digit + 1];
+        want_prefix = (want_prefix << 8) | chosen_digit;
+        if (pass == 3) {
+            thr = want_prefix;
+            need_eq = static_cast<uint32_t>(topk) - cur_above;
+        }
+    }
+
+    const int own = (n_items + kIndexerTopKThreads - 1) / kIndexerTopKThreads;
+    uint32_t t_gt[kIndexerTopKThreads] = {};
+    uint32_t t_eq[kIndexerTopKThreads] = {};
+
+    for (int tx = 0; tx < kIndexerTopKThreads; ++tx) {
+        const int i_start = tx * own;
+        const int i_end = std::min(i_start + own, n_items);
+        for (int i = i_start; i < i_end; ++i) {
+            const uint32_t key = load_key(i);
+            if (key > thr) {
+                ++t_gt[tx];
+            } else if (key == thr) {
+                ++t_eq[tx];
+            }
+        }
+    }
+
+    int sel_eq_arr[kIndexerTopKThreads] = {};
+    int eq_prefix = 0;
+    for (int tx = 0; tx < kIndexerTopKThreads; ++tx) {
+        int sel = static_cast<int>(need_eq) - eq_prefix;
+        if (sel < 0) sel = 0;
+        if (sel > static_cast<int>(t_eq[tx])) sel = static_cast<int>(t_eq[tx]);
+        sel_eq_arr[tx] = sel;
+        eq_prefix += static_cast<int>(t_eq[tx]);
+    }
+
+    int out_pos_arr[kIndexerTopKThreads] = {};
+    int out_prefix = 0;
+    for (int tx = 0; tx < kIndexerTopKThreads; ++tx) {
+        out_pos_arr[tx] = out_prefix;
+        out_prefix += static_cast<int>(t_gt[tx]) + sel_eq_arr[tx];
+    }
+    const int total_written = out_prefix;
+
+    for (int tx = 0; tx < kIndexerTopKThreads; ++tx) {
+        const int my_keep = static_cast<int>(t_gt[tx]) + sel_eq_arr[tx];
+        if (my_keep <= 0) continue;
+        const int i_start = tx * own;
+        const int i_end = std::min(i_start + own, n_items);
+        int taken_eq = 0;
+        int out_pos = out_pos_arr[tx];
+        for (int i = i_start; i < i_end; ++i) {
+            const uint32_t key = load_key(i);
+            if (key > thr || (key == thr && taken_eq < sel_eq_arr[tx])) {
+                if (key == thr) ++taken_eq;
+                out_indices[out_pos++] = map_idx(i);
+            }
+        }
+    }
+
+    if (pad_trailing_neg1) {
+        for (int i = total_written; i < topk; ++i) {
+            out_indices[i] = -1;
+        }
+    }
+    return total_written;
+}
+
+static void host_indexer_topk_rows(
+    const float* scores,
+    int64_t score_stride,
+    const uint32_t* bmax,
+    int64_t bmax_stride,
+    const int32_t* seq_lens,
+    const int32_t* row_to_batch,
+    int batch_group_div,
+    const int32_t* cu_seq_lens,
+    int num_reqs,
+    const int32_t* cu_seqlen_ks,
+    const int32_t* cu_seqlen_ke,
+    int32_t* topk_out,
+    int64_t topk_stride,
+    int m_offset,
+    int m_rows,
+    int total_m,
+    int topk,
+    int max_width,
+    int blockmax_threshold
+) {
+    int32_t sm_super_blocks[kIndexerMaxTopK];
+    for (int local_row = 0; local_row < m_rows; ++local_row) {
+        const int global_row = m_offset + local_row;
+        if (global_row >= total_m) continue;
+
+        int unused_brow = 0;
+        int ext = 0;
+        dsa_resolve_row_meta(
+            global_row,
+            seq_lens,
+            row_to_batch,
+            batch_group_div,
+            cu_seq_lens,
+            num_reqs,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            max_width,
+            unused_brow,
+            ext
+        );
+
+        const float* row_scores = scores + static_cast<int64_t>(local_row) * score_stride;
+        const uint32_t* row_bmax = bmax + static_cast<int64_t>(local_row) * bmax_stride;
+        int32_t* row_out = topk_out + static_cast<int64_t>(global_row) * topk_stride;
+
+        if (ext <= blockmax_threshold) {
+            host_cta512_exact_radix_topk_compact(
+                ext,
+                topk,
+                [&](int pos) -> uint32_t {
+                    return dsa_f32_to_ord_u32(row_scores[pos]);
+                },
+                [&](int pos) -> int32_t {
+                    return static_cast<int32_t>(pos);
+                },
+                row_out,
+                true
+            );
+        } else {
+            const int num_sb = (ext + kIndexerSuperblock - 1) / kIndexerSuperblock;
+            const int k_sb = host_cta512_exact_radix_topk_compact(
+                num_sb,
+                topk,
+                [&](int sb) -> uint32_t {
+                    return row_bmax[sb];
+                },
+                [&](int sb) -> int32_t {
+                    return static_cast<int32_t>(sb);
+                },
+                sm_super_blocks,
+                false
+            );
+
+            const int n_cand = k_sb * kIndexerSuperblock;
+            host_cta512_exact_radix_topk_compact(
+                n_cand,
+                topk,
+                [&](int cand) -> uint32_t {
+                    const int sb_id = sm_super_blocks[cand >> 5];
+                    const int pos = (sb_id << 5) + (cand & 31);
+                    return (sb_id >= 0 && pos < ext) ? dsa_f32_to_ord_u32(row_scores[pos]) : kDsaOrdNegInf;
+                },
+                [&](int cand) -> int32_t {
+                    const int sb_id = sm_super_blocks[cand >> 5];
+                    return static_cast<int32_t>((sb_id << 5) + (cand & 31));
+                },
+                row_out,
+                true
+            );
+        }
+    }
+}
+
+template <int R>
+static void host_indexer_score_kpool_simt_subbatch(
+    const uint8_t* q_fp8,
+    int64_t q_stride_row,
+    int64_t q_stride_head,
+    const float* weights,
+    int64_t w_stride_row,
+    const uint8_t* k_cache,
+    int num_pages,
+    int page_size,
+    int64_t page_stride_bytes,
+    int use_mx_scale,
+    const int32_t* block_table,
+    int bt_rows,
+    int64_t bt_stride,
+    int table_width,
+    const int32_t* seq_lens,
+    const int32_t* row_to_batch,
+    int batch_group_div,
+    const int32_t* cu_seq_lens,
+    int num_reqs,
+    const int32_t* cu_seqlen_ks,
+    const int32_t* cu_seqlen_ke,
+    float* scores_out,
+    int64_t score_stride,
+    uint32_t* bmax_out,
+    int64_t bmax_stride,
+    int m_offset,
+    int m_rows,
+    int total_m,
+    int h_q,
+    int max_width,
+    int num_k_ctas
+) {
+    const int row_blocks = (m_rows + R - 1) / R;
+    const int total_blocks = num_k_ctas * row_blocks;
+
+    for (int by = 0; by < row_blocks; ++by) {
+        for (int bx = 0; bx < num_k_ctas; ++bx) {
+            const int linear_block = by * num_k_ctas + bx;
+            if (linear_block >= total_blocks) continue;
+            const int cta = linear_block / row_blocks;
+            const int rb = linear_block % row_blocks;
+            const int local_row0 = rb * R;
+            const int global_row0 = m_offset + local_row0;
+
+            int batch_rows[R];
+            int exts[R];
+            int max_ext = 0;
+            for (int r = 0; r < R; ++r) {
+                const int grow = global_row0 + r;
+                if (local_row0 + r < m_rows && grow < total_m) {
+                    dsa_resolve_row_meta(
+                        grow, seq_lens, row_to_batch, batch_group_div,
+                        cu_seq_lens, num_reqs, cu_seqlen_ks, cu_seqlen_ke,
+                        max_width, batch_rows[r], exts[r]
+                    );
+                    if (exts[r] > max_ext) max_ext = exts[r];
+                } else {
+                    batch_rows[r] = 0;
+                    exts[r] = 0;
+                }
+            }
+
+            const int active_num_sb = (max_ext + kIndexerSuperblock - 1) / kIndexerSuperblock;
+            if (max_ext <= 0 || cta >= active_num_sb) continue;
+
+            float q_smem[R][kIndexerHeadTile][kIndexerHeadDim] = {};
+            float w_smem[R][kIndexerHeadTile] = {};
+            alignas(16) Pack16 k_smem[kIndexerSuperblock][8] = {};
+            alignas(16) uint32_t kscale_smem[kIndexerSuperblock] = {};
+
+            auto load_q_tile = [&](int h_base) {
+                for (int r = 0; r < R; ++r) {
+                    const int grow = global_row0 + r;
+                    for (int h = 0; h < kIndexerHeadTile; ++h) {
+                        const bool ok = (local_row0 + r < m_rows && grow < total_m && (h_base + h) < h_q);
+                        w_smem[r][h] = ok
+                            ? weights[static_cast<int64_t>(grow) * w_stride_row + (h_base + h)]
+                            : 0.0f;
+                        for (int d = 0; d < kIndexerHeadDim; ++d) {
+                            q_smem[r][h][d] = ok
+                                ? dsa_fp8_e4m3fn_to_f32(
+                                      q_fp8[
+                                          static_cast<int64_t>(grow) * q_stride_row
+                                          + static_cast<int64_t>(h_base + h) * q_stride_head
+                                          + d
+                                      ]
+                                  )
+                                : 0.0f;
+                        }
+                    }
+                }
+            };
+            if (h_q <= kIndexerHeadTile) load_q_tile(0);
+
+            auto stage_sb_simt = [&](int phys_page, int page_off0) {
+                if (phys_page >= 0 && phys_page < num_pages) {
+                    const uint8_t* pbase = k_cache + static_cast<int64_t>(phys_page) * page_stride_bytes;
+                    for (int kl = 0; kl < kIndexerSuperblock; ++kl) {
+                        for (int col8 = 0; col8 < 8; ++col8) {
+                            std::memcpy(
+                                &k_smem[kl][col8 ^ (kl & 7)],
+                                pbase + static_cast<int64_t>(page_off0 + kl) * kIndexerHeadDim + col8 * 16,
+                                16
+                            );
+                        }
+                        std::memcpy(
+                            &kscale_smem[kl],
+                            pbase
+                                + static_cast<int64_t>(page_size) * kIndexerHeadDim
+                                + static_cast<int64_t>(page_off0 + kl) * 4,
+                            sizeof(uint32_t)
+                        );
+                    }
+                } else {
+                    std::memset(k_smem, 0, sizeof(k_smem));
+                    std::memset(kscale_smem, 0, sizeof(kscale_smem));
+                }
+            };
+
+            for (int sb = cta; sb < active_num_sb; sb += num_k_ctas) {
+                const int p0 = sb * kIndexerSuperblock;
+                const int lpage = p0 / page_size;
+                int shared_pg = -1;
+                bool same_k = true;
+                for (int r = 0; r < R; ++r) {
+                    if (p0 < exts[r]) {
+                        const int brow = batch_rows[r];
+                        if (brow < 0 || brow >= bt_rows || lpage < 0 || lpage >= table_width) {
+                            same_k = false;
+                            break;
+                        }
+                        const int pg = block_table[static_cast<int64_t>(brow) * bt_stride + lpage];
+                        if (pg < 0 || pg >= num_pages) {
+                            same_k = false;
+                            break;
+                        }
+                        if (shared_pg == -1) shared_pg = pg;
+                        else if (pg != shared_pg) {
+                            same_k = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (same_k && shared_pg >= 0) {
+                    stage_sb_simt(shared_pg, p0 % page_size);
+                    float warp_partial[R][4][kIndexerSuperblock] = {};
+
+                    for (int h_base = 0; h_base < h_q; h_base += kIndexerHeadTile) {
+                        if (h_q > kIndexerHeadTile) load_q_tile(h_base);
+                        for (int w = 0; w < 4; ++w) {
+                            const int h0 = w * 2;
+                            const int h1 = w * 2 + 1;
+                            for (int lane = 0; lane < kIndexerSuperblock; ++lane) {
+                                float dot0[R] = {};
+                                float dot1[R] = {};
+                                for (int c8 = 0; c8 < 8; ++c8) {
+                                    const Pack16 kp = k_smem[lane][c8 ^ (lane & 7)];
+                                    float kf[16];
+                                    for (int q4 = 0; q4 < 4; ++q4) {
+                                        dsa_fp8x4_e4m3fn_to_f32x4(
+                                            kp.w[q4],
+                                            kf[q4 * 4 + 0],
+                                            kf[q4 * 4 + 1],
+                                            kf[q4 * 4 + 2],
+                                            kf[q4 * 4 + 3]
+                                        );
+                                    }
+                                    const int d0 = c8 * 16;
+                                    for (int r = 0; r < R; ++r) {
+                                        for (int u = 0; u < 16; ++u) {
+                                            dot0[r] = dsa_fmaf_rn(q_smem[r][h0][d0 + u], kf[u], dot0[r]);
+                                            dot1[r] = dsa_fmaf_rn(q_smem[r][h1][d0 + u], kf[u], dot1[r]);
+                                        }
+                                    }
+                                }
+                                for (int r = 0; r < R; ++r) {
+                                    const float ce = dsa_indexer_relu_weighted(dot0[r], w_smem[r][h0]);
+                                    const float co = dsa_indexer_relu_weighted(dot1[r], w_smem[r][h1]);
+                                    const float ps = dsa_fadd_rn(ce, co);
+                                    warp_partial[r][w][lane] =
+                                        (h_base == 0) ? ps : dsa_fadd_rn(warp_partial[r][w][lane], ps);
+                                }
+                            }
+                        }
+                    }
+
+                    for (int r = 0; r < R; ++r) {
+                        const int lrow = local_row0 + r;
+                        const int grow = global_row0 + r;
+                        if (lrow >= m_rows || grow >= total_m || p0 >= exts[r]) continue;
+                        uint32_t sb_max = kDsaOrdNegInf;
+                        for (int lane = 0; lane < kIndexerSuperblock; ++lane) {
+                            const int j = p0 + lane;
+                            float score = dsa_neg_inf();
+                            if (j < exts[r]) {
+                                const float k_scale = dsa_decode_k_scale(kscale_smem[lane], use_mx_scale);
+                                const float sum8 = dsa_indexer_tree_sum4(
+                                    warp_partial[r][0][lane],
+                                    warp_partial[r][1][lane],
+                                    warp_partial[r][2][lane],
+                                    warp_partial[r][3][lane]
+                                );
+                                score = dsa_fmul_rn(sum8, k_scale);
+                            }
+                            if (j < score_stride) {
+                                scores_out[static_cast<int64_t>(lrow) * score_stride + j] = score;
+                            }
+                            const uint32_t ord = (j < exts[r]) ? dsa_f32_to_ord_u32(score) : kDsaOrdNegInf;
+                            if (ord > sb_max) sb_max = ord;
+                        }
+                        if (sb < bmax_stride) {
+                            bmax_out[static_cast<int64_t>(lrow) * bmax_stride + sb] = sb_max;
+                        }
+                    }
+                } else {
+                    int loaded_page = -2;
+                    for (int r = 0; r < R; ++r) {
+                        const int lrow = local_row0 + r;
+                        const int grow = global_row0 + r;
+                        if (lrow >= m_rows || grow >= total_m || p0 >= exts[r]) continue;
+                        const int brow = batch_rows[r];
+                        int cur_pg = -1;
+                        if (brow >= 0 && brow < bt_rows && lpage >= 0 && lpage < table_width) {
+                            cur_pg = block_table[static_cast<int64_t>(brow) * bt_stride + lpage];
+                            if (cur_pg < 0 || cur_pg >= num_pages) cur_pg = -1;
+                        }
+                        if (cur_pg != loaded_page) {
+                            stage_sb_simt(cur_pg, p0 % page_size);
+                            loaded_page = (cur_pg >= 0) ? cur_pg : -2;
+                        }
+
+                        float warp_partial[4][kIndexerSuperblock] = {};
+                        for (int h_base = 0; h_base < h_q; h_base += kIndexerHeadTile) {
+                            if (h_q > kIndexerHeadTile) load_q_tile(h_base);
+                            for (int w = 0; w < 4; ++w) {
+                                const int h0 = w * 2;
+                                const int h1 = w * 2 + 1;
+                                for (int lane = 0; lane < kIndexerSuperblock; ++lane) {
+                                    float dot0 = 0.0f;
+                                    float dot1 = 0.0f;
+                                    if (cur_pg >= 0) {
+                                        for (int c8 = 0; c8 < 8; ++c8) {
+                                            const Pack16 kp = k_smem[lane][c8 ^ (lane & 7)];
+                                            const int d0 = c8 * 16;
+                                            for (int q4 = 0; q4 < 4; ++q4) {
+                                                float kf0, kf1, kf2, kf3;
+                                                dsa_fp8x4_e4m3fn_to_f32x4(kp.w[q4], kf0, kf1, kf2, kf3);
+                                                const int du = d0 + q4 * 4;
+                                                dot0 = dsa_fmaf_rn(q_smem[r][h0][du + 0], kf0, dot0);
+                                                dot1 = dsa_fmaf_rn(q_smem[r][h1][du + 0], kf0, dot1);
+                                                dot0 = dsa_fmaf_rn(q_smem[r][h0][du + 1], kf1, dot0);
+                                                dot1 = dsa_fmaf_rn(q_smem[r][h1][du + 1], kf1, dot1);
+                                                dot0 = dsa_fmaf_rn(q_smem[r][h0][du + 2], kf2, dot0);
+                                                dot1 = dsa_fmaf_rn(q_smem[r][h1][du + 2], kf2, dot1);
+                                                dot0 = dsa_fmaf_rn(q_smem[r][h0][du + 3], kf3, dot0);
+                                                dot1 = dsa_fmaf_rn(q_smem[r][h1][du + 3], kf3, dot1);
+                                            }
+                                        }
+                                    }
+                                    const float ce = dsa_indexer_relu_weighted(dot0, w_smem[r][h0]);
+                                    const float co = dsa_indexer_relu_weighted(dot1, w_smem[r][h1]);
+                                    const float ps = dsa_fadd_rn(ce, co);
+                                    warp_partial[w][lane] =
+                                        (h_base == 0) ? ps : dsa_fadd_rn(warp_partial[w][lane], ps);
+                                }
+                            }
+                        }
+
+                        uint32_t sb_max = kDsaOrdNegInf;
+                        for (int lane = 0; lane < kIndexerSuperblock; ++lane) {
+                            const int j = p0 + lane;
+                            float score = dsa_neg_inf();
+                            if (j < exts[r] && cur_pg >= 0) {
+                                const float k_scale = dsa_decode_k_scale(kscale_smem[lane], use_mx_scale);
+                                const float sum8 = dsa_indexer_tree_sum4(
+                                    warp_partial[0][lane],
+                                    warp_partial[1][lane],
+                                    warp_partial[2][lane],
+                                    warp_partial[3][lane]
+                                );
+                                score = dsa_fmul_rn(sum8, k_scale);
+                            }
+                            if (j < score_stride) {
+                                scores_out[static_cast<int64_t>(lrow) * score_stride + j] = score;
+                            }
+                            const uint32_t ord = (j < exts[r] && cur_pg >= 0)
+                                ? dsa_f32_to_ord_u32(score)
+                                : kDsaOrdNegInf;
+                            if (ord > sb_max) sb_max = ord;
+                        }
+                        if (sb < bmax_stride) {
+                            bmax_out[static_cast<int64_t>(lrow) * bmax_stride + sb] = sb_max;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct HostIndexerMicroStep {
+    int sb;
+    int pg;
+    uint8_t row_mask;
+    uint8_t is_last_for_sb;
+};
+
+template <int R>
+static void host_indexer_score_kpool_tma_subbatch(
+    const uint8_t* q_fp8,
+    int64_t q_stride_row,
+    int64_t q_stride_head,
+    const float* weights,
+    int64_t w_stride_row,
+    const uint8_t* k_cache,
+    int num_pages,
+    int page_size,
+    int64_t page_stride_bytes,
+    int use_mx_scale,
+    const int32_t* block_table,
+    int bt_rows,
+    int64_t bt_stride,
+    int table_width,
+    const int32_t* seq_lens,
+    const int32_t* row_to_batch,
+    int batch_group_div,
+    const int32_t* cu_seq_lens,
+    int num_reqs,
+    const int32_t* cu_seqlen_ks,
+    const int32_t* cu_seqlen_ke,
+    float* scores_out,
+    int64_t score_stride,
+    uint32_t* bmax_out,
+    int64_t bmax_stride,
+    int m_offset,
+    int m_rows,
+    int total_m,
+    int h_q,
+    int max_width,
+    int blockmax_threshold,
+    int num_k_ctas,
+    int64_t& io_tma_bytes,
+    int64_t& io_tma_microsteps,
+    int64_t& io_stream_cs_stores
+) {
+    const int row_blocks = (m_rows + R - 1) / R;
+    const int total_blocks = num_k_ctas * row_blocks;
+    constexpr uint32_t kSbTmaBytes = static_cast<uint32_t>(
+        kIndexerSuperblock * kIndexerHeadDim + kIndexerSuperblock * sizeof(uint32_t)
+    );
+
+    for (int by = 0; by < row_blocks; ++by) {
+        for (int bx = 0; bx < num_k_ctas; ++bx) {
+            const int linear_block = by * num_k_ctas + bx;
+            if (linear_block >= total_blocks) continue;
+            const int cta = linear_block / row_blocks;
+            const int rb = linear_block % row_blocks;
+            const int local_row0 = rb * R;
+            const int global_row0 = m_offset + local_row0;
+
+            int batch_rows[R];
+            int exts[R];
+            int max_ext = 0;
+            for (int r = 0; r < R; ++r) {
+                const int grow = global_row0 + r;
+                if (local_row0 + r < m_rows && grow < total_m) {
+                    dsa_resolve_row_meta(
+                        grow, seq_lens, row_to_batch, batch_group_div,
+                        cu_seq_lens, num_reqs, cu_seqlen_ks, cu_seqlen_ke,
+                        max_width, batch_rows[r], exts[r]
+                    );
+                    if (exts[r] > max_ext) max_ext = exts[r];
+                } else {
+                    batch_rows[r] = 0;
+                    exts[r] = 0;
+                }
+            }
+
+            const int active_num_sb = (max_ext + kIndexerSuperblock - 1) / kIndexerSuperblock;
+            if (max_ext <= 0 || cta >= active_num_sb) continue;
+
+            alignas(16) IndexerTmaSmem<R> sm{};
+            const bool use_stream_store = (max_ext > blockmax_threshold);
+            const int n_sb_steps = (active_num_sb - 1 - cta) / num_k_ctas + 1;
+
+            auto load_q_tile = [&](int h_base) {
+                for (int r = 0; r < R; ++r) {
+                    const int grow = global_row0 + r;
+                    for (int h = 0; h < kIndexerHeadTile; ++h) {
+                        const bool ok = (local_row0 + r < m_rows && grow < total_m && (h_base + h) < h_q);
+                        sm.w_smem[r][h] = ok
+                            ? weights[static_cast<int64_t>(grow) * w_stride_row + (h_base + h)]
+                            : 0.0f;
+                        for (int d = 0; d < kIndexerHeadDim; ++d) {
+                            sm.q_smem[r][h][d] = ok
+                                ? dsa_fp8_e4m3fn_to_f32(
+                                      q_fp8[
+                                          static_cast<int64_t>(grow) * q_stride_row
+                                          + static_cast<int64_t>(h_base + h) * q_stride_head
+                                          + d
+                                      ]
+                                  )
+                                : 0.0f;
+                        }
+                    }
+                }
+            };
+            if (h_q <= kIndexerHeadTile) load_q_tile(0);
+
+            spark_nemochonk_tma::mbarrier_init_u64(&sm.mbar_full[0], 1u);
+            spark_nemochonk_tma::mbarrier_init_u64(&sm.mbar_full[1], 1u);
+            spark_nemochonk_tma::mbarrier_init_u64(&sm.mbar_empty[0], 1u);
+            spark_nemochonk_tma::mbarrier_init_u64(&sm.mbar_empty[1], 1u);
+
+            // Build the exact micro-step schedule of Producer Warp 4 (`tid in [128, 159]`):
+            std::vector<HostIndexerMicroStep> uqueue;
+            uqueue.reserve(static_cast<size_t>(n_sb_steps) * R);
+
+            for (int sb_idx = 0; sb_idx < n_sb_steps; ++sb_idx) {
+                const int sb = cta + sb_idx * num_k_ctas;
+                const int p0 = sb * kIndexerSuperblock;
+                const int lpage = p0 / page_size;
+
+                int group_pg[R];
+                uint8_t group_mask[R];
+                int num_groups = 0;
+                for (int g = 0; g < R; ++g) {
+                    group_pg[g] = -1;
+                    group_mask[g] = 0u;
+                }
+
+                for (int r = 0; r < R; ++r) {
+                    const int lrow = local_row0 + r;
+                    const int grow = global_row0 + r;
+                    if (lrow < m_rows && grow < total_m && p0 < exts[r]) {
+                        const int brow = batch_rows[r];
+                        int pg = -1;
+                        if (brow >= 0 && brow < bt_rows && lpage >= 0 && lpage < table_width) {
+                            const int cand = block_table[static_cast<int64_t>(brow) * bt_stride + lpage];
+                            if (cand >= 0 && cand < num_pages) {
+                                pg = cand;
+                            }
+                        }
+                        if (pg >= 0) {
+                            int matched = -1;
+                            for (int g = 0; g < num_groups; ++g) {
+                                if (group_pg[g] == pg) {
+                                    matched = g;
+                                    break;
+                                }
+                            }
+                            if (matched >= 0) {
+                                group_mask[matched] = static_cast<uint8_t>(group_mask[matched] | (1u << r));
+                            } else {
+                                group_pg[num_groups] = pg;
+                                group_mask[num_groups] = static_cast<uint8_t>(1u << r);
+                                ++num_groups;
+                            }
+                        } else {
+                            // Unmapped / masked `pg < 0` row: 0 TMA bytes, write `-INFINITY` / `kDsaOrdNegInf` directly!
+                            for (int io_lane = 0; io_lane < kIndexerSuperblock; ++io_lane) {
+                                const int j = p0 + io_lane;
+                                if (j < score_stride) {
+                                    dsa_store_indexer_score(
+                                        scores_out + static_cast<int64_t>(lrow) * score_stride + j,
+                                        dsa_neg_inf(),
+                                        use_stream_store
+                                    );
+                                    if (use_stream_store) ++io_stream_cs_stores;
+                                }
+                            }
+                            if (sb < bmax_stride) {
+                                bmax_out[static_cast<int64_t>(lrow) * bmax_stride + sb] = kDsaOrdNegInf;
+                            }
+                        }
+                    }
+                }
+
+                if (num_groups > 0) {
+                    for (int g = 0; g < num_groups; ++g) {
+                        uqueue.push_back(HostIndexerMicroStep{
+                            sb,
+                            group_pg[g],
+                            group_mask[g],
+                            static_cast<uint8_t>((g + 1 == num_groups) ? 1u : 0u),
+                        });
+                    }
+                } else {
+                    uqueue.push_back(HostIndexerMicroStep{sb, -1, 0u, 1u});
+                }
+            }
+
+            const int total_usteps = static_cast<int>(uqueue.size());
+            auto producer_issue_ustep = [&](int ustep) {
+                const int buf = ustep & 1;
+                if (ustep >= 2) {
+                    const uint32_t empty_parity = static_cast<uint32_t>(((ustep - 2) >> 1) & 1);
+                    spark_nemochonk_tma::mbarrier_wait_parity(&sm.mbar_empty[buf], empty_parity);
+                }
+                const HostIndexerMicroStep& ms = uqueue[static_cast<size_t>(ustep)];
+                if (ms.row_mask != 0u && ms.pg >= 0) {
+                    const int page_off0 = (ms.sb * kIndexerSuperblock) % page_size;
+                    spark_nemochonk_tma::mbarrier_expect_tx_only(&sm.mbar_full[buf], kSbTmaBytes);
+                    const uint8_t* page_base = k_cache + static_cast<int64_t>(ms.pg) * page_stride_bytes;
+                    for (int io_lane = 0; io_lane < kIndexerSuperblock; ++io_lane) {
+                        spark_nemochonk_tma::cp_async_bulk_g2s_evict_first(
+                            &sm.k_smem[buf][io_lane][0],
+                            page_base + static_cast<int64_t>(page_off0 + io_lane) * kIndexerHeadDim,
+                            static_cast<uint32_t>(kIndexerHeadDim),
+                            &sm.mbar_full[buf]
+                        );
+                    }
+                    spark_nemochonk_tma::cp_async_bulk_g2s_evict_first(
+                        &sm.kscale_smem[buf][0],
+                        page_base
+                            + static_cast<int64_t>(page_size) * kIndexerHeadDim
+                            + static_cast<int64_t>(page_off0) * 4,
+                        static_cast<uint32_t>(kIndexerSuperblock * sizeof(uint32_t)),
+                        &sm.mbar_full[buf]
+                    );
+                    io_tma_bytes += static_cast<int64_t>(kSbTmaBytes);
+                    ++io_tma_microsteps;
+                }
+                sm.stage_sb[buf] = ms.sb;
+                sm.stage_row_mask[buf] = ms.row_mask;
+                sm.stage_is_last_for_sb[buf] = ms.is_last_for_sb;
+                spark_nemochonk_tma::tma_fence_acq_rel_cta();
+                spark_nemochonk_tma::mbarrier_arrive_u64(&sm.mbar_full[buf]);
+            };
+
+            // Prime double-buffered stages 0 and 1 ahead of Consumer Math Warps 0..3:
+            if (total_usteps > 0) producer_issue_ustep(0);
+            if (total_usteps > 1) producer_issue_ustep(1);
+
+            int sb_done = 0;
+            for (int ustep = 0; ustep < total_usteps; ++ustep) {
+                const int buf = ustep & 1;
+                const uint32_t full_parity = static_cast<uint32_t>((ustep >> 1) & 1);
+                spark_nemochonk_tma::mbarrier_wait_parity(&sm.mbar_full[buf], full_parity);
+
+                const int sb = sm.stage_sb[buf];
+                const uint32_t row_mask = sm.stage_row_mask[buf];
+                const uint8_t is_last_sb = sm.stage_is_last_for_sb[buf];
+
+                if (row_mask != 0u) {
+                    const int p0 = sb * kIndexerSuperblock;
+                    const bool is_single_row = ((row_mask & (row_mask - 1u)) == 0u);
+
+                    if (is_single_row) {
+                        const int r0 = __builtin_ffs(static_cast<int>(row_mask)) - 1;
+                        for (int h_base = 0; h_base < h_q; h_base += kIndexerHeadTile) {
+                            if (h_q > kIndexerHeadTile) load_q_tile(h_base);
+                            for (int warp = 0; warp < 4; ++warp) {
+                                const int h0 = warp * 2;
+                                const int h1 = warp * 2 + 1;
+                                for (int lane = 0; lane < kIndexerSuperblock; ++lane) {
+                                    float dot0 = 0.0f;
+                                    float dot1 = 0.0f;
+                                    for (int c8 = 0; c8 < 8; ++c8) {
+                                        const Pack16 kp = sm.k_smem[buf][lane][c8];
+                                        const int d0 = c8 * 16;
+                                        for (int q4 = 0; q4 < 4; ++q4) {
+                                            float kf0, kf1, kf2, kf3;
+                                            dsa_fp8x4_e4m3fn_to_f32x4(kp.w[q4], kf0, kf1, kf2, kf3);
+                                            const int du = d0 + q4 * 4;
+                                            dot0 = dsa_fmaf_rn(sm.q_smem[r0][h0][du + 0], kf0, dot0);
+                                            dot1 = dsa_fmaf_rn(sm.q_smem[r0][h1][du + 0], kf0, dot1);
+                                            dot0 = dsa_fmaf_rn(sm.q_smem[r0][h0][du + 1], kf1, dot0);
+                                            dot1 = dsa_fmaf_rn(sm.q_smem[r0][h1][du + 1], kf1, dot1);
+                                            dot0 = dsa_fmaf_rn(sm.q_smem[r0][h0][du + 2], kf2, dot0);
+                                            dot1 = dsa_fmaf_rn(sm.q_smem[r0][h1][du + 2], kf2, dot1);
+                                            dot0 = dsa_fmaf_rn(sm.q_smem[r0][h0][du + 3], kf3, dot0);
+                                            dot1 = dsa_fmaf_rn(sm.q_smem[r0][h1][du + 3], kf3, dot1);
+                                        }
+                                    }
+                                    const float ce = dsa_indexer_relu_weighted(dot0, sm.w_smem[r0][h0]);
+                                    const float co = dsa_indexer_relu_weighted(dot1, sm.w_smem[r0][h1]);
+                                    const float ps = dsa_fadd_rn(ce, co);
+                                    sm.warp_partial_smem[r0][warp][lane] =
+                                        (h_base == 0) ? ps : dsa_fadd_rn(sm.warp_partial_smem[r0][warp][lane], ps);
+                                }
+                            }
+                        }
+
+                        const int lrow = local_row0 + r0;
+                        uint32_t sb_max = kDsaOrdNegInf;
+                        for (int lane = 0; lane < kIndexerSuperblock; ++lane) {
+                            const int j = p0 + lane;
+                            float score = dsa_neg_inf();
+                            if (j < exts[r0]) {
+                                const float k_scale = dsa_decode_k_scale(sm.kscale_smem[buf][lane], use_mx_scale);
+                                const float sum8 = dsa_indexer_tree_sum4(
+                                    sm.warp_partial_smem[r0][0][lane],
+                                    sm.warp_partial_smem[r0][1][lane],
+                                    sm.warp_partial_smem[r0][2][lane],
+                                    sm.warp_partial_smem[r0][3][lane]
+                                );
+                                score = dsa_fmul_rn(sum8, k_scale);
+                            }
+                            if (j < score_stride) {
+                                dsa_store_indexer_score(
+                                    scores_out + static_cast<int64_t>(lrow) * score_stride + j,
+                                    score,
+                                    use_stream_store
+                                );
+                                if (use_stream_store) ++io_stream_cs_stores;
+                            }
+                            const uint32_t ord = (j < exts[r0]) ? dsa_f32_to_ord_u32(score) : kDsaOrdNegInf;
+                            if (ord > sb_max) sb_max = ord;
+                        }
+                        if (sb < bmax_stride) {
+                            bmax_out[static_cast<int64_t>(lrow) * bmax_stride + sb] = sb_max;
+                        }
+                    } else if constexpr (R > 1) {
+                        for (int h_base = 0; h_base < h_q; h_base += kIndexerHeadTile) {
+                            if (h_q > kIndexerHeadTile) load_q_tile(h_base);
+                            for (int warp = 0; warp < 4; ++warp) {
+                                const int h0 = warp * 2;
+                                const int h1 = warp * 2 + 1;
+                                for (int lane = 0; lane < kIndexerSuperblock; ++lane) {
+                                    float dot0[R] = {};
+                                    float dot1[R] = {};
+                                    for (int c8 = 0; c8 < 8; ++c8) {
+                                        const Pack16 kp = sm.k_smem[buf][lane][c8];
+                                        float kf[16];
+                                        for (int q4 = 0; q4 < 4; ++q4) {
+                                            dsa_fp8x4_e4m3fn_to_f32x4(
+                                                kp.w[q4],
+                                                kf[q4 * 4 + 0],
+                                                kf[q4 * 4 + 1],
+                                                kf[q4 * 4 + 2],
+                                                kf[q4 * 4 + 3]
+                                            );
+                                        }
+                                        const int d0 = c8 * 16;
+                                        for (int r = 0; r < R; ++r) {
+                                            if ((row_mask & (1u << r)) != 0u) {
+                                                for (int u = 0; u < 16; ++u) {
+                                                    dot0[r] = dsa_fmaf_rn(sm.q_smem[r][h0][d0 + u], kf[u], dot0[r]);
+                                                    dot1[r] = dsa_fmaf_rn(sm.q_smem[r][h1][d0 + u], kf[u], dot1[r]);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for (int r = 0; r < R; ++r) {
+                                        if ((row_mask & (1u << r)) != 0u) {
+                                            const float ce = dsa_indexer_relu_weighted(dot0[r], sm.w_smem[r][h0]);
+                                            const float co = dsa_indexer_relu_weighted(dot1[r], sm.w_smem[r][h1]);
+                                            const float ps = dsa_fadd_rn(ce, co);
+                                            sm.warp_partial_smem[r][warp][lane] = (h_base == 0)
+                                                ? ps
+                                                : dsa_fadd_rn(sm.warp_partial_smem[r][warp][lane], ps);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        for (int r = 0; r < R; ++r) {
+                            if ((row_mask & (1u << r)) != 0u) {
+                                const int lrow = local_row0 + r;
+                                uint32_t sb_max = kDsaOrdNegInf;
+                                for (int lane = 0; lane < kIndexerSuperblock; ++lane) {
+                                    const int j = p0 + lane;
+                                    float score = dsa_neg_inf();
+                                    if (j < exts[r]) {
+                                        const float k_scale = dsa_decode_k_scale(sm.kscale_smem[buf][lane], use_mx_scale);
+                                        const float sum8 = dsa_indexer_tree_sum4(
+                                            sm.warp_partial_smem[r][0][lane],
+                                            sm.warp_partial_smem[r][1][lane],
+                                            sm.warp_partial_smem[r][2][lane],
+                                            sm.warp_partial_smem[r][3][lane]
+                                        );
+                                        score = dsa_fmul_rn(sum8, k_scale);
+                                    }
+                                    if (j < score_stride) {
+                                        dsa_store_indexer_score(
+                                            scores_out + static_cast<int64_t>(lrow) * score_stride + j,
+                                            score,
+                                            use_stream_store
+                                        );
+                                        if (use_stream_store) ++io_stream_cs_stores;
+                                    }
+                                    const uint32_t ord = (j < exts[r]) ? dsa_f32_to_ord_u32(score) : kDsaOrdNegInf;
+                                    if (ord > sb_max) sb_max = ord;
+                                }
+                                if (sb < bmax_stride) {
+                                    bmax_out[static_cast<int64_t>(lrow) * bmax_stride + sb] = sb_max;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                spark_nemochonk_tma::tma_fence_view_async_shared();
+                spark_nemochonk_tma::math_warps_sync_128();
+                spark_nemochonk_tma::mbarrier_arrive_u64(&sm.mbar_empty[buf]);
+
+                if (ustep + 2 < total_usteps) {
+                    producer_issue_ustep(ustep + 2);
+                }
+                if (is_last_sb != 0u) {
+                    ++sb_done;
+                }
+            }
+            assert(sb_done == n_sb_steps);
+        }
+    }
+}
+
+static void host_indexer_v4(
+    const uint8_t* q_fp8,
+    int64_t q_stride_row,
+    int64_t q_stride_head,
+    const float* weights,
+    int64_t w_stride_row,
+    const uint8_t* k_cache,
+    int num_pages,
+    int page_size,
+    int64_t page_stride_bytes,
+    int use_mx_scale,
+    const int32_t* block_table,
+    int bt_rows,
+    int64_t bt_stride,
+    int table_width,
+    const int32_t* seq_lens,
+    const int32_t* row_to_batch,
+    int batch_group_div,
+    const int32_t* cu_seq_lens,
+    int num_reqs,
+    const int32_t* cu_seqlen_ks,
+    const int32_t* cu_seqlen_ke,
+    int32_t* topk_out,
+    int64_t topk_stride,
+    float* scores_buf,
+    int64_t score_stride,
+    uint32_t* bmax_buf,
+    int64_t bmax_stride,
+    int total_m,
+    int max_tile_m,
+    int num_sb,
+    int h_q,
+    int topk,
+    int eff_width,
+    int rg,
+    int eff_bm_thr,
+    bool use_tma
+) {
+    const int target_total_ctas = (eff_width > 262144) ? 288 : 144;
+    int64_t tma_bytes = 0;
+    int64_t tma_microsteps = 0;
+    int64_t stream_cs_stores = 0;
+
+    for (int m0 = 0; m0 < total_m; m0 += max_tile_m) {
+        const int cur_m = std::min(max_tile_m, total_m - m0);
+        const int row_blocks = (cur_m + rg - 1) / rg;
+        int num_k_ctas = std::max(1, target_total_ctas / std::max(1, row_blocks));
+        if (num_k_ctas > num_sb) num_k_ctas = num_sb;
+
+        if (use_tma) {
+            if (rg == 1) {
+                host_indexer_score_kpool_tma_subbatch<1>(
+                    q_fp8, q_stride_row, q_stride_head, weights, w_stride_row,
+                    k_cache, num_pages, page_size, page_stride_bytes, use_mx_scale,
+                    block_table, bt_rows, bt_stride, table_width,
+                    seq_lens, row_to_batch, batch_group_div,
+                    cu_seq_lens, num_reqs, cu_seqlen_ks, cu_seqlen_ke,
+                    scores_buf, score_stride, bmax_buf, bmax_stride,
+                    m0, cur_m, total_m, h_q, eff_width, eff_bm_thr, num_k_ctas,
+                    tma_bytes, tma_microsteps, stream_cs_stores
+                );
+            } else if (rg == 3) {
+                host_indexer_score_kpool_tma_subbatch<3>(
+                    q_fp8, q_stride_row, q_stride_head, weights, w_stride_row,
+                    k_cache, num_pages, page_size, page_stride_bytes, use_mx_scale,
+                    block_table, bt_rows, bt_stride, table_width,
+                    seq_lens, row_to_batch, batch_group_div,
+                    cu_seq_lens, num_reqs, cu_seqlen_ks, cu_seqlen_ke,
+                    scores_buf, score_stride, bmax_buf, bmax_stride,
+                    m0, cur_m, total_m, h_q, eff_width, eff_bm_thr, num_k_ctas,
+                    tma_bytes, tma_microsteps, stream_cs_stores
+                );
+            } else {
+                host_indexer_score_kpool_tma_subbatch<4>(
+                    q_fp8, q_stride_row, q_stride_head, weights, w_stride_row,
+                    k_cache, num_pages, page_size, page_stride_bytes, use_mx_scale,
+                    block_table, bt_rows, bt_stride, table_width,
+                    seq_lens, row_to_batch, batch_group_div,
+                    cu_seq_lens, num_reqs, cu_seqlen_ks, cu_seqlen_ke,
+                    scores_buf, score_stride, bmax_buf, bmax_stride,
+                    m0, cur_m, total_m, h_q, eff_width, eff_bm_thr, num_k_ctas,
+                    tma_bytes, tma_microsteps, stream_cs_stores
+                );
+            }
+        } else {
+            if (rg == 1) {
+                host_indexer_score_kpool_simt_subbatch<1>(
+                    q_fp8, q_stride_row, q_stride_head, weights, w_stride_row,
+                    k_cache, num_pages, page_size, page_stride_bytes, use_mx_scale,
+                    block_table, bt_rows, bt_stride, table_width,
+                    seq_lens, row_to_batch, batch_group_div,
+                    cu_seq_lens, num_reqs, cu_seqlen_ks, cu_seqlen_ke,
+                    scores_buf, score_stride, bmax_buf, bmax_stride,
+                    m0, cur_m, total_m, h_q, eff_width, num_k_ctas
+                );
+            } else if (rg == 3) {
+                host_indexer_score_kpool_simt_subbatch<3>(
+                    q_fp8, q_stride_row, q_stride_head, weights, w_stride_row,
+                    k_cache, num_pages, page_size, page_stride_bytes, use_mx_scale,
+                    block_table, bt_rows, bt_stride, table_width,
+                    seq_lens, row_to_batch, batch_group_div,
+                    cu_seq_lens, num_reqs, cu_seqlen_ks, cu_seqlen_ke,
+                    scores_buf, score_stride, bmax_buf, bmax_stride,
+                    m0, cur_m, total_m, h_q, eff_width, num_k_ctas
+                );
+            } else {
+                host_indexer_score_kpool_simt_subbatch<4>(
+                    q_fp8, q_stride_row, q_stride_head, weights, w_stride_row,
+                    k_cache, num_pages, page_size, page_stride_bytes, use_mx_scale,
+                    block_table, bt_rows, bt_stride, table_width,
+                    seq_lens, row_to_batch, batch_group_div,
+                    cu_seq_lens, num_reqs, cu_seqlen_ks, cu_seqlen_ke,
+                    scores_buf, score_stride, bmax_buf, bmax_stride,
+                    m0, cur_m, total_m, h_q, eff_width, num_k_ctas
+                );
+            }
+        }
+
+        host_indexer_topk_rows(
+            scores_buf, score_stride, bmax_buf, bmax_stride,
+            seq_lens, row_to_batch, batch_group_div,
+            cu_seq_lens, num_reqs, cu_seqlen_ks, cu_seqlen_ke,
+            topk_out, topk_stride,
+            m0, cur_m, total_m, topk, eff_width, eff_bm_thr
+        );
+    }
+
+    g_last_indexer_tma_bytes.store(tma_bytes, std::memory_order_relaxed);
+    g_last_indexer_tma_microsteps.store(tma_microsteps, std::memory_order_relaxed);
+    g_last_indexer_stream_cs_stores.store(stream_cs_stores, std::memory_order_relaxed);
+}
+
 #endif  // !__CUDACC__ || SM121_CLANG_HOST_SIM
 
 }  // namespace
 
 // ============================================================================
-// Extern "C" ABI for `/opt/spark-nemochonk/libsm121_dsa_indexer.so` (`ABI v3`)
+// Extern "C" ABI for `/opt/spark-nemochonk/libsm121_dsa_indexer.so` (`ABI v4`)
 // ============================================================================
 
 extern "C" int sm121_dsa_abi_version() {
@@ -4038,11 +5683,31 @@ extern "C" int sm121_dsa_abi_version() {
 }
 
 extern "C" int sdsa_abi_version() {
-    return 3;
+    return 4;
+}
+
+extern "C" int sdsa_has_sm121_tma() {
+    return sdsa_compiled_with_sm121_tma();
 }
 
 extern "C" int sm121_sparse_mqa_last_used_tma() {
     return g_last_sparse_mqa_used_tma.load(std::memory_order_relaxed);
+}
+
+extern "C" int sm121_indexer_last_used_tma() {
+    return g_last_indexer_used_tma.load(std::memory_order_relaxed);
+}
+
+extern "C" int64_t sm121_indexer_last_tma_bytes() {
+    return g_last_indexer_tma_bytes.load(std::memory_order_relaxed);
+}
+
+extern "C" int64_t sm121_indexer_last_tma_microsteps() {
+    return g_last_indexer_tma_microsteps.load(std::memory_order_relaxed);
+}
+
+extern "C" int64_t sm121_indexer_last_stream_cs_stores() {
+    return g_last_indexer_stream_cs_stores.load(std::memory_order_relaxed);
 }
 
 // Compute scratch byte requirement for `m_tile_rows` rows at `max_width`:
@@ -4057,9 +5722,11 @@ extern "C" size_t sm121_indexer_scratch_bytes(int m_tile_rows, int max_width) {
     return scores_bytes + bmax_bytes;
 }
 
-// Launch AoT SM121 Multi-Row `KPool` Scorer (`row_group in {0=auto, 1, 3, 4}`) +
-// Two-Stage `BlockMax-32` Top-`K` Selector with automatic row-tiling inside `scratch_bytes`:
-extern "C" int sm121_indexer_launch(
+// Launch AoT SM121a Multi-Row `KPool` Scorer (`4 + 1` Warp-Specialized `160`-thread 1D TMA
+// `L2::evict_first` with instant fallback to `128`-thread `sm121_indexer_score_kpool_kernel`, ABI v4) +
+// Two-Stage `BlockMax-32` Top-`K` Selector with automatic row-tiling inside `scratch_bytes`.
+// `enable_tma`: `< 0 = env default`, `0 = force 128-thread SIMT`, `> 0 = request 160-thread TMA`.
+extern "C" int sm121_indexer_v4_launch(
     const void* q_fp8,
     int64_t q_stride_row,
     int64_t q_stride_head,
@@ -4091,6 +5758,7 @@ extern "C" int sm121_indexer_launch(
     int max_width,
     int row_group,
     int blockmax_threshold,
+    int enable_tma,
     void* stream_ptr
 ) {
     if (total_m <= 0) return 0;
@@ -4143,12 +5811,24 @@ extern "C" int sm121_indexer_launch(
         return -4;
     }
 
-#if defined(__CUDACC__) && !defined(SM121_CLANG_HOST_SIM)
-    ensure_indexer_smem_carveout();
+    const int eff_bm_thr = (blockmax_threshold > 0) ? blockmax_threshold : kIndexerBlockMaxThreshold;
+    const bool aligned_16b = ((reinterpret_cast<uintptr_t>(k_cache) & 15u) == 0u)
+        && (page_stride_bytes > 0)
+        && ((static_cast<uint64_t>(page_stride_bytes) & 15ull) == 0ull)
+        && ((page_size % kIndexerSuperblock) == 0);
+    const bool tma_requested = (enable_tma > 0) || (
+        enable_tma < 0
+        && dsa_env_flag_enabled("VLLM_NEMOCHONK_SM121_TMA_INDEXER", true)
+        && dsa_env_flag_enabled("VLLM_NEMOCHONK_SM121_TMA", true)
+    );
+    const bool use_tma = (sdsa_compiled_with_sm121_tma() != 0) && aligned_16b && tma_requested;
+    g_last_indexer_used_tma.store(use_tma ? 1 : 0, std::memory_order_relaxed);
     float* scores_buf = reinterpret_cast<float*>(scratch);
     uint32_t* bmax_buf = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(scratch) + scores_bytes);
+
+#if defined(__CUDACC__) && !defined(SM121_CLANG_HOST_SIM)
+    ensure_indexer_smem_carveout();
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    const int eff_bm_thr = (blockmax_threshold > 0) ? blockmax_threshold : kIndexerBlockMaxThreshold;
 
     // 48-SM GB10 wave-aligned CTA target (`144` = 3 waves of 48 for `<= 256K`, `288` = 6 waves of 48 for `> 256K`):
     const int target_total_ctas = (eff_width > 262144) ? 288 : 144;
@@ -4160,7 +5840,111 @@ extern "C" int sm121_indexer_launch(
         if (num_k_ctas > num_sb) num_k_ctas = num_sb;
 
         const dim3 score_grid(static_cast<unsigned int>(num_k_ctas), static_cast<unsigned int>(row_blocks), 1u);
-        if (rg == 1) {
+        if (use_tma) {
+            if (rg == 1) {
+                sm121_indexer_score_kpool_tma_kernel<1><<<score_grid, kIndexerTmaThreads, 0, stream>>>(
+                    reinterpret_cast<const uint8_t*>(q_fp8),
+                    q_stride_row,
+                    q_stride_head,
+                    reinterpret_cast<const float*>(weights),
+                    w_stride_row,
+                    reinterpret_cast<const uint8_t*>(k_cache),
+                    num_pages,
+                    page_size,
+                    page_stride_bytes,
+                    use_mx_scale,
+                    reinterpret_cast<const int32_t*>(block_table),
+                    bt_rows,
+                    bt_stride,
+                    table_width,
+                    reinterpret_cast<const int32_t*>(seq_lens),
+                    reinterpret_cast<const int32_t*>(row_to_batch),
+                    batch_group_div,
+                    reinterpret_cast<const int32_t*>(cu_seq_lens),
+                    num_reqs,
+                    reinterpret_cast<const int32_t*>(cu_seqlen_ks),
+                    reinterpret_cast<const int32_t*>(cu_seqlen_ke),
+                    scores_buf,
+                    score_stride,
+                    bmax_buf,
+                    bmax_stride,
+                    m0,
+                    cur_m,
+                    total_m,
+                    h_q,
+                    eff_width,
+                    eff_bm_thr
+                );
+            } else if (rg == 3) {
+                sm121_indexer_score_kpool_tma_kernel<3><<<score_grid, kIndexerTmaThreads, 0, stream>>>(
+                    reinterpret_cast<const uint8_t*>(q_fp8),
+                    q_stride_row,
+                    q_stride_head,
+                    reinterpret_cast<const float*>(weights),
+                    w_stride_row,
+                    reinterpret_cast<const uint8_t*>(k_cache),
+                    num_pages,
+                    page_size,
+                    page_stride_bytes,
+                    use_mx_scale,
+                    reinterpret_cast<const int32_t*>(block_table),
+                    bt_rows,
+                    bt_stride,
+                    table_width,
+                    reinterpret_cast<const int32_t*>(seq_lens),
+                    reinterpret_cast<const int32_t*>(row_to_batch),
+                    batch_group_div,
+                    reinterpret_cast<const int32_t*>(cu_seq_lens),
+                    num_reqs,
+                    reinterpret_cast<const int32_t*>(cu_seqlen_ks),
+                    reinterpret_cast<const int32_t*>(cu_seqlen_ke),
+                    scores_buf,
+                    score_stride,
+                    bmax_buf,
+                    bmax_stride,
+                    m0,
+                    cur_m,
+                    total_m,
+                    h_q,
+                    eff_width,
+                    eff_bm_thr
+                );
+            } else {
+                sm121_indexer_score_kpool_tma_kernel<4><<<score_grid, kIndexerTmaThreads, 0, stream>>>(
+                    reinterpret_cast<const uint8_t*>(q_fp8),
+                    q_stride_row,
+                    q_stride_head,
+                    reinterpret_cast<const float*>(weights),
+                    w_stride_row,
+                    reinterpret_cast<const uint8_t*>(k_cache),
+                    num_pages,
+                    page_size,
+                    page_stride_bytes,
+                    use_mx_scale,
+                    reinterpret_cast<const int32_t*>(block_table),
+                    bt_rows,
+                    bt_stride,
+                    table_width,
+                    reinterpret_cast<const int32_t*>(seq_lens),
+                    reinterpret_cast<const int32_t*>(row_to_batch),
+                    batch_group_div,
+                    reinterpret_cast<const int32_t*>(cu_seq_lens),
+                    num_reqs,
+                    reinterpret_cast<const int32_t*>(cu_seqlen_ks),
+                    reinterpret_cast<const int32_t*>(cu_seqlen_ke),
+                    scores_buf,
+                    score_stride,
+                    bmax_buf,
+                    bmax_stride,
+                    m0,
+                    cur_m,
+                    total_m,
+                    h_q,
+                    eff_width,
+                    eff_bm_thr
+                );
+            }
+        } else if (rg == 1) {
             sm121_indexer_score_kpool_kernel<1><<<score_grid, kIndexerScoreThreads, 0, stream>>>(
                 reinterpret_cast<const uint8_t*>(q_fp8),
                 q_stride_row,
@@ -4288,28 +6072,127 @@ extern "C" int sm121_indexer_launch(
 #else
 #ifdef __CUDACC__
     (void)&ensure_indexer_smem_carveout;
+    (void)&sm121_indexer_score_kpool_kernel<1>;
+    (void)&sm121_indexer_score_kpool_kernel<3>;
+    (void)&sm121_indexer_score_kpool_kernel<4>;
+    (void)&sm121_indexer_score_kpool_tma_kernel<1>;
+    (void)&sm121_indexer_score_kpool_tma_kernel<3>;
+    (void)&sm121_indexer_score_kpool_tma_kernel<4>;
+    (void)&sm121_indexer_topk_row_kernel;
 #endif
-    (void)q_stride_row;
-    (void)q_stride_head;
-    (void)w_stride_row;
-    (void)num_pages;
-    (void)page_stride_bytes;
-    (void)use_mx_scale;
-    (void)bt_rows;
-    (void)bt_stride;
-    (void)table_width;
-    (void)seq_lens;
-    (void)row_to_batch;
-    (void)batch_group_div;
-    (void)cu_seq_lens;
-    (void)num_reqs;
-    (void)cu_seqlen_ks;
-    (void)cu_seqlen_ke;
-    (void)topk_stride;
-    (void)blockmax_threshold;
     (void)stream_ptr;
-    return -99;
+    host_indexer_v4(
+        reinterpret_cast<const uint8_t*>(q_fp8),
+        q_stride_row,
+        q_stride_head,
+        reinterpret_cast<const float*>(weights),
+        w_stride_row,
+        reinterpret_cast<const uint8_t*>(k_cache),
+        num_pages,
+        page_size,
+        page_stride_bytes,
+        use_mx_scale,
+        reinterpret_cast<const int32_t*>(block_table),
+        bt_rows,
+        bt_stride,
+        table_width,
+        reinterpret_cast<const int32_t*>(seq_lens),
+        reinterpret_cast<const int32_t*>(row_to_batch),
+        batch_group_div,
+        reinterpret_cast<const int32_t*>(cu_seq_lens),
+        num_reqs,
+        reinterpret_cast<const int32_t*>(cu_seqlen_ks),
+        reinterpret_cast<const int32_t*>(cu_seqlen_ke),
+        reinterpret_cast<int32_t*>(topk_out),
+        topk_stride,
+        scores_buf,
+        score_stride,
+        bmax_buf,
+        bmax_stride,
+        total_m,
+        max_tile_m,
+        num_sb,
+        h_q,
+        topk,
+        eff_width,
+        rg,
+        eff_bm_thr,
+        use_tma
+    );
+    return 0;
 #endif
+}
+
+// ABI v1/v2/v3 backward-compatible entrypoint forwarding to `sm121_indexer_v4_launch`:
+extern "C" int sm121_indexer_launch(
+    const void* q_fp8,
+    int64_t q_stride_row,
+    int64_t q_stride_head,
+    const void* weights,
+    int64_t w_stride_row,
+    const void* k_cache,
+    int num_pages,
+    int page_size,
+    int64_t page_stride_bytes,
+    int use_mx_scale,
+    const void* block_table,
+    int bt_rows,
+    int64_t bt_stride,
+    int table_width,
+    const void* seq_lens,
+    const void* row_to_batch,
+    int batch_group_div,
+    const void* cu_seq_lens,
+    int num_reqs,
+    const void* cu_seqlen_ks,
+    const void* cu_seqlen_ke,
+    void* topk_out,
+    int64_t topk_stride,
+    void* scratch,
+    size_t scratch_bytes,
+    int total_m,
+    int h_q,
+    int topk,
+    int max_width,
+    int row_group,
+    int blockmax_threshold,
+    void* stream_ptr
+) {
+    return sm121_indexer_v4_launch(
+        q_fp8,
+        q_stride_row,
+        q_stride_head,
+        weights,
+        w_stride_row,
+        k_cache,
+        num_pages,
+        page_size,
+        page_stride_bytes,
+        use_mx_scale,
+        block_table,
+        bt_rows,
+        bt_stride,
+        table_width,
+        seq_lens,
+        row_to_batch,
+        batch_group_div,
+        cu_seq_lens,
+        num_reqs,
+        cu_seqlen_ks,
+        cu_seqlen_ke,
+        topk_out,
+        topk_stride,
+        scratch,
+        scratch_bytes,
+        total_m,
+        h_q,
+        topk,
+        max_width,
+        row_group,
+        blockmax_threshold,
+        /*enable_tma=*/-1,
+        stream_ptr
+    );
 }
 
 // Compute scratch byte requirement for Sparse MQA split-`I` `decode` (`M < 8`):
@@ -4915,7 +6798,7 @@ extern "C" int sm121_indexer_q_quant_scale_clear_launch(
     void* stream_ptr
 ) {
     if (M <= 0) return 0;
-    if (M > kIndexerPrologueMaxM) return -2;
+    if (M > kIndexerQQuantMaxM) return -2;
     if (
         q_bf16 == nullptr
         || weights_in == nullptr
