@@ -1974,8 +1974,250 @@ def _make_sparse_mqa_impl_forward_wrapper(
     return wrapped_sparse_mqa_impl_forward
 
 
+def _resolve_dsa_layer_runtime_kv_and_metadata(
+    attn_layer: Any,
+    *,
+    attn_metadata: Any = None,
+    kv_cache: Any = None,
+    slot_mapping: Any = None,
+) -> tuple[Any | None, Any | None, Any | None]:
+    """Resolve `(attn_metadata, kv_cache_tensor, slot_mapping_tensor)` for a DSA `Attention` layer."""
+    meta = attn_metadata
+    kv_t = kv_cache
+    sm_t = slot_mapping
+    ve = 0
+    layer_name = getattr(attn_layer, "layer_name", getattr(attn_layer, "prefix", None))
+
+    if meta is None or kv_t is None or sm_t is None:
+        with contextlib.suppress(Exception):
+            from vllm.forward_context import get_forward_context
+
+            ctx = get_forward_context()
+            ve = int(getattr(ctx, "virtual_engine", 0) or 0)
+            ctx_meta = getattr(ctx, "attn_metadata", None)
+            if meta is None and ctx_meta is not None:
+                if isinstance(ctx_meta, dict):
+                    meta = ctx_meta.get(layer_name) if layer_name else None
+                else:
+                    meta = ctx_meta
+            ctx_sm = getattr(ctx, "slot_mapping", None)
+            if sm_t is None and ctx_sm is not None:
+                if isinstance(ctx_sm, dict):
+                    if layer_name and layer_name in ctx_sm:
+                        sm_t = ctx_sm[layer_name]
+                elif torch is not None and isinstance(ctx_sm, torch.Tensor):
+                    sm_t = ctx_sm
+
+    if meta is None:
+        meta = getattr(attn_layer, "_nemochonk_runtime_attn_metadata", None)
+    if kv_t is None:
+        raw_kvc = getattr(attn_layer, "kv_cache", None)
+        if isinstance(raw_kvc, (list, tuple)) and len(raw_kvc) > ve:
+            kv_t = raw_kvc[ve]
+        elif torch is not None and isinstance(raw_kvc, torch.Tensor):
+            kv_t = raw_kvc
+    if sm_t is None and meta is not None:
+        sm_t = getattr(meta, "slot_mapping", None)
+    return meta, kv_t, sm_t
+
+
+def prepare_dsa_qkv_fp8_kv_write(
+    dsa_attn_mod: Any,
+    hidden_states: Any,
+    *,
+    attn_metadata: Any = None,
+    kv_cache: Any = None,
+    slot_mapping: Any = None,
+) -> bool:
+    """Track 10D-2: Arm `(kv_cache, slot_mapping)` on `dsa_attn_mod.qkv_proj` right before `qkv_proj(hidden_states)`.
+
+    Active when `VLLM_NEMOCHONK_DSA_FUSED_FP8_KV_WRITE="1"`, `1 <= num_tokens <= 16`,
+    `dcp_world_size == 1`, `impl.is_fp8 == True`, and `attn_metadata.prefill is None`.
+    Clears the runtime context on any ineligible step so `consume_bf12_fp8_kv_written`
+    returns `False` and `SparseMQAImpl.do_kv_cache_update` falls back cleanly to `write_fp8_rows`.
+    """
+    if torch is None or dsa_attn_mod is None:
+        return False
+    qkv_proj = getattr(dsa_attn_mod, "qkv_proj", None)
+    attn_layer = getattr(dsa_attn_mod, "attn", None)
+    if qkv_proj is None or attn_layer is None:
+        return False
+
+    try:
+        attn_layer._nemochonk_qkv_proj_ref = weakref.ref(qkv_proj)
+    except TypeError:
+        attn_layer._nemochonk_qkv_proj_ref = lambda _q=qkv_proj: _q
+
+    from .bf12_lossless import (
+        attach_bf12_fp8_kv_epilogue,
+        is_dsa_fused_fp8_kv_write_enabled,
+        set_bf12_fp8_kv_runtime_context,
+    )
+
+    spec = getattr(qkv_proj, "_bf12_fp8_kv_spec", None)
+    if spec is not None:
+        spec.kv_cache = None
+        spec.slot_mapping = None
+        spec.written_last_step = False
+        spec.last_m = 0
+
+    packed = getattr(qkv_proj, "_bf12_csr_weight", None)
+    impl = getattr(attn_layer, "impl", None)
+    if packed is None or impl is None or not bool(getattr(impl, "is_fp8", False)):
+        return False
+    if int(getattr(impl, "dcp_world_size", 1) or 1) != 1:
+        return False
+    if not is_dsa_fused_fp8_kv_write_enabled():
+        return False
+    if not isinstance(hidden_states, torch.Tensor) or hidden_states.dtype != torch.bfloat16:
+        return False
+    if int(getattr(dsa_attn_mod, "kv_size", MQA_HEAD_DIM) or MQA_HEAD_DIM) != MQA_HEAD_DIM:
+        return False
+    if int(getattr(dsa_attn_mod, "v_size", MQA_HEAD_DIM) or MQA_HEAD_DIM) != MQA_HEAD_DIM:
+        return False
+
+    m_in = int(
+        hidden_states.shape[0]
+        if hidden_states.ndim == 2
+        else hidden_states.reshape(-1, hidden_states.shape[-1]).shape[0]
+    )
+    if m_in < 1 or m_in > 16:
+        return False
+
+    meta, kv_t, sm_t = _resolve_dsa_layer_runtime_kv_and_metadata(
+        attn_layer,
+        attn_metadata=attn_metadata,
+        kv_cache=kv_cache,
+        slot_mapping=slot_mapping,
+    )
+    if meta is None or getattr(meta, "prefill", None) is not None:
+        return False
+    num_tokens = int(getattr(meta, "num_actual_tokens", m_in))
+    if num_tokens < 1 or num_tokens > 16 or num_tokens != m_in:
+        return False
+    if not isinstance(kv_t, torch.Tensor) or kv_t.numel() == 0:
+        return False
+    if not isinstance(sm_t, torch.Tensor) or int(sm_t.numel()) < m_in:
+        return False
+
+    kv_view = (
+        kv_t[:, 0]
+        if (kv_t.ndim == 4 and int(kv_t.shape[1]) == 1)
+        else kv_t
+    )
+    if spec is None:
+        if kv_view.is_cuda and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return False
+        q_size = int(getattr(dsa_attn_mod, "q_size", int(packed.out_features) - 2 * MQA_HEAD_DIM))
+        scale_floor = float(getattr(impl, "fp8_kv_cache_scale_floor", 0.0) or 0.0)
+        if not attach_bf12_fp8_kv_epilogue(
+            qkv_proj,
+            scale_floor=scale_floor,
+            kv_row_offset=q_size,
+            device=kv_view.device,
+        ):
+            return False
+
+    set_bf12_fp8_kv_runtime_context(
+        qkv_proj,
+        kv_cache=kv_view,
+        slot_mapping=sm_t.reshape(-1)[:m_in],
+    )
+    return True
+
+
+def bind_dsa_attention_fp8_kv_glue(dsa_attn_mod: Any) -> bool:
+    """Bind Track 10D-2 pre-`qkv_proj` runtime context hook & `attn -> qkv_proj` reference onto a DSA module."""
+    if dsa_attn_mod is None:
+        return False
+    qkv_proj = getattr(dsa_attn_mod, "qkv_proj", None)
+    attn_layer = getattr(dsa_attn_mod, "attn", None)
+    if qkv_proj is None or attn_layer is None:
+        return False
+
+    try:
+        dsa_ref = weakref.ref(dsa_attn_mod)
+    except TypeError:
+        dsa_ref = lambda _m=dsa_attn_mod: _m
+    try:
+        attn_layer._nemochonk_qkv_proj_ref = weakref.ref(qkv_proj)
+    except TypeError:
+        attn_layer._nemochonk_qkv_proj_ref = lambda _q=qkv_proj: _q
+
+    if not callable(getattr(qkv_proj, "_nemochonk_pre_linear_hook", None)):
+        from .bf12_lossless import (
+            _ensure_epilogue_linear_custom_op_registered,
+            register_epilogue_linear,
+        )
+
+        def _pre_qkv_hook(_linear: Any, x_in: Any, _dsa_ref: Any = dsa_ref) -> None:
+            owner = _dsa_ref()
+            if owner is not None:
+                prepare_dsa_qkv_fp8_kv_write(owner, x_in)
+
+        qkv_proj._nemochonk_pre_linear_hook = _pre_qkv_hook
+        qkv_proj._nemochonk_epilogue_id = register_epilogue_linear(qkv_proj)
+        _ensure_epilogue_linear_custom_op_registered()
+    return True
+
+
+def _make_sparse_mqa_do_kv_cache_update_wrapper(orig_do_kv_update: Any) -> Any:
+    """Wrap `SparseMQAImpl.do_kv_cache_update` to bypass `_write_fp8_rows_kernel` when written by `qkv_proj` (`10D-2`)."""
+    if getattr(orig_do_kv_update, "_spark_nemochonk_sm121_fp8_kv_wrapped", False):
+        return orig_do_kv_update
+
+    from .bf12_lossless import consume_bf12_fp8_kv_written
+
+    def wrapped_do_kv_cache_update(
+        self: Any,
+        layer: Any,
+        key: Any,
+        value: Any,
+        kv_cache: Any,
+        slot_mapping: Any,
+    ) -> Any:
+        if bool(getattr(self, "is_fp8", False)) and layer is not None:
+            qkv_ref = getattr(layer, "_nemochonk_qkv_proj_ref", None)
+            qkv_proj = (
+                qkv_ref()
+                if callable(qkv_ref)
+                else getattr(layer, "_nemochonk_qkv_proj", None)
+            )
+            if qkv_proj is not None:
+                m_rows = (
+                    int(key.reshape(-1, key.shape[-1]).shape[0])
+                    if (torch is not None and isinstance(key, torch.Tensor) and key.ndim >= 2)
+                    else None
+                )
+                if consume_bf12_fp8_kv_written(qkv_proj, m=m_rows):
+                    return None
+        return orig_do_kv_update(self, layer, key, value, kv_cache, slot_mapping)
+
+    wrapped_do_kv_cache_update._spark_nemochonk_sm121_fp8_kv_wrapped = True  # type: ignore[attr-defined]
+    wrapped_do_kv_cache_update._spark_nemochonk_orig = orig_do_kv_update  # type: ignore[attr-defined]
+    return wrapped_do_kv_cache_update
+
+
+def _patch_dsa_attention_cls(attn_cls: Any) -> bool:
+    if attn_cls is None or not isinstance(attn_cls, type):
+        return False
+    orig_init = getattr(attn_cls, "__init__", None)
+    if not callable(orig_init):
+        return False
+    if getattr(orig_init, "_spark_nemochonk_dsa_fp8_kv_init_wrapped", False):
+        return True
+
+    def wrapped_dsa_attn_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        bind_dsa_attention_fp8_kv_glue(self)
+
+    wrapped_dsa_attn_init._spark_nemochonk_dsa_fp8_kv_init_wrapped = True  # type: ignore[attr-defined]
+    attn_cls.__init__ = wrapped_dsa_attn_init
+    return True
+
+
 def _install_sparse_mqa_module_hooks(root: Any = None) -> bool:
-    """Wrap `SparseMQAImpl.forward`, `triton_sparse_mqa_fp8_fwd`, & `triton_sparse_mqa_fwd`."""
+    """Wrap `SparseMQAImpl.{forward,do_kv_cache_update}`, `MistralSparseMQAAttention`, & Triton sparse MQA fns."""
     global _SPARSE_MQA_TRITON_HOOKED
     hooked_any = False
 
@@ -2003,24 +2245,44 @@ def _install_sparse_mqa_module_hooks(root: Any = None) -> bool:
                 smqa.triton_sparse_mqa_fwd, is_fp8=False
             )
         smqa_impl_cls = getattr(smqa, "SparseMQAImpl", None)
-        if smqa_impl_cls is not None and callable(getattr(smqa_impl_cls, "forward", None)):
-            smqa_impl_cls.forward = _make_sparse_mqa_impl_forward_wrapper(
-                smqa_impl_cls.forward,
-                flat_kv_row_view_fn=getattr(smqa, "flat_kv_row_view", None),
-            )
+        if smqa_impl_cls is not None:
+            if callable(getattr(smqa_impl_cls, "forward", None)):
+                smqa_impl_cls.forward = _make_sparse_mqa_impl_forward_wrapper(
+                    smqa_impl_cls.forward,
+                    flat_kv_row_view_fn=getattr(smqa, "flat_kv_row_view", None),
+                )
+            if callable(getattr(smqa_impl_cls, "do_kv_cache_update", None)):
+                smqa_impl_cls.do_kv_cache_update = _make_sparse_mqa_do_kv_cache_update_wrapper(
+                    smqa_impl_cls.do_kv_cache_update
+                )
+        _patch_dsa_attention_cls(getattr(smqa, "MistralSparseMQAAttention", None))
         hooked_any = True
 
-    # Upgrade any already-instantiated `SparseMQAImpl` backends under `root`:
+    # Upgrade any already-instantiated `MistralSparseMQAAttention` & `SparseMQAImpl` backends under `root`:
     if root is not None and hasattr(root, "modules"):
         for mod in root.modules():
+            if hasattr(mod, "qkv_proj") and hasattr(mod, "attn"):
+                if bind_dsa_attention_fp8_kv_glue(mod):
+                    hooked_any = True
+                _patch_dsa_attention_cls(mod.__class__)
             impl = mod if mod.__class__.__name__ == "SparseMQAImpl" else getattr(mod, "impl", None)
-            if impl is None or impl.__class__.__name__ != "SparseMQAImpl":
+            if impl is None or (
+                impl.__class__.__name__ != "SparseMQAImpl"
+                and not callable(getattr(impl, "do_kv_cache_update", None))
+            ):
                 continue
             impl_cls = impl.__class__
-            if callable(getattr(impl_cls, "forward", None)) and not getattr(
+            if impl_cls.__name__ == "SparseMQAImpl" and callable(getattr(impl_cls, "forward", None)) and not getattr(
                 impl_cls.forward, "_spark_nemochonk_sm121_impl_fwd_wrapped", False
             ):
                 impl_cls.forward = _make_sparse_mqa_impl_forward_wrapper(impl_cls.forward)
+                hooked_any = True
+            if callable(getattr(impl_cls, "do_kv_cache_update", None)) and not getattr(
+                impl_cls.do_kv_cache_update, "_spark_nemochonk_sm121_fp8_kv_wrapped", False
+            ):
+                impl_cls.do_kv_cache_update = _make_sparse_mqa_do_kv_cache_update_wrapper(
+                    impl_cls.do_kv_cache_update
+                )
                 hooked_any = True
             is_fp8 = bool(getattr(impl, "is_fp8", False))
             cur_k = getattr(impl, "kernel", None)
@@ -2851,6 +3113,7 @@ __all__ = [
     "INDEXER_TP_SHARD_MIN_TOKENS",
     "MQA_HEAD_DIM",
     "apply_registered_ml5_indexer_prologue",
+    "bind_dsa_attention_fp8_kv_glue",
     "install_inplace_draft_metadata_hooks",
     "install_sm121_dsa_hooks",
     "is_dsa_inline_page_translate_enabled",
@@ -2861,6 +3124,7 @@ __all__ = [
     "is_sm121_sparse_mqa_enabled",
     "is_sm121_tma_sparse_mqa_enabled",
     "load_sm121_dsa_lib",
+    "prepare_dsa_qkv_fp8_kv_write",
     "reference_bf16_u16_to_f32",
     "reference_f32_to_bf16_u16_rne",
     "reference_f32_to_fp8_e4m3fn_u8",

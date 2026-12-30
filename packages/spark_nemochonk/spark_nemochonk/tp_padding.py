@@ -1907,6 +1907,217 @@ def mtp_fused_prologue_op(
     )
 
 
+def _apply_eagle_linear_on_shard(eagle_linear: Any, proj_in: Any) -> Any:
+    """Execute the `RowParallelLinear` body of `MistralLarge5MTPInputProjection` on an already-sharded `[M, shard_size]` input."""
+    for base_cls in eagle_linear.__class__.__mro__[1:]:
+        base_fwd = base_cls.__dict__.get("forward")
+        if callable(base_fwd) and base_cls.__name__ == "RowParallelLinear":
+            out_val = base_fwd(eagle_linear, proj_in)
+            return out_val[0] if isinstance(out_val, tuple) else out_val
+    qm = getattr(eagle_linear, "quant_method", None)
+    if qm is not None and hasattr(qm, "apply"):
+        bias = (
+            getattr(eagle_linear, "bias", None)
+            if not getattr(eagle_linear, "skip_bias_add", False)
+            else None
+        )
+        out = qm.apply(eagle_linear, proj_in, bias=bias)
+        if bool(getattr(eagle_linear, "reduce_results", False)) and int(getattr(eagle_linear, "tp_size", 1) or 1) > 1:
+            from vllm.distributed import tensor_model_parallel_all_reduce
+
+            out = tensor_model_parallel_all_reduce(out)
+        return out
+    out_val = eagle_linear(proj_in)
+    return out_val[0] if isinstance(out_val, tuple) else out_val
+
+
+def _make_mtp_model_forward_wrapper(orig_forward: Any) -> Any:
+    """Wrap `MistralLarge5MTPModel.forward` for Track 10B-1 PDL MTP prologue + Track 10A-2 fused RoCE+Add+RMSNorm(5632)."""
+    if getattr(orig_forward, "_spark_nemochonk_mtp_prologue_wrapped", False):
+        return orig_forward
+
+    import functools as _functools
+
+    from .fused_roce_wideresidual import (
+        configure_mtp_model_roce_norm_exits,
+        mtp_roce_rmsnorm_op,
+    )
+
+    @_functools.wraps(orig_forward)
+    def wrapped_mtp_model_forward(
+        self: Any,
+        input_ids: Any,
+        positions: Any,
+        hidden_states: Any,
+        inputs_embeds: Any = None,
+    ) -> Any:
+        if torch is None:
+            return orig_forward(self, input_ids, positions, hidden_states, inputs_embeds)
+        if not bool(getattr(self, "_nemochonk_mtp_roce_exits_configured", False)):
+            configure_mtp_model_roce_norm_exits(self)
+
+        eagle_lin = self.eagle_linear
+        if inputs_embeds is None and bool(getattr(eagle_lin, "input_is_parallel", False)):
+            proj_in = mtp_fused_prologue_op(
+                self,
+                input_ids,
+                positions,
+                hidden_states,
+                mask_bos_pos0=bool(getattr(self, "_nemochonk_mask_bos_pos0", False)),
+            )
+            x = _apply_eagle_linear_on_shard(eagle_lin, proj_in)
+        else:
+            if inputs_embeds is None:
+                inputs_embeds = self.embed_input_ids(input_ids)
+            if getattr(self, "norm_e", None) is not None:
+                inputs_embeds = self.norm_e(inputs_embeds)
+                if getattr(self, "norm_h", None) is not None:
+                    hidden_states = self.norm_h(hidden_states)
+            x = eagle_lin(inputs_embeds, hidden_states)
+
+        num_layers = int(getattr(self.config, "num_hidden_layers", len(self.layers)))
+        layer_offset = int(getattr(self, "layer_offset", 0))
+        eagle_deferred = bool(getattr(eagle_lin, "_nemochonk_deferred_mtp_ar", False))
+        eagle_tp = int(getattr(eagle_lin, "_nemochonk_deferred_mtp_tp_size", getattr(eagle_lin, "tp_size", 1)) or 1)
+
+        if num_layers <= 0:
+            if eagle_deferred:
+                out_x, _ = mtp_roce_rmsnorm_op(
+                    x, self.norm, residual=None, store_residual=False, tp_size=eagle_tp
+                )
+                return out_x
+            return self.norm(x)
+
+        first_layer = self.layers[str(layer_offset)]
+        if eagle_deferred:
+            normed_attn, residual = mtp_roce_rmsnorm_op(
+                x,
+                first_layer.input_layernorm,
+                residual=None,
+                store_residual=True,
+                tp_size=eagle_tp,
+            )
+        else:
+            residual = x
+            normed_attn = first_layer.input_layernorm(x)
+
+        for i in range(num_layers):
+            layer = self.layers[str(layer_offset + i)]
+            has_shortcut = bool(getattr(layer, "has_shortcut", False))
+            shortcut_in = residual if has_shortcut else None
+
+            attn_out = layer.self_attn(normed_attn)
+            o_proj = getattr(layer.self_attn, "o_proj", None)
+            if bool(getattr(o_proj, "_nemochonk_deferred_mtp_ar", False)):
+                o_tp = int(getattr(o_proj, "_nemochonk_deferred_mtp_tp_size", getattr(o_proj, "tp_size", 1)) or 1)
+                normed_ffn, residual = mtp_roce_rmsnorm_op(
+                    attn_out,
+                    layer.post_attention_layernorm,
+                    residual=residual,
+                    store_residual=True,
+                    tp_size=o_tp,
+                )
+            else:
+                normed_ffn, residual = layer.post_attention_layernorm(attn_out, residual)
+
+            mlp = layer.mlp
+            if hasattr(mlp, "routed_expert_up_proj"):
+                if has_shortcut and getattr(mlp, "shortcut_norm", None) is not None:
+                    routed_in = mlp.shortcut_norm(shortcut_in)
+                else:
+                    routed_in = normed_ffn
+                routed_out, shared_out = mlp(normed_ffn, routed_in, routed_in)
+                ffn_out = shared_out if routed_out is None else (routed_out + shared_out)
+            else:
+                ffn_out = mlp(normed_ffn)
+
+            is_last = (i + 1) >= num_layers
+            target_norm = (
+                self.norm
+                if is_last
+                else self.layers[str(layer_offset + i + 1)].input_layernorm
+            )
+            if bool(getattr(mlp, "_nemochonk_deferred_mtp_ar", False)):
+                mlp_tp = int(getattr(mlp, "_nemochonk_deferred_mtp_tp_size", 1) or 1)
+                next_normed, next_res = mtp_roce_rmsnorm_op(
+                    ffn_out,
+                    target_norm,
+                    residual=residual,
+                    store_residual=not is_last,
+                    tp_size=mlp_tp,
+                )
+            else:
+                out_pair = target_norm(ffn_out, residual)
+                if isinstance(out_pair, tuple):
+                    next_normed, next_res = out_pair
+                else:
+                    next_res = ffn_out + residual
+                    next_normed = target_norm(next_res)
+            if is_last:
+                return next_normed
+            normed_attn, residual = next_normed, next_res
+
+        return normed_attn
+
+    wrapped_mtp_model_forward._spark_nemochonk_mtp_prologue_wrapped = True  # type: ignore[attr-defined]
+    wrapped_mtp_model_forward._spark_nemochonk_orig = orig_forward  # type: ignore[attr-defined]
+    return wrapped_mtp_model_forward
+
+
+def _patch_mtp_model_cls(mtp_cls: Any) -> bool:
+    if mtp_cls is None or not isinstance(mtp_cls, type):
+        return False
+    hooked = False
+    orig_fwd = getattr(mtp_cls, "forward", None)
+    if callable(orig_fwd) and not getattr(orig_fwd, "_spark_nemochonk_mtp_prologue_wrapped", False):
+        mtp_cls.forward = _make_mtp_model_forward_wrapper(orig_fwd)
+        hooked = True
+    orig_init = getattr(mtp_cls, "__init__", None)
+    if callable(orig_init) and not getattr(orig_init, "_spark_nemochonk_mtp_prologue_init_wrapped", False):
+        from .fused_roce_wideresidual import configure_mtp_model_roce_norm_exits
+
+        def wrapped_mtp_init(self: Any, *args: Any, **kwargs: Any) -> None:
+            orig_init(self, *args, **kwargs)
+            configure_mtp_model_roce_norm_exits(self)
+
+        wrapped_mtp_init._spark_nemochonk_mtp_prologue_init_wrapped = True  # type: ignore[attr-defined]
+        mtp_cls.__init__ = wrapped_mtp_init
+        hooked = True
+    return hooked or bool(getattr(getattr(mtp_cls, "forward", None), "_spark_nemochonk_mtp_prologue_wrapped", False))
+
+
+def install_mtp_fused_prologue_hook(root: Any = None) -> bool:
+    """Idempotently install Track 10B-1 PDL MTP prologue & Track 10A-2 MTP RoCE+Add+RMSNorm hooks onto `MistralLarge5MTPModel`."""
+    from .fused_roce_wideresidual import (
+        _extract_mtp_model_candidate,
+        configure_mtp_model_roce_norm_exits,
+        ensure_mtp_roce_norm_custom_ops_registered,
+    )
+
+    ensure_mtp_prologue_custom_op_registered()
+    ensure_mtp_roce_norm_custom_ops_registered()
+    hooked_any = False
+
+    try:
+        from vllm.models.mistral.mistral_large5.nvidia import mtp as mtp_mod
+
+        if _patch_mtp_model_cls(getattr(mtp_mod, "MistralLarge5MTPModel", None)):
+            hooked_any = True
+    except ImportError:
+        pass
+
+    cand = _extract_mtp_model_candidate(root)
+    if cand is not None:
+        if _patch_mtp_model_cls(cand.__class__):
+            hooked_any = True
+        configure_mtp_model_roce_norm_exits(cand)
+        if hasattr(cand, "compiled_callable"):
+            cand.compiled_callable = cand.forward
+        hooked_any = True
+
+    return hooked_any
+
+
 def shard_padded_eagle_inputs(
     inputs_embeds: Any,
     hidden_states: Any,
@@ -2157,6 +2368,7 @@ __all__ = [
     "compute_tp_geometry",
     "compute_vit_tp_geometry",
     "ensure_mtp_prologue_custom_op_registered",
+    "install_mtp_fused_prologue_hook",
     "install_pretrim_moe_hook",
     "install_tp_padding_model_config_hook",
     "install_trim_padded_moe_hook",

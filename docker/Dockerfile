@@ -73,31 +73,31 @@ RUN set -eux; \
       /workspace/spark_nemochonk; \
     ls /opt/spark-nemochonk-wheels/spark_nemochonk_runtime-*.whl; \
     mkdir -p /opt/spark-nemochonk; \
-    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121 -std=c++17 -shared \
+    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared \
       -Xcompiler -fPIC -cudart shared \
       /workspace/spark_nemochonk/spark_nemochonk/csrc/zero_skip.cu \
       -o /opt/spark-nemochonk/libzskip.so; \
-    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121 -std=c++17 -shared \
+    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared \
       -Xcompiler -fPIC -cudart shared \
       /workspace/spark_nemochonk/spark_nemochonk/csrc/bf12_unpack_gemm.cu \
       -o /opt/spark-nemochonk/libbf12_unpack_gemm.so; \
-    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121 -std=c++17 -shared \
+    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared \
       -Xcompiler -fPIC -cudart shared \
       /workspace/spark_nemochonk/spark_nemochonk/csrc/cert2_lmhead.cu \
       -o /opt/spark-nemochonk/libcert2_lmhead.so; \
-    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121 -std=c++17 -shared \
+    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared \
       -Xcompiler -fPIC -cudart shared \
       /workspace/spark_nemochonk/spark_nemochonk/csrc/l2_prefetch.cu \
       -o /opt/spark-nemochonk/libl2_prefetch.so; \
-    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121 -std=c++17 -shared \
+    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared \
       -Xcompiler -fPIC -cudart shared \
       /workspace/spark_nemochonk/spark_nemochonk/csrc/fused_roce_wideresidual.cu \
       -o /opt/spark-nemochonk/libfused_roce_wideresidual.so; \
-    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121 -std=c++17 -shared \
+    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared \
       -Xcompiler -fPIC -cudart shared \
       /workspace/spark_nemochonk/spark_nemochonk/csrc/sm121_dsa_indexer.cu \
       -o /opt/spark-nemochonk/libsm121_dsa_indexer.so; \
-    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121 -std=c++17 -shared \
+    /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared \
       -Xcompiler -fPIC -cudart shared \
       /workspace/spark_nemochonk/spark_nemochonk/csrc/sm121_gdp.cu \
       -o /opt/spark-nemochonk/libsm121_gdp.so; \
@@ -124,7 +124,7 @@ ARG TILELANG_REVISION=640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1
 ARG SPARKNET_REVISION=6838c9b796f3ad38044fdf71eb7baf6b8021b04f
 ARG SPARKNET_TREE=b0b7e7af830412b30c07bb52340aed065f59792f
 ARG B12X_REVISION=84fa0d61
-ARG SPARK_NEMOCHONK_VERSION=0.2.8
+ARG SPARK_NEMOCHONK_VERSION=0.3.0
 
 LABEL org.opencontainers.image.source="https://github.com/JordiPosthumus/spark-nemochonk" \
       org.opencontainers.image.revision="${DEPLOYMENT_COMMIT}" \
@@ -209,6 +209,10 @@ COPY scripts/probe_sm121_wave8.py /workspace/probe_sm121_wave8.py
 COPY scripts/probe_sm121_wave8.py /opt/spark-nemochonk/probe_sm121_wave8.py
 COPY scripts/probe_sm121_wave9.py /workspace/probe_sm121_wave9.py
 COPY scripts/probe_sm121_wave9.py /opt/spark-nemochonk/probe_sm121_wave9.py
+COPY scripts/probe_sm121_wave10.py /workspace/probe_sm121_wave10.py
+COPY scripts/probe_sm121_wave10.py /opt/spark-nemochonk/probe_sm121_wave10.py
+COPY scripts/probe_sm121_wave11.py /workspace/probe_sm121_wave11.py
+COPY scripts/probe_sm121_wave11.py /opt/spark-nemochonk/probe_sm121_wave11.py
 RUN chmod 0755 \
       /workspace/probe_sm121_wave1.py \
       /opt/spark-nemochonk/probe_sm121_wave1.py \
@@ -227,7 +231,11 @@ RUN chmod 0755 \
       /workspace/probe_sm121_wave8.py \
       /opt/spark-nemochonk/probe_sm121_wave8.py \
       /workspace/probe_sm121_wave9.py \
-      /opt/spark-nemochonk/probe_sm121_wave9.py
+      /opt/spark-nemochonk/probe_sm121_wave9.py \
+      /workspace/probe_sm121_wave10.py \
+      /opt/spark-nemochonk/probe_sm121_wave10.py \
+      /workspace/probe_sm121_wave11.py \
+      /opt/spark-nemochonk/probe_sm121_wave11.py
 RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/tilelang-wheels \
     --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/sparknet-wheels \
     --mount=type=bind,from=spark-nemochonk-builder,source=/opt/spark-nemochonk-wheels,target=/tmp/nemochonk-wheels \
@@ -289,22 +297,23 @@ from spark_nemochonk.bf12_lossless import is_eligible_bf12_shape
 
 zskip = ctypes.CDLL("/opt/spark-nemochonk/libzskip.so")
 assert zskip.zs_abi_version() == 3, "libzskip ABI mismatch"
+assert zskip.zs_has_sm121_tma() == 1, "libzskip missing sm_121a 1D TMA codegen"
 assert hasattr(zskip, "zs_moe_tc"), "libzskip missing Wave-7 zs_moe_tc"
 for shard_n in (7168, 3584, 2560, 2048, 1792, 1536, 1280, 1024, 768):
     assert zskip.zs_supported_n(shard_n) == 1, f"libzskip missing shard N={shard_n}"
 
 bf12ug = ctypes.CDLL("/opt/spark-nemochonk/libbf12_unpack_gemm.so")
-assert bf12ug.bf12ug_abi_version() == 4, "libbf12_unpack_gemm ABI mismatch"
+assert bf12ug.bf12ug_abi_version() == 5, "libbf12_unpack_gemm ABI mismatch"
 
 cert2 = ctypes.CDLL("/opt/spark-nemochonk/libcert2_lmhead.so")
-assert cert2.cert2_abi_version() == 2, "libcert2_lmhead ABI mismatch"
+assert cert2.cert2_abi_version() == 3, "libcert2_lmhead ABI mismatch"
 assert hasattr(cert2, "cert2_reset_survivors"), "libcert2_lmhead missing Wave-7 cert2_reset_survivors"
 
 l2pf = ctypes.CDLL("/opt/spark-nemochonk/libl2_prefetch.so")
 assert l2pf.l2pf_abi_version() == 2, "libl2_prefetch ABI mismatch"
 
 frwr = ctypes.CDLL("/opt/spark-nemochonk/libfused_roce_wideresidual.so")
-assert frwr.frwr_abi_version() == 2, "libfused_roce_wideresidual ABI mismatch"
+assert frwr.frwr_abi_version() == 3, "libfused_roce_wideresidual ABI mismatch"
 assert hasattr(frwr, "sparknet_direct_stage_doorbell_launch"), "libfused_roce_wideresidual missing Wave-9 doorbell stage"
 assert hasattr(frwr, "sparknet_direct_wait_reduce_bf16_launch"), "libfused_roce_wideresidual missing Wave-9 wait_reduce_bf16"
 assert hasattr(frwr, "fused_roce_wideresidual_v2_launch"), "libfused_roce_wideresidual missing Wave-9 v2 launch"
@@ -312,9 +321,11 @@ assert hasattr(frwr, "frwr_configure_persisting_l2"), "libfused_roce_wideresidua
 
 dsa = ctypes.CDLL("/opt/spark-nemochonk/libsm121_dsa_indexer.so")
 assert dsa.sm121_dsa_abi_version() == 2, "libsm121_dsa_indexer ABI mismatch"
+assert dsa.sdsa_abi_version() == 3, "libsm121_dsa_indexer sdsa ABI mismatch"
 
 sgdp = ctypes.CDLL("/opt/spark-nemochonk/libsm121_gdp.so")
 assert sgdp.sm121_gdp_abi_version() == 1, "libsm121_gdp ABI mismatch"
+assert sgdp.sgdp_abi_version() == 2, "libsm121_gdp sgdp ABI mismatch"
 assert hasattr(sgdp, "sm121_gdp_verify_uniform_sfu_dedup"), "libsm121_gdp missing Wave-8 sm121_gdp_verify_uniform_sfu_dedup"
 
 dpread = ctypes.CDLL("/opt/spark-nemochonk/libdirect_pread.so")
@@ -326,5 +337,5 @@ from sparknet.oneshot._proxy import load as load_sparknet_proxy
 abi = load_sparknet_proxy().roce_abi_version()
 assert abi >= 10, f"expected sparknet v0.9.4+ proxy ABI >= 10, got {abi}"
 print("sparknet RoCE proxy ABI:", abi)
-print("spark-nemochonk 0.2.8 runtime image verification passed")
+print("spark-nemochonk 0.3.0 runtime image verification passed")
 PY

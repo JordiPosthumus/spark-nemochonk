@@ -122,6 +122,8 @@ _LATENT_MOE_CUSTOM_OP_REGISTERED = False
 _LATENT_MOE_CLS_HOOKED = False
 _REGISTERED_ROCE_EXIT_LINEARS: dict[int, weakref.ReferenceType[Any]] = {}
 _ROCE_EXIT_LINEAR_CUSTOM_OP_REGISTERED = False
+_REGISTERED_EPILOGUE_LINEARS: dict[int, Callable[[], Any]] = {}
+_EPILOGUE_LINEAR_CUSTOM_OP_REGISTERED = False
 
 
 class CBf12RoceDoorbellArgs(ctypes.Structure):
@@ -1039,6 +1041,9 @@ def attach_bf12_tail_bf16_projection(
         num_householder=int(num_householder),
         last_m=0,
     )
+    linear_mod._nemochonk_epilogue_id = register_epilogue_linear(linear_mod)
+    if not _EPILOGUE_LINEAR_CUSTOM_OP_REGISTERED:
+        _ensure_epilogue_linear_custom_op_registered()
     return True
 
 
@@ -1135,6 +1140,9 @@ def attach_bf12_fp8_kv_epilogue(
         written_last_step=False,
         last_m=0,
     )
+    linear_mod._nemochonk_epilogue_id = register_epilogue_linear(linear_mod)
+    if not _EPILOGUE_LINEAR_CUSTOM_OP_REGISTERED:
+        _ensure_epilogue_linear_custom_op_registered()
     return True
 
 
@@ -1186,6 +1194,12 @@ def register_roce_exit_linear(layer: Any) -> int:
     return lid
 
 
+def register_epilogue_linear(layer: Any) -> int:
+    lid = id(layer)
+    _REGISTERED_EPILOGUE_LINEARS[lid] = _weak_or_strong_ref(layer)
+    return lid
+
+
 def tag_bf12_roce_exit_linear(
     layer: Any,
     *,
@@ -1193,7 +1207,8 @@ def tag_bf12_roce_exit_linear(
     for_mtp_norm: bool = False,
 ) -> int:
     """Tag (or untag) a `BF12CSRWeight` `LinearBase` exit (`self_attn.o_proj`, dense `mlp.w2`) for Track `10A-1` fused RoCE doorbell."""
-    _ensure_roce_exit_linear_custom_op_registered()
+    if not _ROCE_EXIT_LINEAR_CUSTOM_OP_REGISTERED:
+        _ensure_roce_exit_linear_custom_op_registered()
     lid = register_roce_exit_linear(layer)
     layer._nemochonk_roce_exit_id = lid
     layer._nemochonk_roce_exit_enabled = bool(enabled)
@@ -2243,6 +2258,7 @@ def _ensure_roce_exit_linear_custom_op_registered() -> bool:
     try:
         from vllm.utils.torch_utils import direct_register_custom_op
     except ImportError:
+        _ROCE_EXIT_LINEAR_CUSTOM_OP_REGISTERED = True
         return _sn_bf12_roce_exit_linear_op is not None
 
     def _vllm_roce_exit_op(x: torch.Tensor, exit_id: int, out_features: int) -> torch.Tensor:
@@ -2284,7 +2300,8 @@ def _dispatch_roce_exit_linear_custom_op(
     x: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    _ensure_roce_exit_linear_custom_op_registered()
+    if not _ROCE_EXIT_LINEAR_CUSTOM_OP_REGISTERED:
+        _ensure_roce_exit_linear_custom_op_registered()
     exit_id = getattr(layer, "_nemochonk_roce_exit_id", None)
     if exit_id is None:
         exit_id = register_roce_exit_linear(layer)
@@ -2313,12 +2330,179 @@ def _dispatch_roce_exit_linear_custom_op(
     return _apply_registered_bf12_roce_exit_linear_impl(x, int(exit_id), out_dim, bias)
 
 
+def _apply_registered_bf12_epilogue_linear_impl(
+    x: torch.Tensor,
+    ep_id: int,
+    out_features: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    del out_features
+    ref = _REGISTERED_EPILOGUE_LINEARS.get(int(ep_id))
+    layer = ref() if ref is not None else None
+    if layer is None:
+        raise RuntimeError(f"unregistered BF12 epilogue linear id {ep_id}")
+    pre_hook = getattr(layer, "_nemochonk_pre_linear_hook", None)
+    if callable(pre_hook):
+        pre_hook(layer, x)
+    allow_cpu = not x.is_cuda
+    out = apply_bf12_linear_if_packed(
+        layer,
+        x,
+        bias=bias,
+        _bypass_epilogue_op=True,
+        allow_cpu_for_sim=allow_cpu,
+    )
+    if out is None:
+        qm = getattr(layer, "quant_method", None)
+        inner = getattr(qm, "_inner", qm)
+        if inner is not None and hasattr(inner, "apply"):
+            out = inner.apply(layer, x, bias=bias)
+        else:
+            raise RuntimeError(f"BF12 epilogue linear {ep_id} has no fallback packed weight")
+    l2_plan = getattr(layer, "_nemochonk_l2pf_plan", None)
+    if l2_plan is not None and x.is_cuda:
+        from .l2_prefetch import L2Prefetcher
+
+        num_toks = int(x.reshape(-1, x.shape[-1]).shape[0])
+        L2Prefetcher.get(x.device).issue(l2_plan, num_toks)
+    return out
+
+
+if torch is not None and hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
+
+    @torch.library.custom_op(
+        "spark_nemochonk::nemochonk_bf12_epilogue_linear", mutates_args=()
+    )
+    def _sn_bf12_epilogue_linear_op(
+        x: torch.Tensor,
+        ep_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        return _apply_registered_bf12_epilogue_linear_impl(x, ep_id, out_features, None)
+
+    @_sn_bf12_epilogue_linear_op.register_fake
+    def _sn_bf12_epilogue_linear_fake(
+        x: torch.Tensor,
+        ep_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        del ep_id
+        return x.new_empty((*x.shape[:-1], int(out_features)))
+
+    @torch.library.custom_op(
+        "spark_nemochonk::nemochonk_bf12_epilogue_linear_bias", mutates_args=()
+    )
+    def _sn_bf12_epilogue_linear_bias_op(
+        x: torch.Tensor,
+        bias: torch.Tensor,
+        ep_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        return _apply_registered_bf12_epilogue_linear_impl(x, ep_id, out_features, bias)
+
+    @_sn_bf12_epilogue_linear_bias_op.register_fake
+    def _sn_bf12_epilogue_linear_bias_fake(
+        x: torch.Tensor,
+        bias: torch.Tensor,
+        ep_id: int,
+        out_features: int,
+    ) -> torch.Tensor:
+        del bias, ep_id
+        return x.new_empty((*x.shape[:-1], int(out_features)))
+
+else:  # pragma: no cover
+    _sn_bf12_epilogue_linear_op = None
+    _sn_bf12_epilogue_linear_bias_op = None
+
+
+def _ensure_epilogue_linear_custom_op_registered() -> bool:
+    global _EPILOGUE_LINEAR_CUSTOM_OP_REGISTERED
+    if _EPILOGUE_LINEAR_CUSTOM_OP_REGISTERED:
+        return True
+    if torch is None:
+        return False
+    try:
+        from vllm.utils.torch_utils import direct_register_custom_op
+    except ImportError:
+        _EPILOGUE_LINEAR_CUSTOM_OP_REGISTERED = True
+        return _sn_bf12_epilogue_linear_op is not None
+
+    def _vllm_ep_op(x: torch.Tensor, ep_id: int, out_features: int) -> torch.Tensor:
+        return _apply_registered_bf12_epilogue_linear_impl(x, ep_id, out_features, None)
+
+    def _vllm_ep_fake(x: torch.Tensor, ep_id: int, out_features: int) -> torch.Tensor:
+        del ep_id
+        return x.new_empty((*x.shape[:-1], int(out_features)))
+
+    def _vllm_ep_bias_op(
+        x: torch.Tensor, bias: torch.Tensor, ep_id: int, out_features: int
+    ) -> torch.Tensor:
+        return _apply_registered_bf12_epilogue_linear_impl(x, ep_id, out_features, bias)
+
+    def _vllm_ep_bias_fake(
+        x: torch.Tensor, bias: torch.Tensor, ep_id: int, out_features: int
+    ) -> torch.Tensor:
+        del bias, ep_id
+        return x.new_empty((*x.shape[:-1], int(out_features)))
+
+    if not hasattr(getattr(torch.ops, "vllm", None), "nemochonk_bf12_epilogue_linear"):
+        direct_register_custom_op(
+            op_name="nemochonk_bf12_epilogue_linear",
+            op_func=_vllm_ep_op,
+            fake_impl=_vllm_ep_fake,
+        )
+    if not hasattr(getattr(torch.ops, "vllm", None), "nemochonk_bf12_epilogue_linear_bias"):
+        direct_register_custom_op(
+            op_name="nemochonk_bf12_epilogue_linear_bias",
+            op_func=_vllm_ep_bias_op,
+            fake_impl=_vllm_ep_bias_fake,
+        )
+    _EPILOGUE_LINEAR_CUSTOM_OP_REGISTERED = True
+    return True
+
+
+def _dispatch_epilogue_linear_custom_op(
+    layer: Any,
+    x: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if not _EPILOGUE_LINEAR_CUSTOM_OP_REGISTERED:
+        _ensure_epilogue_linear_custom_op_registered()
+    ep_id = getattr(layer, "_nemochonk_epilogue_id", None)
+    if ep_id is None:
+        ep_id = register_epilogue_linear(layer)
+        layer._nemochonk_epilogue_id = ep_id
+    packed = getattr(layer, "_bf12_csr_weight", None)
+    out_dim = int(
+        packed.out_features
+        if packed is not None
+        else getattr(layer, "_bf12_orig_shape", (getattr(getattr(layer, "weight", None), "shape", (0,))[0], 0))[0]
+    )
+    vllm_ns = getattr(torch.ops, "vllm", None) if torch is not None else None
+    if bias is None:
+        if vllm_ns is not None and hasattr(vllm_ns, "nemochonk_bf12_epilogue_linear"):
+            return vllm_ns.nemochonk_bf12_epilogue_linear(x, int(ep_id), out_dim)
+        if _sn_bf12_epilogue_linear_op is not None:
+            return torch.ops.spark_nemochonk.nemochonk_bf12_epilogue_linear(
+                x, int(ep_id), out_dim
+            )
+    else:
+        if vllm_ns is not None and hasattr(vllm_ns, "nemochonk_bf12_epilogue_linear_bias"):
+            return vllm_ns.nemochonk_bf12_epilogue_linear_bias(x, bias, int(ep_id), out_dim)
+        if _sn_bf12_epilogue_linear_bias_op is not None:
+            return torch.ops.spark_nemochonk.nemochonk_bf12_epilogue_linear_bias(
+                x, bias, int(ep_id), out_dim
+            )
+    return _apply_registered_bf12_epilogue_linear_impl(x, int(ep_id), out_dim, bias)
+
+
 def apply_bf12_linear_if_packed(
     layer: torch.nn.Module,
     x: torch.Tensor,
     bias: torch.Tensor | None = None,
     *,
     _bypass_roce_exit_op: bool = False,
+    _bypass_epilogue_op: bool = False,
     allow_cpu_for_sim: bool = False,
 ) -> torch.Tensor | None:
     """Execute `x @ W^T (+ bias)` if `layer` holds `BF12CSRWeight` or `BF12ColSkipWeight`."""
@@ -2341,6 +2525,18 @@ def apply_bf12_linear_if_packed(
 
     if not _bypass_roce_exit_op and bool(getattr(layer, "_nemochonk_roce_exit_enabled", False)):
         return _dispatch_roce_exit_linear_custom_op(layer, x, bias=bias)
+    if not _bypass_epilogue_op and (
+        callable(getattr(layer, "_nemochonk_pre_linear_hook", None))
+        or (
+            hasattr(torch, "compiler")
+            and torch.compiler.is_compiling()
+            and (
+                getattr(layer, "_bf12_tail_bf16_spec", None) is not None
+                or getattr(layer, "_bf12_fp8_kv_spec", None) is not None
+            )
+        )
+    ):
+        return _dispatch_epilogue_linear_custom_op(layer, x, bias=bias)
 
     tail_spec: _BF12TailBf16Spec | None = getattr(layer, "_bf12_tail_bf16_spec", None)
     if tail_spec is not None:
@@ -2696,6 +2892,15 @@ class _BF12QuantMethodProxy:
         if bool(getattr(layer, "_nemochonk_roce_exit_enabled", False)):
             # Custom op `nemochonk_bf12_roce_exit_linear` internally issues `L2Prefetcher` right after doorbell!
             return _dispatch_roce_exit_linear_custom_op(layer, x, bias=bias)
+        if callable(getattr(layer, "_nemochonk_pre_linear_hook", None)) or (
+            hasattr(torch, "compiler")
+            and torch.compiler.is_compiling()
+            and (
+                getattr(layer, "_bf12_tail_bf16_spec", None) is not None
+                or getattr(layer, "_bf12_fp8_kv_spec", None) is not None
+            )
+        ):
+            return _dispatch_epilogue_linear_custom_op(layer, x, bias=bias)
         bf12_out = apply_bf12_linear_if_packed(layer, x, bias=bias)
         out = bf12_out if bf12_out is not None else self._inner.apply(layer, x, bias=bias)
         l2_plan = getattr(layer, "_nemochonk_l2pf_plan", None)
@@ -3368,14 +3573,20 @@ def install_fused_latent_moe_up_hook(root: Any = None) -> bool:
 
 
 def install_bf12_trunk_hooks(root: Any, *, parent_for_lm_head: Any = None) -> int:
-    """Attach `_BF12QuantMethodProxy`, SM121 DSA/Indexer hooks, fused LatentMoE up-proj, and SM121 L2 prefetch windows under `root`."""
+    """Attach `_BF12QuantMethodProxy`, SM121 DSA/Indexer/GDP hooks, fused LatentMoE up-proj, MTP prologue/RoCE norm, and SM121 L2 prefetch windows under `root`."""
+    from .fused_roce_wideresidual import install_mtp_fused_roce_norm_hook
     from .l2_prefetch import install_model_l2_prefetch_hooks
     from .sm121_dsa import install_sm121_dsa_hooks
+    from .sm121_gdp import install_sm121_gdp_hook
+    from .tp_padding import install_mtp_fused_prologue_hook
 
     install_sm121_dsa_hooks(root=root)
+    install_sm121_gdp_hook(root=root)
     install_fused_latent_moe_up_hook(root=root)
     install_model_l2_prefetch_hooks(root, parent_for_lm_head=parent_for_lm_head)
     if not is_bf12_trunk_enabled():
+        install_mtp_fused_roce_norm_hook(root=root)
+        install_mtp_fused_prologue_hook(root=root)
         return 0
     hooked = 0
     for name, mod in root.named_modules():
@@ -3405,6 +3616,8 @@ def install_bf12_trunk_hooks(root: Any, *, parent_for_lm_head: Any = None) -> in
         if is_trunk_roce_exit_layer_name(name) and not bool(getattr(mod, "reduce_results", False)):
             tag_bf12_roce_exit_linear(mod, enabled=True)
         hooked += 1
+    install_mtp_fused_roce_norm_hook(root=root)
+    install_mtp_fused_prologue_hook(root=root)
     return hooked
 
 
@@ -3574,6 +3787,7 @@ __all__ = [
     "register_bf12_l2_prefetched_ptr",
     "register_bf12_l2_prefetched_weight",
     "register_colskip_w2_layer",
+    "register_epilogue_linear",
     "register_latent_moe_layer",
     "register_roce_exit_linear",
     "reset_bf12_unpack_gemm_lib_cache",

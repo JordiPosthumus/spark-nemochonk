@@ -90,9 +90,9 @@ def check_cuobjdump_zero_spills_wave5(lib_dir: Path, cuobjdump_bin: str) -> dict
     bf12_cdll.bf12ug_abi_version.argtypes = []
     bf12_cdll.bf12ug_abi_version.restype = ctypes.c_int
     bf12_abi = int(bf12_cdll.bf12ug_abi_version())
-    if bf12_abi != 4:
+    if bf12_abi < 4:
         raise RuntimeError(
-            f"Expected libbf12_unpack_gemm.so ABI v4 in {lib_dir}, got ABI v{bf12_abi}"
+            f"Expected libbf12_unpack_gemm.so ABI >= v4 in {lib_dir}, got ABI v{bf12_abi}"
         )
     bf12_entries = int(libs["libbf12_unpack_gemm.so"]["entry_count"])
     if bf12_entries < 17:
@@ -105,9 +105,9 @@ def check_cuobjdump_zero_spills_wave5(lib_dir: Path, cuobjdump_bin: str) -> dict
     dsa_cdll.sm121_dsa_abi_version.argtypes = []
     dsa_cdll.sm121_dsa_abi_version.restype = ctypes.c_int
     dsa_abi = int(dsa_cdll.sm121_dsa_abi_version())
-    if dsa_abi != 2:
+    if dsa_abi < 2:
         raise RuntimeError(
-            f"Expected libsm121_dsa_indexer.so ABI v2 in {lib_dir}, got ABI v{dsa_abi}"
+            f"Expected libsm121_dsa_indexer.so ABI >= v2 in {lib_dir}, got ABI v{dsa_abi}"
         )
     dsa_entries = int(libs["libsm121_dsa_indexer.so"]["entry_count"])
     if dsa_entries < 12:
@@ -148,8 +148,8 @@ def probe_bf12_v4_fused_latent_moe_up(
     os.environ["VLLM_NEMOCHONK_BF12_UNPACK_LIB"] = str(lib_dir / "libbf12_unpack_gemm.so")
     bf12_mod._BF12UG_LIB_PATH_LOADED = None
     lib = load_bf12_unpack_gemm_lib()
-    if lib is None or int(lib.bf12ug_abi_version()) != 4:
-        raise RuntimeError(f"Expected libbf12_unpack_gemm.so ABI v4 in {lib_dir}")
+    if lib is None or int(lib.bf12ug_abi_version()) < 4:
+        raise RuntimeError(f"Expected libbf12_unpack_gemm.so ABI >= v4 in {lib_dir}")
 
     full_k = 1536
     n_dim = 5632
@@ -305,8 +305,8 @@ def probe_sm121_indexer_prologue_v2(
     dsa_mod._DSA_LIB_LOADED = False
     dsa_mod._DSA_LIB = None
     lib = load_sm121_dsa_lib()
-    if lib is None or int(lib.sm121_dsa_abi_version()) != 2:
-        raise RuntimeError(f"Expected libsm121_dsa_indexer.so ABI v2 in {lib_dir}")
+    if lib is None or int(lib.sm121_dsa_abi_version()) < 2:
+        raise RuntimeError(f"Expected libsm121_dsa_indexer.so ABI >= v2 in {lib_dir}")
 
     h_dim = 5632
     n_heads = 8
@@ -526,8 +526,8 @@ def run_offline_self_test() -> dict[str, Any]:
             os.environ["VLLM_NEMOCHONK_BF12_UNPACK_LIB"] = str(bf12_so)
             bf12_mod._BF12UG_LIB_PATH_LOADED = None
             bf12_lib = load_bf12_unpack_gemm_lib()
-            if bf12_lib is None or int(bf12_lib.bf12ug_abi_version()) != 4:
-                raise RuntimeError("Expected host libbf12_unpack_gemm ABI v4")
+            if bf12_lib is None or int(bf12_lib.bf12ug_abi_version()) < 4:
+                raise RuntimeError("Expected host libbf12_unpack_gemm ABI >= v4")
 
             g = torch.Generator().manual_seed(20260603)
             full_k, n_t = 1536, 128
@@ -592,8 +592,8 @@ def run_offline_self_test() -> dict[str, Any]:
 
             # 2. Verify `sm121_dsa_indexer` (`ABI v2`):
             dsa_cdll = _ct.CDLL(str(dsa_so))
-            if not _configure_dsa_cdll(dsa_cdll) or int(dsa_cdll.sm121_dsa_abi_version()) != 2:
-                raise RuntimeError("Expected host libsm121_dsa_indexer ABI v2")
+            if not _configure_dsa_cdll(dsa_cdll) or int(dsa_cdll.sm121_dsa_abi_version()) < 2:
+                raise RuntimeError("Expected host libsm121_dsa_indexer ABI >= v2")
             prev_dsa_state = _set_sm121_dsa_lib_for_testing(dsa_cdll)
 
             h_dim, n_heads, n_pad, head_dim = 512, 8, 32, 128
@@ -684,7 +684,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.2.8",
+        "version": "0.3.0",
         "ok": True,
         "wave4_self_test": wave4_self["ok"],
         "bf12_gemv_v4_fused_latent_moe_up_zero_ulp": True,
@@ -756,7 +756,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave5] offline 0.2.8 self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave5] offline 0.3.0 self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(8 .so parser, BF12 ABI v4 LatentMoE up_proj + byte-range L2 0-ULP, "
             f"DSA ABI v2 Indexer prologue + q_quant_scale_clear 0-ULP, -150 launches/step)"
         )
@@ -803,7 +803,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "mode": "sm121_silicon_probe_wave5",
-        "version": "0.2.8",
+        "version": "0.3.0",
         "ok": True,
         "device_name": dev_name,
         "compute_capability": list(cap),
@@ -826,7 +826,7 @@ def main(argv: list[str] | None = None) -> int:
     moe_m4_sp = moe_up_rep["geometries"]["tp3"]["rank_2"]["timings"]["4"]["speedup_x"]
     pro_m4_us = idx_pro_rep["rows"]["4"]["prologue_median_us"]
     print(
-        f"[probe_sm121_wave5] SM121 0.2.8 Wave-5 probe PASSED in {elapsed:.2f}s on {dev_name}: "
+        f"[probe_sm121_wave5] SM121 0.3.0 Wave-5 probe PASSED in {elapsed:.2f}s on {dev_name}: "
         f"8 .so libs 0 spills (bf12 ABI v4, dsa ABI v2), "
         f"Fused LatentMoE up_proj TP=3 M=4 {moe_m4_sp:.2f}x, "
         f"Fused DSA Indexer prologue M=4 {pro_m4_us:.1f} us (-150 launches/step)."

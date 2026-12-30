@@ -340,11 +340,9 @@ def launch_sm121_gdp_prep(
             and int(decay_beta_out.shape[1]) >= num_rows
         )
 
-    if conv_in_recurrent:
-        if int(getattr(clib, "_sm121_gdp_abi", 1)) < 2 or not hasattr(
-            clib, "sm121_gdp_prep_v2_launch"
-        ):
-            raise RuntimeError("libsm121_gdp.so ABI v2 required for conv_in_recurrent")
+    if int(getattr(clib, "_sm121_gdp_abi", 1)) >= 2 and hasattr(
+        clib, "sm121_gdp_prep_v2_launch"
+    ):
         rc = clib.sm121_gdp_prep_v2_launch(
             ctypes.c_void_p(mixed_qkv.data_ptr()),
             ctypes.c_int64(int(mixed_qkv.stride(0))),
@@ -373,9 +371,11 @@ def launch_sm121_gdp_prep(
             int(head_k_dim),
             int(head_v_dim),
             int(null_block_id),
-            1,
+            1 if conv_in_recurrent else 0,
             _stream_handle(hidden_states),
         )
+    elif conv_in_recurrent:
+        raise RuntimeError("libsm121_gdp.so ABI v2 required for conv_in_recurrent")
     else:
         rc = clib.sm121_gdp_prep_launch(
             ctypes.c_void_p(mixed_qkv.data_ptr()),
@@ -700,6 +700,57 @@ def _resolve_validated_layer_valid_heads(layer: Any) -> int:
     return planned
 
 
+def maybe_attach_gdp_bf12_tail_prep(layer: Any) -> bool:
+    """Track 10C-1: Lazily attach `w_decay_beta` (`[56, 5632]`) onto `wqkv_gate` once BF12-packed."""
+    if torch is None or layer is None:
+        return False
+    wqkv_mod = getattr(layer, "wqkv_gate", None)
+    packed = getattr(wqkv_mod, "_bf12_csr_weight", None)
+    if wqkv_mod is None or packed is None:
+        return False
+
+    from .bf12_lossless import (
+        attach_bf12_tail_bf16_projection,
+        is_sm121_gdp_fused_prep_enabled,
+    )
+
+    if not is_sm121_gdp_fused_prep_enabled():
+        return False
+    existing = getattr(wqkv_mod, "_bf12_tail_bf16_spec", None)
+    if existing is not None:
+        return True
+
+    with contextlib.suppress(Exception):
+        from vllm.lora.layers import BaseLayerWithLoRA
+
+        if isinstance(getattr(layer, "w_decay_beta", None), BaseLayerWithLoRA):
+            return False
+
+    w_db = getattr(getattr(layer, "w_decay_beta", None), "weight", None)
+    if not isinstance(w_db, torch.Tensor) or w_db.dtype != torch.bfloat16 or w_db.ndim != 2:
+        return False
+    if w_db.is_cuda and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return False
+
+    local_v_heads = int(getattr(layer, "local_v_heads", 0) or 0)
+    num_hh = int(getattr(layer, "num_householder", 0) or 0)
+    expected_rows = local_v_heads * (1 + num_hh)
+    in_k = int(getattr(packed, "in_features", w_db.shape[1]))
+    if local_v_heads <= 0 or not (1 <= num_hh <= 4):
+        return False
+    if tuple(int(d) for d in w_db.shape) != (expected_rows, in_k):
+        return False
+
+    n_valid = _resolve_validated_layer_valid_heads(layer)
+    return attach_bf12_tail_bf16_projection(
+        wqkv_mod,
+        w_db,
+        n_valid,
+        num_householder=num_hh,
+        max_m=16,
+    )
+
+
 def can_use_sm121_gdp_decode(
     layer: Any,
     metadata: Any | None = None,
@@ -890,24 +941,64 @@ def try_sm121_gdp_decode_and_norm(
                 max_seqlen_ok = False
         can_inline_conv = max_seqlen_ok
 
-    decay, beta_logits = launch_sm121_gdp_prep(
-        mixed_qkv=qkv_live,
-        conv_state=conv_state,
-        conv_weight=conv_weight,
-        conv_slots=conv_slots,
-        hidden_states=hidden_states,
-        decay_beta_weight=layer.w_decay_beta.weight,
-        local_v_heads=int(layer.local_v_heads),
-        n_valid_heads=n_valid,
-        num_householder=num_hh,
-        head_k_dim=int(layer.head_k_dim),
-        head_v_dim=int(layer.head_v_dim),
-        null_block_id=null_block_id,
-        query_start_loc=query_start_loc,
-        num_accepted_tokens=num_accepted,
-        conv_in_recurrent=can_inline_conv,
-        lib=clib,
+    from .bf12_lossless import (
+        get_bf12_tail_bf16_output,
+        is_sm121_gdp_fused_prep_enabled,
     )
+
+    maybe_attach_gdp_bf12_tail_prep(layer)
+    wqkv_mod = getattr(layer, "wqkv_gate", None)
+    local_v_heads = int(layer.local_v_heads)
+    num_db_rows = local_v_heads * (1 + num_hh)
+    fused_tail: Any = None
+    if (
+        can_inline_conv
+        and bool(getattr(layer, "_nemochonk_wqkv_same_input", True))
+        and wqkv_mod is not None
+        and getattr(wqkv_mod, "_bf12_csr_weight", None) is not None
+        and is_sm121_gdp_fused_prep_enabled()
+        and 1 <= num_tokens <= 16
+    ):
+        fused_tail = get_bf12_tail_bf16_output(wqkv_mod, m=num_tokens)
+        if fused_tail is None:
+            h_rows = int(hidden_states.reshape(-1, hidden_states.shape[-1]).shape[0])
+            if num_tokens < h_rows <= 16:
+                tail_all = get_bf12_tail_bf16_output(wqkv_mod, m=h_rows)
+                if tail_all is not None:
+                    fused_tail = tail_all[:num_tokens]
+        if fused_tail is not None and int(fused_tail.shape[1]) < num_db_rows:
+            fused_tail = None
+
+    tail_spec = getattr(wqkv_mod, "_bf12_tail_bf16_spec", None) if wqkv_mod is not None else None
+    if tail_spec is not None:
+        tail_spec.last_m = 0
+
+    if fused_tail is not None:
+        # Track 10C-1 + 10C-2: `w_decay_beta` already computed by `wqkv_gate` trailing CTAs
+        # and `conv1d + silu` executes inline inside `sm121_gdp_recurrent_gated_norm_v2_launch`
+        # -> 0 `sm121_gdp_prep` kernel launches across all 40 GDP layers!
+        live_db = fused_tail[:num_tokens, :num_db_rows]
+        decay = live_db[:, :local_v_heads]
+        beta_logits = live_db[:, local_v_heads:].unflatten(-1, (local_v_heads, num_hh))
+    else:
+        decay, beta_logits = launch_sm121_gdp_prep(
+            mixed_qkv=qkv_live,
+            conv_state=conv_state,
+            conv_weight=conv_weight,
+            conv_slots=conv_slots,
+            hidden_states=hidden_states,
+            decay_beta_weight=layer.w_decay_beta.weight,
+            local_v_heads=local_v_heads,
+            n_valid_heads=n_valid,
+            num_householder=num_hh,
+            head_k_dim=int(layer.head_k_dim),
+            head_v_dim=int(layer.head_v_dim),
+            null_block_id=null_block_id,
+            query_start_loc=query_start_loc,
+            num_accepted_tokens=num_accepted,
+            conv_in_recurrent=can_inline_conv,
+            lib=clib,
+        )
 
     q, k, v = layer._split_qkv(qkv_live)
     launch_sm121_gdp_recurrent_gated_norm(
@@ -945,9 +1036,26 @@ def try_sm121_gdp_decode_and_norm(
     return True
 
 
-def install_sm121_gdp_hook() -> bool:
+def _attach_gdp_bf12_tail_under_root(root: Any) -> int:
+    if root is None or not hasattr(root, "modules"):
+        return 0
+    attached = 0
+    for mod in root.modules():
+        if (
+            hasattr(mod, "wqkv_gate")
+            and hasattr(mod, "w_decay_beta")
+            and hasattr(mod, "o_norm")
+        ):
+            if maybe_attach_gdp_bf12_tail_prep(mod):
+                attached += 1
+    return attached
+
+
+def install_sm121_gdp_hook(root: Any = None) -> bool:
     """Monkey-patch `MistralGDPAttention` (aliased as `MistralLarge5GatedDeltaProduct`) for AoT SM121 GDP."""
     global _CUSTOM_OP_REGISTERED, _HOOK_INSTALLED
+    if root is not None:
+        _attach_gdp_bf12_tail_under_root(root)
     if _HOOK_INSTALLED:
         return True
     try:
@@ -1033,6 +1141,13 @@ def install_sm121_gdp_hook() -> bool:
         if not is_sm121_gdp_enabled():
             return orig_forward(self, positions, hidden_states, qkv_gate_input)
         del positions
+        maybe_attach_gdp_bf12_tail_prep(self)
+        self._nemochonk_wqkv_same_input = bool(
+            isinstance(qkv_gate_input, torch.Tensor)
+            and isinstance(hidden_states, torch.Tensor)
+            and qkv_gate_input.dtype == torch.bfloat16
+            and int(qkv_gate_input.data_ptr()) == int(hidden_states.data_ptr())
+        )
         qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
         mixed_qkv, gate = qkv_gate.split(
             [
@@ -1344,6 +1459,7 @@ __all__ = [
     "launch_sm121_gdp_prep",
     "launch_sm121_gdp_recurrent_gated_norm",
     "load_sm121_gdp_lib",
+    "maybe_attach_gdp_bf12_tail_prep",
     "reference_gdp_prep",
     "reference_gdp_recurrent_and_rmsnorm_gated",
     "resolve_layer_gdp_valid_heads",

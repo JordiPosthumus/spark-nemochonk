@@ -943,6 +943,9 @@ def compile_bf12_specs_parallel(
         from b12x.gemm import bf12_csr_gemv as bf12
     except ImportError:
         return 0
+    compile_fn = getattr(bf12, "compile_bf12_csr_gemv", None)
+    if not callable(compile_fn):
+        return 0
 
     t0 = time.perf_counter()
     # Deduplicate by `(n, k, m_cap, out_dtype, exp_lut_bytes)`.

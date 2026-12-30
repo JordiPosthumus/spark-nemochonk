@@ -1892,6 +1892,391 @@ def try_fused_roce_add_rmsnorm_h5632(
     return (norm_out, res_out)
 
 
+_REGISTERED_MTP_NORMS: dict[int, Callable[[], Any]] = {}
+_MTP_ROCE_NORM_CUSTOM_OPS_REGISTERED = False
+
+
+def register_mtp_roce_norm_module(norm_mod: Any) -> int:
+    import weakref as _weakref
+
+    nid = id(norm_mod)
+    try:
+        _REGISTERED_MTP_NORMS[nid] = _weakref.ref(norm_mod)
+    except TypeError:
+        _REGISTERED_MTP_NORMS[nid] = lambda _n=norm_mod: _n
+    return nid
+
+
+def _apply_registered_mtp_roce_rmsnorm_impl(
+    update: Any,
+    residual: Any | None,
+    norm_id: int,
+    tp_size: int,
+    store_residual: bool,
+) -> tuple[Any, Any]:
+    ref = _REGISTERED_MTP_NORMS.get(int(norm_id))
+    norm_mod = ref() if ref is not None else None
+    if norm_mod is None:
+        raise RuntimeError(f"unregistered MTP RMSNorm module id {norm_id}")
+    weight = getattr(norm_mod, "weight", None)
+    eps = float(getattr(norm_mod, "variance_epsilon", getattr(norm_mod, "eps", 1e-5)))
+
+    if isinstance(weight, torch.Tensor):
+        fused = try_fused_roce_add_rmsnorm_h5632(
+            update,
+            weight,
+            eps,
+            residual=residual,
+            store_residual_out=store_residual,
+            allow_cpu_for_sim=not update.is_cuda,
+        )
+        if fused is not None:
+            norm_out, res_out = fused
+            return (norm_out, res_out)
+
+    red = _resolve_default_ar_fn()(update) if int(tp_size) > 1 else update
+    if residual is None:
+        norm_out = norm_mod(red)
+        if not store_residual:
+            return (norm_out, None)
+        res_new = red.clone() if red is update else red
+        return (norm_out, res_new)
+    if store_residual:
+        out_pair = norm_mod(red, residual)
+        if isinstance(out_pair, tuple):
+            norm_out, res_out = out_pair
+            if res_out is not residual:
+                residual.copy_(res_out)
+            return (norm_out, residual)
+        residual.add_(red)
+        norm_out = norm_mod(residual)
+        return (norm_out, residual)
+    res_sum = red + residual
+    out_pair = norm_mod(res_sum)
+    norm_out = out_pair[0] if isinstance(out_pair, tuple) else out_pair
+    return (norm_out, None)
+
+
+if torch is not None and hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
+
+    @torch.library.custom_op(
+        "spark_nemochonk::nemochonk_mtp_roce_rmsnorm", mutates_args=()
+    )
+    def _sn_mtp_roce_rmsnorm_op(
+        update: torch.Tensor,
+        norm_id: int,
+        tp_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        norm_out, res_out = _apply_registered_mtp_roce_rmsnorm_impl(
+            update, None, norm_id, tp_size, True
+        )
+        assert res_out is not None
+        return (norm_out, res_out)
+
+    @_sn_mtp_roce_rmsnorm_op.register_fake
+    def _sn_mtp_roce_rmsnorm_fake(
+        update: torch.Tensor,
+        norm_id: int,
+        tp_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        del norm_id, tp_size
+        return (torch.empty_like(update), torch.empty_like(update))
+
+    @torch.library.custom_op(
+        "spark_nemochonk::nemochonk_mtp_roce_add_rmsnorm", mutates_args=("residual",)
+    )
+    def _sn_mtp_roce_add_rmsnorm_op(
+        update: torch.Tensor,
+        residual: torch.Tensor,
+        norm_id: int,
+        tp_size: int,
+    ) -> torch.Tensor:
+        norm_out, _ = _apply_registered_mtp_roce_rmsnorm_impl(
+            update, residual, norm_id, tp_size, True
+        )
+        return norm_out
+
+    @_sn_mtp_roce_add_rmsnorm_op.register_fake
+    def _sn_mtp_roce_add_rmsnorm_fake(
+        update: torch.Tensor,
+        residual: torch.Tensor,
+        norm_id: int,
+        tp_size: int,
+    ) -> torch.Tensor:
+        del residual, norm_id, tp_size
+        return torch.empty_like(update)
+
+    @torch.library.custom_op(
+        "spark_nemochonk::nemochonk_mtp_roce_add_rmsnorm_final", mutates_args=()
+    )
+    def _sn_mtp_roce_add_rmsnorm_final_op(
+        update: torch.Tensor,
+        residual: torch.Tensor,
+        norm_id: int,
+        tp_size: int,
+    ) -> torch.Tensor:
+        norm_out, _ = _apply_registered_mtp_roce_rmsnorm_impl(
+            update, residual, norm_id, tp_size, False
+        )
+        return norm_out
+
+    @_sn_mtp_roce_add_rmsnorm_final_op.register_fake
+    def _sn_mtp_roce_add_rmsnorm_final_fake(
+        update: torch.Tensor,
+        residual: torch.Tensor,
+        norm_id: int,
+        tp_size: int,
+    ) -> torch.Tensor:
+        del residual, norm_id, tp_size
+        return torch.empty_like(update)
+
+else:  # pragma: no cover
+    _sn_mtp_roce_rmsnorm_op = None
+    _sn_mtp_roce_add_rmsnorm_op = None
+    _sn_mtp_roce_add_rmsnorm_final_op = None
+
+
+def ensure_mtp_roce_norm_custom_ops_registered() -> bool:
+    """Idempotently register `torch.ops.vllm.nemochonk_mtp_roce_{rmsnorm,add_rmsnorm,add_rmsnorm_final}`."""
+    global _MTP_ROCE_NORM_CUSTOM_OPS_REGISTERED
+    if _MTP_ROCE_NORM_CUSTOM_OPS_REGISTERED:
+        return True
+    if torch is None:
+        return False
+    try:
+        from vllm.utils.torch_utils import direct_register_custom_op
+    except ImportError:
+        _MTP_ROCE_NORM_CUSTOM_OPS_REGISTERED = True
+        return _sn_mtp_roce_rmsnorm_op is not None
+
+    def _vllm_mtp_norm(
+        update: torch.Tensor, norm_id: int, tp_size: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        norm_out, res_out = _apply_registered_mtp_roce_rmsnorm_impl(
+            update, None, norm_id, tp_size, True
+        )
+        assert res_out is not None
+        return (norm_out, res_out)
+
+    def _vllm_mtp_norm_fake(
+        update: torch.Tensor, norm_id: int, tp_size: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        del norm_id, tp_size
+        return (torch.empty_like(update), torch.empty_like(update))
+
+    def _vllm_mtp_add_norm(
+        update: torch.Tensor,
+        residual: torch.Tensor,
+        norm_id: int,
+        tp_size: int,
+    ) -> torch.Tensor:
+        norm_out, _ = _apply_registered_mtp_roce_rmsnorm_impl(
+            update, residual, norm_id, tp_size, True
+        )
+        return norm_out
+
+    def _vllm_mtp_add_norm_fake(
+        update: torch.Tensor,
+        residual: torch.Tensor,
+        norm_id: int,
+        tp_size: int,
+    ) -> torch.Tensor:
+        del residual, norm_id, tp_size
+        return torch.empty_like(update)
+
+    def _vllm_mtp_add_norm_final(
+        update: torch.Tensor,
+        residual: torch.Tensor,
+        norm_id: int,
+        tp_size: int,
+    ) -> torch.Tensor:
+        norm_out, _ = _apply_registered_mtp_roce_rmsnorm_impl(
+            update, residual, norm_id, tp_size, False
+        )
+        return norm_out
+
+    def _vllm_mtp_add_norm_final_fake(
+        update: torch.Tensor,
+        residual: torch.Tensor,
+        norm_id: int,
+        tp_size: int,
+    ) -> torch.Tensor:
+        del residual, norm_id, tp_size
+        return torch.empty_like(update)
+
+    if not hasattr(getattr(torch.ops, "vllm", None), "nemochonk_mtp_roce_rmsnorm"):
+        direct_register_custom_op(
+            op_name="nemochonk_mtp_roce_rmsnorm",
+            op_func=_vllm_mtp_norm,
+            fake_impl=_vllm_mtp_norm_fake,
+        )
+    if not hasattr(getattr(torch.ops, "vllm", None), "nemochonk_mtp_roce_add_rmsnorm"):
+        direct_register_custom_op(
+            op_name="nemochonk_mtp_roce_add_rmsnorm",
+            op_func=_vllm_mtp_add_norm,
+            mutates_args=["residual"],
+            fake_impl=_vllm_mtp_add_norm_fake,
+        )
+    if not hasattr(getattr(torch.ops, "vllm", None), "nemochonk_mtp_roce_add_rmsnorm_final"):
+        direct_register_custom_op(
+            op_name="nemochonk_mtp_roce_add_rmsnorm_final",
+            op_func=_vllm_mtp_add_norm_final,
+            fake_impl=_vllm_mtp_add_norm_final_fake,
+        )
+    _MTP_ROCE_NORM_CUSTOM_OPS_REGISTERED = True
+    return True
+
+
+def mtp_roce_rmsnorm_op(
+    update: Any,
+    norm_mod: Any,
+    *,
+    residual: Any = None,
+    store_residual: bool = True,
+    tp_size: int = 1,
+) -> tuple[Any, Any]:
+    """Opaque custom-op entrypoint for Track 10A-2 MTP `AllReduce (+ residual) + RMSNorm(5632)`."""
+    if not _MTP_ROCE_NORM_CUSTOM_OPS_REGISTERED:
+        ensure_mtp_roce_norm_custom_ops_registered()
+    nid = getattr(norm_mod, "_nemochonk_mtp_roce_norm_id", None)
+    if nid is None or int(nid) not in _REGISTERED_MTP_NORMS:
+        nid = register_mtp_roce_norm_module(norm_mod)
+        norm_mod._nemochonk_mtp_roce_norm_id = nid
+    vllm_ns = getattr(torch.ops, "vllm", None) if torch is not None else None
+    if residual is None:
+        if not store_residual:
+            return _apply_registered_mtp_roce_rmsnorm_impl(
+                update, None, int(nid), int(tp_size), False
+            )
+        if vllm_ns is not None and hasattr(vllm_ns, "nemochonk_mtp_roce_rmsnorm"):
+            return vllm_ns.nemochonk_mtp_roce_rmsnorm(update, int(nid), int(tp_size))
+        if _sn_mtp_roce_rmsnorm_op is not None:
+            return torch.ops.spark_nemochonk.nemochonk_mtp_roce_rmsnorm(
+                update, int(nid), int(tp_size)
+            )
+        return _apply_registered_mtp_roce_rmsnorm_impl(
+            update, None, int(nid), int(tp_size), True
+        )
+    if store_residual:
+        if vllm_ns is not None and hasattr(vllm_ns, "nemochonk_mtp_roce_add_rmsnorm"):
+            norm_out = vllm_ns.nemochonk_mtp_roce_add_rmsnorm(
+                update, residual, int(nid), int(tp_size)
+            )
+            return (norm_out, residual)
+        if _sn_mtp_roce_add_rmsnorm_op is not None:
+            norm_out = torch.ops.spark_nemochonk.nemochonk_mtp_roce_add_rmsnorm(
+                update, residual, int(nid), int(tp_size)
+            )
+            return (norm_out, residual)
+        return _apply_registered_mtp_roce_rmsnorm_impl(
+            update, residual, int(nid), int(tp_size), True
+        )
+    if vllm_ns is not None and hasattr(vllm_ns, "nemochonk_mtp_roce_add_rmsnorm_final"):
+        norm_out = vllm_ns.nemochonk_mtp_roce_add_rmsnorm_final(
+            update, residual, int(nid), int(tp_size)
+        )
+        return (norm_out, None)
+    if _sn_mtp_roce_add_rmsnorm_final_op is not None:
+        norm_out = torch.ops.spark_nemochonk.nemochonk_mtp_roce_add_rmsnorm_final(
+            update, residual, int(nid), int(tp_size)
+        )
+        return (norm_out, None)
+    return _apply_registered_mtp_roce_rmsnorm_impl(
+        update, residual, int(nid), int(tp_size), False
+    )
+
+
+def _extract_mtp_model_candidate(root: Any) -> Any | None:
+    if root is None:
+        return None
+    if hasattr(root, "eagle_linear") and hasattr(root, "layers") and hasattr(root, "norm"):
+        return root
+    inner = getattr(root, "model", None)
+    if inner is not None and hasattr(inner, "eagle_linear") and hasattr(inner, "layers") and hasattr(inner, "norm"):
+        return inner
+    return None
+
+
+def configure_mtp_model_roce_norm_exits(mtp_model: Any) -> int:
+    """Tag `MistralLarge5MTPModel` exit projections (`eagle_linear`, `self_attn.o_proj`, `mlp`) for Track 10A-1 + 10A-2."""
+    cand = _extract_mtp_model_candidate(mtp_model)
+    if cand is None:
+        return 0
+    from .bf12_lossless import tag_bf12_roce_exit_linear
+
+    tagged = 0
+    eagle_lin = getattr(cand, "eagle_linear", None)
+    if eagle_lin is not None:
+        tp_sz = int(getattr(eagle_lin, "tp_size", 1) or 1)
+        if tp_sz > 1 and (
+            bool(getattr(eagle_lin, "reduce_results", False))
+            or bool(getattr(eagle_lin, "_nemochonk_deferred_mtp_ar", False))
+        ):
+            eagle_lin.reduce_results = False
+            eagle_lin._nemochonk_deferred_mtp_ar = True
+            eagle_lin._nemochonk_deferred_mtp_tp_size = tp_sz
+            tag_bf12_roce_exit_linear(eagle_lin, enabled=True, for_mtp_norm=True)
+            tagged += 1
+
+    layers_obj = getattr(cand, "layers", None)
+    layer_iter = (
+        layers_obj.values()
+        if hasattr(layers_obj, "values") and callable(layers_obj.values)
+        else (layers_obj if isinstance(layers_obj, (list, tuple)) else ())
+    )
+    for layer in layer_iter:
+        o_proj = getattr(getattr(layer, "self_attn", None), "o_proj", None)
+        if o_proj is not None:
+            o_tp = int(getattr(o_proj, "tp_size", 1) or 1)
+            if o_tp > 1 and (
+                bool(getattr(o_proj, "reduce_results", False))
+                or bool(getattr(o_proj, "_nemochonk_deferred_mtp_ar", False))
+            ):
+                o_proj.reduce_results = False
+                o_proj._nemochonk_deferred_mtp_ar = True
+                o_proj._nemochonk_deferred_mtp_tp_size = o_tp
+                tag_bf12_roce_exit_linear(o_proj, enabled=True, for_mtp_norm=True)
+                tagged += 1
+
+        mlp = getattr(layer, "mlp", None)
+        if mlp is None:
+            continue
+        if hasattr(mlp, "routed_expert_up_proj") and bool(getattr(mlp, "up_sharded", False)):
+            up_tp = int(getattr(mlp.routed_expert_up_proj, "tp_size", 1) or 1)
+            if up_tp > 1 and (
+                bool(getattr(mlp, "reduce_combined", False))
+                or bool(getattr(mlp, "_nemochonk_deferred_mtp_ar", False))
+            ):
+                mlp.reduce_combined = False
+                mlp._nemochonk_deferred_mtp_ar = True
+                mlp._nemochonk_deferred_mtp_tp_size = up_tp
+                mlp._nemochonk_roce_exit_enabled = True
+                mlp._nemochonk_roce_exit_mtp_norm = True
+                tagged += 1
+        elif hasattr(mlp, "w2"):
+            w2 = mlp.w2
+            w2_tp = int(getattr(w2, "tp_size", 1) or 1)
+            if w2_tp > 1 and (
+                bool(getattr(w2, "reduce_results", False))
+                or bool(getattr(mlp, "_nemochonk_deferred_mtp_ar", False))
+            ):
+                w2.reduce_results = False
+                mlp._nemochonk_deferred_mtp_ar = True
+                mlp._nemochonk_deferred_mtp_tp_size = w2_tp
+                tag_bf12_roce_exit_linear(w2, enabled=True, for_mtp_norm=True)
+                tagged += 1
+
+    cand._nemochonk_mtp_roce_exits_configured = True
+    return tagged
+
+
+def install_mtp_fused_roce_norm_hook(root: Any = None) -> bool:
+    """Register Track 10A-2 MTP `AllReduce (+ residual) + RMSNorm(5632)` custom ops & tag MTP exits if `root` given."""
+    ok_ops = ensure_mtp_roce_norm_custom_ops_registered()
+    tagged = configure_mtp_model_roce_norm_exits(root) if root is not None else 0
+    return bool(ok_ops or tagged > 0)
+
+
 _HOOK_INSTALLED = False
 
 
@@ -1899,6 +2284,7 @@ def install_fused_roce_wideresidual_hook() -> bool:
     """Overlay `all_reduce_wide_residual` & `wide_residual` functions if already imported."""
     global _HOOK_INSTALLED
     ensure_doorbell_custom_ops_registered()
+    ensure_mtp_roce_norm_custom_ops_registered()
     if _HOOK_INSTALLED:
         return True
     try:
@@ -2274,7 +2660,9 @@ __all__ = [
     "clear_doorbell_stats",
     "clear_pinned_streams_state",
     "commit_bf12_fused_roce_doorbell_op",
+    "configure_mtp_model_roce_norm_exits",
     "ensure_doorbell_custom_ops_registered",
+    "ensure_mtp_roce_norm_custom_ops_registered",
     "ensure_persisting_l2_configured",
     "frwr_loaded_abi",
     "fused_roce_lib_path",
@@ -2285,6 +2673,7 @@ __all__ = [
     "get_pinned_streams_stats",
     "has_pending_bf12_roce_doorbell",
     "install_fused_roce_wideresidual_hook",
+    "install_mtp_fused_roce_norm_hook",
     "is_bf12_fused_roce_doorbell_enabled",
     "is_fused_roce_pdl_enabled",
     "is_fused_roce_wideresidual_active",
@@ -2298,10 +2687,12 @@ __all__ = [
     "launch_sparknet_direct_stage_doorbell",
     "launch_sparknet_direct_wait_reduce_bf16",
     "load_fused_roce_wr_lib",
+    "mtp_roce_rmsnorm_op",
     "prepare_pinned_streams_for_read_only",
     "reference_rank_ordered_bf16_allreduce",
     "reference_rmsnorm_1024_butterfly_bf16",
     "reference_unfused_roce_wideresidual",
+    "register_mtp_roce_norm_module",
     "reset_fused_roce_wr_lib_cache",
     "reset_persisting_l2_stream_policy",
     "resolve_inplace_pinned_streams",

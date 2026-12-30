@@ -377,8 +377,8 @@ def check_cuobjdump_zero_spills_wave9(lib_dir: Path, cuobjdump_bin: str) -> dict
     frwr.frwr_abi_version.argtypes = []
     frwr.frwr_abi_version.restype = ctypes.c_int
     abi = int(frwr.frwr_abi_version())
-    if abi != 2:
-        raise RuntimeError(f"Expected libfused_roce_wideresidual.so ABI v2, got {abi}")
+    if abi < 2:
+        raise RuntimeError(f"Expected libfused_roce_wideresidual.so ABI >= v2, got {abi}")
     for sym in (
         "fused_roce_wideresidual_launch",
         "fused_roce_wideresidual_v2_launch",
@@ -1500,8 +1500,9 @@ def run_offline_self_test() -> dict[str, Any]:
         frwr_mod.clear_pinned_streams_state()
         frwr_mod.clear_doorbell_stats()
         try:
-            if frwr_mod.frwr_loaded_abi() != 2:
-                raise RuntimeError(f"Expected frwr_loaded_abi() == 2, got {frwr_mod.frwr_loaded_abi()}")
+            loaded_frwr_abi = frwr_mod.frwr_loaded_abi()
+            if loaded_frwr_abi < 2:
+                raise RuntimeError(f"Expected frwr_loaded_abi() >= 2, got {loaded_frwr_abi}")
 
             # ---------------------------------------------------------------
             # Gate 1 (Track 9B): Doorbell-Before-Fork `0-ULP` + TorchInductor DAG Order
@@ -1761,11 +1762,11 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.2.8",
+        "version": "0.3.0",
         "wave": "0.2.8-wave9",
         "ok": True,
         "launch_bounds_64regs_checked": lb_checked,
-        "frwr_abi_version": 2,
+        "frwr_abi_version": loaded_frwr_abi,
         "track9b_doorbell_before_fork_zero_ulp_and_inductor_dag": True,
         "track9c_l2_persisting_18mib_92_sublayer_inplace_zero_ulp": True,
         "track9a_sp_residual_prefill_tp3_zero_ulp": sp_report,
@@ -1792,8 +1793,8 @@ def probe_live_sm121_wave9(
     frwr_mod.clear_pinned_streams_state()
     frwr_mod.clear_doorbell_stats()
     try:
-        if frwr_mod.frwr_loaded_abi() != 2:
-            raise RuntimeError(f"Expected live libfused_roce_wideresidual.so ABI v2, got {frwr_mod.frwr_loaded_abi()}")
+        if frwr_mod.frwr_loaded_abi() < 2:
+            raise RuntimeError(f"Expected live libfused_roce_wideresidual.so ABI >= v2, got {frwr_mod.frwr_loaded_abi()}")
 
         # 1. Track 9B Live GPU: `sparknet_direct_stage_doorbell_launch` + `sparknet_direct_wait_reduce_bf16_launch`
         comm_gpu = _LoopbackSparknetDirectComm(world=3, my_rank=1, device=device)
@@ -1996,7 +1997,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave9] offline 0.2.8 Wave-9 (candidate-10) self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave9] offline 0.3.0 Wave-9 (candidate-10) self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(Doorbell-First 0-ULP + Inductor DAG, 18 MiB Persisting-L2 92-sublayer in-place 0-ULP, "
             f"TP=3 2048->2049 SP Prefill 0-ULP, 123-module Pixtral ViT BF12+CSR 0-ULP)"
         )
@@ -2032,7 +2033,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "mode": "sm121_silicon_probe_wave9",
-        "version": "0.2.8",
+        "version": "0.3.0",
         "wave": "0.2.8-wave9",
         "ok": True,
         "device_name": dev_name,

@@ -507,8 +507,8 @@ def run_offline_self_test() -> dict[str, Any]:
             os.environ["VLLM_NEMOCHONK_BF12_UNPACK_LIB"] = str(bf12_so)
             bf12_mod._BF12UG_LIB_PATH_LOADED = None
             bf12_lib = load_bf12_unpack_gemm_lib()
-            if bf12_lib is None or int(bf12_lib.bf12ug_abi_version()) != 4:
-                raise RuntimeError("Failed to bind Wave-6 ABI v4 libbf12_unpack_gemm")
+            if bf12_lib is None or int(bf12_lib.bf12ug_abi_version()) < 4:
+                raise RuntimeError("Failed to bind Wave-6 ABI >= v4 libbf12_unpack_gemm")
 
             vp, ci, cf, u32, i64p = (
                 ctypes.c_void_p,
@@ -848,7 +848,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.2.8",
+        "version": "0.3.0",
         "wave": "0.2.5-wave6",
         "ok": True,
         "wave4_self_test": wave5_self["wave4_self_test"],
@@ -903,7 +903,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave6] offline 0.2.8 Wave-6 (candidate-7) self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave6] offline 0.3.0 Wave-6 (candidate-7) self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(16-row BF12 GEMV ABI v4 + fused LatentMoE 1.50 B/w 0-ULP, TP=3/4 Indexer shard + HW FP8 0-ULP, GDP 0-copy/0-sync, zs_tile_active)"
         )
         return 0
@@ -944,7 +944,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "mode": "sm121_silicon_probe_wave6",
-        "version": "0.2.8",
+        "version": "0.3.0",
         "wave": "0.2.5-wave6",
         "ok": True,
         "device_name": dev_name,

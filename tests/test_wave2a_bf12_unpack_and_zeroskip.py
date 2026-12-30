@@ -1030,7 +1030,7 @@ def test_wave2a_dockerfile_doctor_and_cluster_recipe_invariants() -> None:
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
     assert "/workspace/spark_nemochonk/spark_nemochonk/csrc/bf12_unpack_gemm.cu" in dockerfile
     assert "/opt/spark-nemochonk/libbf12_unpack_gemm.so" in dockerfile
-    assert "bf12ug.bf12ug_abi_version() == 4" in dockerfile
+    assert "bf12ug.bf12ug_abi_version() == 5" in dockerfile
     assert "zskip.zs_abi_version() == 3" in dockerfile
 
     cluster_doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
