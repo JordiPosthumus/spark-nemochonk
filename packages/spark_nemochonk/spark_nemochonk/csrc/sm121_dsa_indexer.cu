@@ -26,9 +26,26 @@
 //     sm121_dsa_indexer.cu -o /opt/spark-nemochonk/libsm121_dsa_indexer.so
 
 #include "sm121_dsa_common.cuh"
+#if defined(__NVCC__) || __has_include("sm121_tma_common.cuh")
+#include "sm121_tma_common.cuh"
+#else
+namespace spark_nemochonk_tma {
+inline void mbarrier_init_u64(uint64_t* m, uint32_t c) { if (m) *m = c; }
+inline void mbarrier_expect_tx_only(uint64_t*, uint32_t) {}
+inline void mbarrier_arrive_u64(uint64_t*) {}
+inline void mbarrier_wait_parity(uint64_t*, uint32_t) {}
+inline void cp_async_bulk_g2s(void*, const void*, uint32_t, uint64_t*) {}
+inline void tma_fence_acq_rel_cta() {}
+inline void tma_fence_view_async_shared() {}
+inline void math_warps_sync_256() {}
+}  // namespace spark_nemochonk_tma
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <memory>
+#include <vector>
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
 #endif
@@ -37,9 +54,79 @@ namespace {
 
 using namespace spark_nemochonk_dsa;
 
+constexpr int kMqaTmaThreads = 288;  // 8 Math Warps (256 threads) + 1 TMA IO Producer Warp (32 threads)
+static_assert(kMqaTmaThreads == kMqaCtaThreads + 32, "8 math warps + 1 TMA IO producer warp");
+static std::atomic<int> g_last_sparse_mqa_used_tma{0};
+
+static inline bool dsa_env_flag_enabled(const char* name, bool default_val = true) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr) return default_val;
+    if (
+        raw[0] == '\0'
+        || (raw[0] == '0' && raw[1] == '\0')
+        || ((raw[0] == 'f' || raw[0] == 'F') && (raw[1] == 'a' || raw[1] == 'A'))
+        || ((raw[0] == 'o' || raw[0] == 'O') && (raw[1] == 'f' || raw[1] == 'F'))
+        || ((raw[0] == 'n' || raw[0] == 'N') && (raw[1] == 'o' || raw[1] == 'O'))
+    ) {
+        return false;
+    }
+    return true;
+}
+
+// Shared `0-ULP` logical-to-physical KV row resolver supporting both pre-translated
+// `global_indices` (`block_table == nullptr`) and in-register `block_table` page translation.
+DSA_HD void mqa_resolve_single_key(
+    int32_t tok,
+    int32_t req_id,
+    const int32_t* block_table,
+    int64_t bt_stride0,
+    int32_t page_size,
+    int64_t block_stride_rows,
+    int64_t s_kv,
+    int32_t& out_phys_idx,
+    uint8_t& out_valid
+) {
+    int64_t phys_idx = -1;
+    if (block_table != nullptr) {
+        if (tok >= 0 && req_id >= 0) {
+            const int32_t blk = block_table[
+                static_cast<int64_t>(req_id) * bt_stride0 + (tok / page_size)
+            ];
+            if (blk >= 0) {
+                phys_idx = static_cast<int64_t>(blk) * block_stride_rows + (tok % page_size);
+            }
+        }
+    } else {
+        phys_idx = static_cast<int64_t>(tok);
+    }
+    if (phys_idx >= 0 && phys_idx < s_kv) {
+        out_phys_idx = static_cast<int32_t>(phys_idx);
+        out_valid = 1u;
+    } else {
+        out_phys_idx = -1;
+        out_valid = 0u;
+    }
+}
+
 struct alignas(16) Pack16 {
     uint32_t w[4];
 };
+
+struct MqaDynamicSmem {
+    float q[kMqaBlockH][kMqaHeadDim + 4];           // 16 * 260 * 4 = 16,640 B (bank-conflict-free)
+    float p[2][kMqaBlockH][kMqaBlockI + 1];         // 2 * 16 * 65 * 4 = 8,320 B (+1 pad eliminates 2-way bank conflict!)
+    float alpha[kMqaBlockH];                        // 64 B
+    int32_t chunk_indices[2][kMqaBlockI];           // 512 B
+    uint8_t valid_flags[2][kMqaBlockI];             // 128 B
+    uint32_t valid_mask[2][2];                      // 16 B (64-bit chunk validity mask -> short-circuits all-`-1` chunks)
+    alignas(16) uint64_t mbar_full[2];              // 16 B (TMA producer -> math warps mbarrier)
+    alignas(16) uint64_t mbar_empty[2];             // 16 B (math warps -> TMA producer mbarrier)
+    alignas(16) uint8_t kv_buf[2][kMqaBlockI * kMqaFp8SmemStride];  // 2 * 34,816 = 69,632 B
+};
+// Total dynamic SMEM = 95,344 B <= 99 KiB (101,376 B) SM120/SM121 per-block limit!
+static_assert(sizeof(MqaDynamicSmem) <= 99 * 1024, "MqaDynamicSmem exceeds SM121 99 KiB limit");
+static_assert((kMqaFp8RowBytes % 16) == 0, "fp8_ds_mla row must be 16B multiple for 1D TMA");
+static_assert((kMqaFp8SmemStride % 16) == 0, "SMEM row stride must be 16B multiple for 1D TMA");
 
 static inline size_t dsa_align_up_256(size_t n) {
     return (n + 255u) & ~size_t(255u);
@@ -65,7 +152,7 @@ __device__ __forceinline__ void sm121_cp_async_16(
     const void* gmem_src,
     bool pred
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (defined(__NVCC__) || defined(__CUDA__))
     const uint32_t dst_addr = sm121_smem_u32(smem_dst);
     const int src_bytes = pred ? 16 : 0;
     asm volatile(
@@ -74,6 +161,7 @@ __device__ __forceinline__ void sm121_cp_async_16(
         : "memory"
     );
 #else
+    (void)&sm121_smem_u32;
     if (pred) {
         *reinterpret_cast<Pack16*>(smem_dst) = *reinterpret_cast<const Pack16*>(gmem_src);
     } else {
@@ -84,21 +172,21 @@ __device__ __forceinline__ void sm121_cp_async_16(
 }
 
 __device__ __forceinline__ void sm121_cp_async_commit() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (defined(__NVCC__) || defined(__CUDA__))
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
 }
 
 template <int N_WAIT>
 __device__ __forceinline__ void sm121_cp_async_wait() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (defined(__NVCC__) || defined(__CUDA__))
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
 #endif
 }
 
 __device__ __forceinline__ uint32_t sm121_warp_redux_max_u32(uint32_t val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    uint32_t out;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (defined(__NVCC__) || defined(__CUDA__))
+    uint32_t out = 0u;
     asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(out) : "r"(val));
     return out;
 #else
@@ -975,17 +1063,6 @@ __global__ __launch_bounds__(kIndexerTopKThreads, 1) void sm121_indexer_topk_row
 // PART 3: SM121 `0-ULP` Batch-Invariant Sparse MQA (`BLOCK_I = 64, SEG_CHUNKS = 2`)
 // ============================================================================
 
-struct MqaDynamicSmem {
-    float q[kMqaBlockH][kMqaHeadDim + 4];           // 16 * 260 * 4 = 16,640 B (bank-conflict-free)
-    float p[2][kMqaBlockH][kMqaBlockI + 1];         // 2 * 16 * 65 * 4 = 8,320 B (+1 pad eliminates 2-way bank conflict!)
-    float alpha[kMqaBlockH];                        // 64 B
-    int32_t chunk_indices[2][kMqaBlockI];           // 512 B
-    uint8_t valid_flags[2][kMqaBlockI];             // 128 B
-    alignas(16) uint8_t kv_buf[2][kMqaBlockI * kMqaFp8SmemStride];  // 2 * 34,816 = 69,632 B
-};
-// Total dynamic SMEM = 95,296 B <= 99 KiB (101,376 B) SM120/SM121 per-block limit!
-static_assert(sizeof(MqaDynamicSmem) <= 99 * 1024, "MqaDynamicSmem exceeds SM121 99 KiB limit");
-
 __device__ __forceinline__ void mqa_load_q_block(
     const uint16_t* q_bf16,
     int64_t stride_q_token,
@@ -1016,6 +1093,11 @@ __device__ __forceinline__ void mqa_resolve_chunk_indices(
     const int32_t* row_indices,
     int eff_topk,
     int64_t s_kv,
+    int32_t req_id,
+    const int32_t* block_table,
+    int64_t bt_stride0,
+    int32_t page_size,
+    int64_t block_stride_rows,
     int chunk_start,
     MqaDynamicSmem* sm,
     int meta_slot,
@@ -1026,16 +1108,29 @@ __device__ __forceinline__ void mqa_resolve_chunk_indices(
         int32_t idx = -1;
         uint8_t valid = 0u;
         if (pos < eff_topk) {
-            idx = row_indices[pos];
-            if (idx >= 0 && static_cast<int64_t>(idx) < s_kv) {
-                valid = 1u;
-            } else {
-                idx = -1;
-            }
+            mqa_resolve_single_key(
+                row_indices[pos],
+                req_id,
+                block_table,
+                bt_stride0,
+                page_size,
+                block_stride_rows,
+                s_kv,
+                idx,
+                valid
+            );
         }
         sm->chunk_indices[meta_slot][tx] = idx;
         sm->valid_flags[meta_slot][tx] = valid;
+        const uint32_t vmask = __ballot_sync(0xffffffffu, valid != 0u);
+        if ((tx & 31) == 0) {
+            sm->valid_mask[meta_slot][tx >> 5] = vmask;
+        }
     }
+}
+
+__device__ __forceinline__ bool mqa_chunk_has_any_valid(const MqaDynamicSmem* sm, int meta_slot) {
+    return ((sm->valid_mask[meta_slot][0] | sm->valid_mask[meta_slot][1]) != 0u);
 }
 
 // Stage 64 FP8 (`fp8_ds_mla`, 528-byte = 33 x 16B) KV rows into `sm->kv_buf[buf_slot]` via `cp.async`:
@@ -1318,7 +1413,8 @@ __device__ __forceinline__ void mqa_chunk_pv_accum(
 }
 
 // Single-CTA `extend` (`M >= 8`): folds all fixed `(64, 2)` 128-key segments `0 .. num_segments - 1`
-// in registers with double-buffered SM121 `cp.async` staging.
+// in registers with double-buffered SM121 `cp.async` staging, optional in-register `block_table`
+// page translation, and `chunk_any_valid == 0` short-circuiting.
 template <bool IS_FP8>
 __global__ __launch_bounds__(kMqaCtaThreads, 1) void sm121_sparse_mqa_extend_kernel(
     const uint16_t* q_bf16,
@@ -1330,6 +1426,11 @@ __global__ __launch_bounds__(kMqaCtaThreads, 1) void sm121_sparse_mqa_extend_ker
     const int32_t* indices,
     int64_t stride_indices_token,
     const int32_t* topk_length,
+    const int32_t* token_to_req,
+    const int32_t* block_table,
+    int64_t bt_stride0,
+    int32_t page_size,
+    int64_t block_stride_rows,
     uint16_t* out_bf16,
     int64_t stride_out_token,
     int64_t stride_out_head,
@@ -1363,6 +1464,9 @@ __global__ __launch_bounds__(kMqaCtaThreads, 1) void sm121_sparse_mqa_extend_ker
 
     const int active_chunks = (eff_topk + kMqaBlockI - 1) / kMqaBlockI;
     const int32_t* row_indices = indices + static_cast<int64_t>(row) * stride_indices_token;
+    const int32_t req_id = (block_table != nullptr)
+        ? ((token_to_req != nullptr) ? token_to_req[row] : static_cast<int32_t>(row))
+        : 0;
 
     const uintptr_t aligned_addr = (reinterpret_cast<uintptr_t>(kv_u8) + 15u) & ~uintptr_t(15u);
     const uint8_t* aligned_fallback = (s_kv > 0 && stride_kv_bytes >= 32)
@@ -1383,15 +1487,25 @@ __global__ __launch_bounds__(kMqaCtaThreads, 1) void sm121_sparse_mqa_extend_ker
 
     if (active_chunks > 0) {
         if constexpr (IS_FP8) {
-            mqa_resolve_chunk_indices(row_indices, eff_topk, s_kv, 0, sm, 0, tx);
+            mqa_resolve_chunk_indices(
+                row_indices, eff_topk, s_kv, req_id, block_table, bt_stride0,
+                page_size, block_stride_rows, 0, sm, 0, tx
+            );
             if (active_chunks > 1) {
-                mqa_resolve_chunk_indices(row_indices, eff_topk, s_kv, kMqaBlockI, sm, 1, tx);
+                mqa_resolve_chunk_indices(
+                    row_indices, eff_topk, s_kv, req_id, block_table, bt_stride0,
+                    page_size, block_stride_rows, kMqaBlockI, sm, 1, tx
+                );
             }
             __syncthreads();
-            mqa_stage_fp8_chunk_async(kv_u8, aligned_fallback, stride_kv_bytes, sm, 0, 0, aligned_16b, tx);
+            if (mqa_chunk_has_any_valid(sm, 0)) {
+                mqa_stage_fp8_chunk_async(kv_u8, aligned_fallback, stride_kv_bytes, sm, 0, 0, aligned_16b, tx);
+            }
             sm121_cp_async_commit();
             if (active_chunks > 1) {
-                mqa_stage_fp8_chunk_async(kv_u8, aligned_fallback, stride_kv_bytes, sm, 1, 1, aligned_16b, tx);
+                if (mqa_chunk_has_any_valid(sm, 1)) {
+                    mqa_stage_fp8_chunk_async(kv_u8, aligned_fallback, stride_kv_bytes, sm, 1, 1, aligned_16b, tx);
+                }
                 sm121_cp_async_commit();
             }
 
@@ -1416,15 +1530,22 @@ __global__ __launch_bounds__(kMqaCtaThreads, 1) void sm121_sparse_mqa_extend_ker
                 }
                 __syncthreads();
 
-                mqa_chunk_qk_softmax<true>(sm, cur, cur, h0, h_q, sm_scale_log2, m_g, l_g, warp, lane);
-                __syncthreads();
-                mqa_chunk_pv_accum<true>(sm, cur, cur, O_g, warp, lane);
-                __syncthreads();
+                if (mqa_chunk_has_any_valid(sm, cur)) {
+                    mqa_chunk_qk_softmax<true>(sm, cur, cur, h0, h_q, sm_scale_log2, m_g, l_g, warp, lane);
+                    __syncthreads();
+                    mqa_chunk_pv_accum<true>(sm, cur, cur, O_g, warp, lane);
+                    __syncthreads();
+                }
 
                 if (c + 2 < active_chunks) {
-                    mqa_resolve_chunk_indices(row_indices, eff_topk, s_kv, (c + 2) * kMqaBlockI, sm, cur, tx);
+                    mqa_resolve_chunk_indices(
+                        row_indices, eff_topk, s_kv, req_id, block_table, bt_stride0,
+                        page_size, block_stride_rows, (c + 2) * kMqaBlockI, sm, cur, tx
+                    );
                     __syncthreads();
-                    mqa_stage_fp8_chunk_async(kv_u8, aligned_fallback, stride_kv_bytes, sm, cur, cur, aligned_16b, tx);
+                    if (mqa_chunk_has_any_valid(sm, cur)) {
+                        mqa_stage_fp8_chunk_async(kv_u8, aligned_fallback, stride_kv_bytes, sm, cur, cur, aligned_16b, tx);
+                    }
                     sm121_cp_async_commit();
                 }
 
@@ -1435,9 +1556,14 @@ __global__ __launch_bounds__(kMqaCtaThreads, 1) void sm121_sparse_mqa_extend_ker
             }
         } else {
             // BF16 KV double-buffered K/V ping-pong (`K[c]` in `buf[0]`, `V[c]` overlapped into `buf[1]`):
-            mqa_resolve_chunk_indices(row_indices, eff_topk, s_kv, 0, sm, 0, tx);
+            mqa_resolve_chunk_indices(
+                row_indices, eff_topk, s_kv, req_id, block_table, bt_stride0,
+                page_size, block_stride_rows, 0, sm, 0, tx
+            );
             __syncthreads();
-            mqa_stage_bf16_half_async(kv_u8, aligned_fallback, stride_kv_bytes, 0, sm, 0, 0, aligned_16b, tx);
+            if (mqa_chunk_has_any_valid(sm, 0)) {
+                mqa_stage_bf16_half_async(kv_u8, aligned_fallback, stride_kv_bytes, 0, sm, 0, 0, aligned_16b, tx);
+            }
             sm121_cp_async_commit();
 
             for (int c = 0; c < active_chunks; ++c) {
@@ -1458,24 +1584,37 @@ __global__ __launch_bounds__(kMqaCtaThreads, 1) void sm121_sparse_mqa_extend_ker
                 sm121_cp_async_wait<0>();
                 __syncthreads();
 
+                const bool cur_any_valid = mqa_chunk_has_any_valid(sm, meta_cur);
+
                 // Overlapped async fetch of `V[c]` into `buf[1]` + next chunk indices while `Q * K[c]^T` runs:
-                mqa_stage_bf16_half_async(kv_u8, aligned_fallback, stride_kv_bytes, 1, sm, meta_cur, 1, aligned_16b, tx);
-                sm121_cp_async_commit();
+                if (cur_any_valid) {
+                    mqa_stage_bf16_half_async(kv_u8, aligned_fallback, stride_kv_bytes, 1, sm, meta_cur, 1, aligned_16b, tx);
+                    sm121_cp_async_commit();
+                }
                 if (c + 1 < active_chunks) {
-                    mqa_resolve_chunk_indices(row_indices, eff_topk, s_kv, (c + 1) * kMqaBlockI, sm, meta_nxt, tx);
+                    mqa_resolve_chunk_indices(
+                        row_indices, eff_topk, s_kv, req_id, block_table, bt_stride0,
+                        page_size, block_stride_rows, (c + 1) * kMqaBlockI, sm, meta_nxt, tx
+                    );
                 }
 
-                mqa_chunk_qk_softmax<false>(sm, meta_cur, 0, h0, h_q, sm_scale_log2, m_g, l_g, warp, lane);
-                sm121_cp_async_wait<0>();
+                if (cur_any_valid) {
+                    mqa_chunk_qk_softmax<false>(sm, meta_cur, 0, h0, h_q, sm_scale_log2, m_g, l_g, warp, lane);
+                    sm121_cp_async_wait<0>();
+                }
                 __syncthreads();
 
                 // Overlapped async fetch of `K[c + 1]` into `buf[0]` while `P[c] * V[c]` runs:
                 if (c + 1 < active_chunks) {
-                    mqa_stage_bf16_half_async(kv_u8, aligned_fallback, stride_kv_bytes, 0, sm, meta_nxt, 0, aligned_16b, tx);
+                    if (mqa_chunk_has_any_valid(sm, meta_nxt)) {
+                        mqa_stage_bf16_half_async(kv_u8, aligned_fallback, stride_kv_bytes, 0, sm, meta_nxt, 0, aligned_16b, tx);
+                    }
                     sm121_cp_async_commit();
                 }
 
-                mqa_chunk_pv_accum<false>(sm, meta_cur, 1, O_g, warp, lane);
+                if (cur_any_valid) {
+                    mqa_chunk_pv_accum<false>(sm, meta_cur, 1, O_g, warp, lane);
+                }
                 __syncthreads();
 
                 if ((c % kMqaSegChunks) == (kMqaSegChunks - 1) || (c == active_chunks - 1)) {
@@ -1514,8 +1653,8 @@ __global__ __launch_bounds__(kMqaCtaThreads, 1) void sm121_sparse_mqa_extend_ker
     }
 }
 
-// Multi-CTA split-`I` `decode` (`M < 8`): 1 CTA per `(row, head_group, seg)` computing the
-// EXACT SAME 128-key segment `(O_seg, m_seg, l_seg)` (`SEG_CHUNKS = 2` x `BLOCK_I = 64`).
+// Multi-CTA split-`I` `decode` (`M <= decode_max_m`): 1 CTA per `(row, head_group, seg)` computing
+// the EXACT SAME 128-key segment `(O_seg, m_seg, l_seg)` (`SEG_CHUNKS = 2` x `BLOCK_I = 64`).
 template <bool IS_FP8>
 __global__ __launch_bounds__(kMqaCtaThreads, 1) void sm121_sparse_mqa_decode_split_kernel(
     const uint16_t* q_bf16,
@@ -1527,6 +1666,11 @@ __global__ __launch_bounds__(kMqaCtaThreads, 1) void sm121_sparse_mqa_decode_spl
     const int32_t* indices,
     int64_t stride_indices_token,
     const int32_t* topk_length,
+    const int32_t* token_to_req,
+    const int32_t* block_table,
+    int64_t bt_stride0,
+    int32_t page_size,
+    int64_t block_stride_rows,
     float* partial_o,       // [s_q, num_segments, h_q, 256]
     float* partial_stats,   // [s_q, num_segments, h_q, 2]
     int s_q,
@@ -1563,6 +1707,9 @@ __global__ __launch_bounds__(kMqaCtaThreads, 1) void sm121_sparse_mqa_decode_spl
     if (seg_start < eff_topk) {
         const int seg_chunks_active = ((seg_start + kMqaBlockI) < eff_topk) ? 2 : 1;
         const int32_t* row_indices = indices + static_cast<int64_t>(row) * stride_indices_token;
+        const int32_t req_id = (block_table != nullptr)
+            ? ((token_to_req != nullptr) ? token_to_req[row] : static_cast<int32_t>(row))
+            : 0;
 
         const uintptr_t aligned_addr = (reinterpret_cast<uintptr_t>(kv_u8) + 15u) & ~uintptr_t(15u);
         const uint8_t* aligned_fallback = (s_kv > 0 && stride_kv_bytes >= 32)
@@ -1571,37 +1718,58 @@ __global__ __launch_bounds__(kMqaCtaThreads, 1) void sm121_sparse_mqa_decode_spl
         const bool aligned_16b = ((reinterpret_cast<uintptr_t>(kv_u8) & 15u) == 0u)
             && ((static_cast<uint64_t>(stride_kv_bytes) & 15ull) == 0ull);
 
-        mqa_load_q_block(q_bf16, stride_q_token, stride_q_head, row, h0, h_q, sm, tx);
-
         if constexpr (IS_FP8) {
-            mqa_resolve_chunk_indices(row_indices, eff_topk, s_kv, seg_start, sm, 0, tx);
+            mqa_resolve_chunk_indices(
+                row_indices, eff_topk, s_kv, req_id, block_table, bt_stride0,
+                page_size, block_stride_rows, seg_start, sm, 0, tx
+            );
             if (seg_chunks_active > 1) {
-                mqa_resolve_chunk_indices(row_indices, eff_topk, s_kv, seg_start + kMqaBlockI, sm, 1, tx);
+                mqa_resolve_chunk_indices(
+                    row_indices, eff_topk, s_kv, req_id, block_table, bt_stride0,
+                    page_size, block_stride_rows, seg_start + kMqaBlockI, sm, 1, tx
+                );
             }
             __syncthreads();
-            mqa_stage_fp8_chunk_async(kv_u8, aligned_fallback, stride_kv_bytes, sm, 0, 0, aligned_16b, tx);
-            sm121_cp_async_commit();
-            if (seg_chunks_active > 1) {
-                mqa_stage_fp8_chunk_async(kv_u8, aligned_fallback, stride_kv_bytes, sm, 1, 1, aligned_16b, tx);
-                sm121_cp_async_commit();
-            }
-
-            for (int c = 0; c < seg_chunks_active; ++c) {
-                if (c + 1 < seg_chunks_active) {
-                    sm121_cp_async_wait<1>();
-                } else {
-                    sm121_cp_async_wait<0>();
+            const bool valid0 = mqa_chunk_has_any_valid(sm, 0);
+            const bool valid1 = (seg_chunks_active > 1) && mqa_chunk_has_any_valid(sm, 1);
+            if (valid0 || valid1) {
+                mqa_load_q_block(q_bf16, stride_q_token, stride_q_head, row, h0, h_q, sm, tx);
+                if (valid0) {
+                    mqa_stage_fp8_chunk_async(kv_u8, aligned_fallback, stride_kv_bytes, sm, 0, 0, aligned_16b, tx);
                 }
-                __syncthreads();
-                mqa_chunk_qk_softmax<true>(sm, c, c, h0, h_q, sm_scale_log2, m_g, l_g, warp, lane);
-                __syncthreads();
-                mqa_chunk_pv_accum<true>(sm, c, c, O_g, warp, lane);
-                __syncthreads();
+                sm121_cp_async_commit();
+                if (seg_chunks_active > 1) {
+                    if (valid1) {
+                        mqa_stage_fp8_chunk_async(kv_u8, aligned_fallback, stride_kv_bytes, sm, 1, 1, aligned_16b, tx);
+                    }
+                    sm121_cp_async_commit();
+                }
+
+                for (int c = 0; c < seg_chunks_active; ++c) {
+                    if (c + 1 < seg_chunks_active) {
+                        sm121_cp_async_wait<1>();
+                    } else {
+                        sm121_cp_async_wait<0>();
+                    }
+                    __syncthreads();
+                    if (mqa_chunk_has_any_valid(sm, c)) {
+                        mqa_chunk_qk_softmax<true>(sm, c, c, h0, h_q, sm_scale_log2, m_g, l_g, warp, lane);
+                        __syncthreads();
+                        mqa_chunk_pv_accum<true>(sm, c, c, O_g, warp, lane);
+                        __syncthreads();
+                    }
+                }
             }
         } else {
-            mqa_resolve_chunk_indices(row_indices, eff_topk, s_kv, seg_start, sm, 0, tx);
+            mqa_load_q_block(q_bf16, stride_q_token, stride_q_head, row, h0, h_q, sm, tx);
+            mqa_resolve_chunk_indices(
+                row_indices, eff_topk, s_kv, req_id, block_table, bt_stride0,
+                page_size, block_stride_rows, seg_start, sm, 0, tx
+            );
             __syncthreads();
-            mqa_stage_bf16_half_async(kv_u8, aligned_fallback, stride_kv_bytes, 0, sm, 0, 0, aligned_16b, tx);
+            if (mqa_chunk_has_any_valid(sm, 0)) {
+                mqa_stage_bf16_half_async(kv_u8, aligned_fallback, stride_kv_bytes, 0, sm, 0, 0, aligned_16b, tx);
+            }
             sm121_cp_async_commit();
 
             for (int c = 0; c < seg_chunks_active; ++c) {
@@ -1609,27 +1777,403 @@ __global__ __launch_bounds__(kMqaCtaThreads, 1) void sm121_sparse_mqa_decode_spl
                 const int meta_nxt = meta_cur ^ 1;
                 sm121_cp_async_wait<0>();
                 __syncthreads();
-                mqa_stage_bf16_half_async(kv_u8, aligned_fallback, stride_kv_bytes, 1, sm, meta_cur, 1, aligned_16b, tx);
-                sm121_cp_async_commit();
+                const bool cur_any_valid = mqa_chunk_has_any_valid(sm, meta_cur);
+                if (cur_any_valid) {
+                    mqa_stage_bf16_half_async(kv_u8, aligned_fallback, stride_kv_bytes, 1, sm, meta_cur, 1, aligned_16b, tx);
+                    sm121_cp_async_commit();
+                }
                 if (c + 1 < seg_chunks_active) {
-                    mqa_resolve_chunk_indices(row_indices, eff_topk, s_kv, seg_start + kMqaBlockI, sm, meta_nxt, tx);
+                    mqa_resolve_chunk_indices(
+                        row_indices, eff_topk, s_kv, req_id, block_table, bt_stride0,
+                        page_size, block_stride_rows, seg_start + kMqaBlockI, sm, meta_nxt, tx
+                    );
                 }
 
-                mqa_chunk_qk_softmax<false>(sm, meta_cur, 0, h0, h_q, sm_scale_log2, m_g, l_g, warp, lane);
-                sm121_cp_async_wait<0>();
+                if (cur_any_valid) {
+                    mqa_chunk_qk_softmax<false>(sm, meta_cur, 0, h0, h_q, sm_scale_log2, m_g, l_g, warp, lane);
+                    sm121_cp_async_wait<0>();
+                }
                 __syncthreads();
 
                 if (c + 1 < seg_chunks_active) {
-                    mqa_stage_bf16_half_async(kv_u8, aligned_fallback, stride_kv_bytes, 0, sm, meta_nxt, 0, aligned_16b, tx);
+                    if (mqa_chunk_has_any_valid(sm, meta_nxt)) {
+                        mqa_stage_bf16_half_async(kv_u8, aligned_fallback, stride_kv_bytes, 0, sm, meta_nxt, 0, aligned_16b, tx);
+                    }
                     sm121_cp_async_commit();
                 }
-                mqa_chunk_pv_accum<false>(sm, meta_cur, 1, O_g, warp, lane);
+                if (cur_any_valid) {
+                    mqa_chunk_pv_accum<false>(sm, meta_cur, 1, O_g, warp, lane);
+                }
                 __syncthreads();
             }
         }
     }
 
     // Write unnormalized base-2 segment state `(O_g, m_g, l_g)` to workspace:
+    const int d0 = lane * 8;
+    #pragma unroll
+    for (int sub_h = 0; sub_h < 2; ++sub_h) {
+        const int hg = h0 + warp * 2 + sub_h;
+        if (hg < h_q) {
+            const int64_t base_idx = (static_cast<int64_t>(row) * num_segments + seg) * h_q + hg;
+            float* dst_po = partial_o + base_idx * kMqaHeadDim + d0;
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                dst_po[v] = O_g[sub_h][v];
+            }
+            if (lane == 0) {
+                partial_stats[base_idx * 2 + 0] = m_g[sub_h];
+                partial_stats[base_idx * 2 + 1] = l_g[sub_h];
+            }
+        }
+    }
+}
+
+// ============================================================================
+// PART 3B (Track 11B-1): Blackwell `sm_121a` Warp-Specialized (`8 + 1` Warps =
+// `288` Threads) 1D Hardware TMA (`cp.async.bulk`) `sm121_sparse_mqa` (`fp8_ds_mla`,
+// `<= 64` x `528 B` TMA ops/chunk vs `2,112` `LDGSTS` = `33x` G2S op reduction!)
+// ============================================================================
+
+__device__ __forceinline__ void mqa_tma_producer_warp_loop(
+    const uint8_t* kv_u8,
+    int64_t stride_kv_bytes,
+    int64_t s_kv,
+    const int32_t* row_indices,
+    int eff_topk,
+    int32_t req_id,
+    const int32_t* block_table,
+    int64_t bt_stride0,
+    int32_t page_size,
+    int64_t block_stride_rows,
+    int c_begin,
+    int n_chunks,
+    MqaDynamicSmem* sm,
+    int io_lane
+) {
+    for (int step = 0; step < n_chunks; ++step) {
+        const int buf = step & 1;
+        if (step >= 2) {
+            const uint32_t empty_parity = static_cast<uint32_t>(((step - 2) >> 1) & 1);
+            spark_nemochonk_tma::mbarrier_wait_parity(&sm->mbar_empty[buf], empty_parity);
+        }
+
+        const int chunk_start = (c_begin + step) * kMqaBlockI;
+        const int pos0 = chunk_start + io_lane;
+        const int pos1 = chunk_start + 32 + io_lane;
+
+        int32_t phys0 = -1;
+        uint8_t val0 = 0u;
+        if (pos0 < eff_topk) {
+            mqa_resolve_single_key(
+                row_indices[pos0], req_id, block_table, bt_stride0,
+                page_size, block_stride_rows, s_kv, phys0, val0
+            );
+        }
+
+        int32_t phys1 = -1;
+        uint8_t val1 = 0u;
+        if (pos1 < eff_topk) {
+            mqa_resolve_single_key(
+                row_indices[pos1], req_id, block_table, bt_stride0,
+                page_size, block_stride_rows, s_kv, phys1, val1
+            );
+        }
+
+        const uint32_t vmask0 = __ballot_sync(0xffffffffu, val0 != 0u);
+        const uint32_t vmask1 = __ballot_sync(0xffffffffu, val1 != 0u);
+        const uint32_t n_valid = static_cast<uint32_t>(__popc(vmask0) + __popc(vmask1));
+
+        if (io_lane == 0) {
+            spark_nemochonk_tma::mbarrier_expect_tx_only(
+                &sm->mbar_full[buf],
+                n_valid * static_cast<uint32_t>(kMqaFp8RowBytes)
+            );
+        }
+        __syncwarp();
+
+        uint8_t* dst_base = sm->kv_buf[buf];
+        if (val0 != 0u) {
+            spark_nemochonk_tma::cp_async_bulk_g2s(
+                dst_base + io_lane * kMqaFp8SmemStride,
+                kv_u8 + static_cast<int64_t>(phys0) * stride_kv_bytes,
+                static_cast<uint32_t>(kMqaFp8RowBytes),
+                &sm->mbar_full[buf]
+            );
+        }
+        if (val1 != 0u) {
+            spark_nemochonk_tma::cp_async_bulk_g2s(
+                dst_base + (32 + io_lane) * kMqaFp8SmemStride,
+                kv_u8 + static_cast<int64_t>(phys1) * stride_kv_bytes,
+                static_cast<uint32_t>(kMqaFp8RowBytes),
+                &sm->mbar_full[buf]
+            );
+        }
+
+        sm->valid_flags[buf][io_lane] = val0;
+        sm->valid_flags[buf][32 + io_lane] = val1;
+        if (io_lane == 0) {
+            sm->valid_mask[buf][0] = vmask0;
+            sm->valid_mask[buf][1] = vmask1;
+        }
+
+        // MANDATORY CTA-scope fence + warp sync before `mbarrier_arrive` so generic-proxy
+        // `st.shared` metadata writes (`valid_flags`, `valid_mask`) are ordered before release!
+        spark_nemochonk_tma::tma_fence_acq_rel_cta();
+        __syncwarp();
+        if (io_lane == 0) {
+            spark_nemochonk_tma::mbarrier_arrive_u64(&sm->mbar_full[buf]);
+        }
+    }
+}
+
+__global__ __launch_bounds__(288, 1) void sm121_sparse_mqa_extend_tma_kernel(
+    const uint16_t* q_bf16,
+    int64_t stride_q_token,
+    int64_t stride_q_head,
+    const uint8_t* kv_u8,
+    int64_t stride_kv_bytes,
+    int64_t s_kv,
+    const int32_t* indices,
+    int64_t stride_indices_token,
+    const int32_t* topk_length,
+    const int32_t* token_to_req,
+    const int32_t* block_table,
+    int64_t bt_stride0,
+    int32_t page_size,
+    int64_t block_stride_rows,
+    uint16_t* out_bf16,
+    int64_t stride_out_token,
+    int64_t stride_out_head,
+    float* max_logits_out,
+    float* lse_out,
+    int64_t stride_lse_token,
+    int64_t stride_lse_head,
+    int s_q,
+    int h_q,
+    int index_topk,
+    float sm_scale_log2
+) {
+    extern __shared__ uint8_t raw_smem[];
+    MqaDynamicSmem* sm = reinterpret_cast<MqaDynamicSmem*>(raw_smem);
+
+    const int row = static_cast<int>(blockIdx.x);
+    const int hg_idx = static_cast<int>(blockIdx.y);
+    if (row >= s_q) return;
+
+    const int h0 = hg_idx * kMqaBlockH;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    int eff_topk = index_topk;
+    if (topk_length != nullptr) {
+        const int tl = topk_length[row];
+        if (tl < eff_topk) eff_topk = tl;
+    }
+    if (eff_topk < 0) eff_topk = 0;
+
+    const int active_chunks = (eff_topk + kMqaBlockI - 1) / kMqaBlockI;
+
+    if (active_chunks > 0) {
+        if (tid < kMqaCtaThreads) {
+            mqa_load_q_block(q_bf16, stride_q_token, stride_q_head, row, h0, h_q, sm, tid);
+        }
+        if (tid == 0) {
+            spark_nemochonk_tma::mbarrier_init_u64(&sm->mbar_full[0], 1u);
+            spark_nemochonk_tma::mbarrier_init_u64(&sm->mbar_full[1], 1u);
+            spark_nemochonk_tma::mbarrier_init_u64(&sm->mbar_empty[0], 8u);
+            spark_nemochonk_tma::mbarrier_init_u64(&sm->mbar_empty[1], 8u);
+        }
+        __syncthreads();  // Last CTA-wide sync: Warp 8 & Warps 0..7 diverge cleanly below!
+
+        if (tid >= kMqaCtaThreads) {
+            const int32_t* row_indices = indices + static_cast<int64_t>(row) * stride_indices_token;
+            const int32_t req_id = (block_table != nullptr)
+                ? ((token_to_req != nullptr) ? token_to_req[row] : static_cast<int32_t>(row))
+                : 0;
+            mqa_tma_producer_warp_loop(
+                kv_u8, stride_kv_bytes, s_kv, row_indices, eff_topk,
+                req_id, block_table, bt_stride0, page_size, block_stride_rows,
+                0, active_chunks, sm, tid - kMqaCtaThreads
+            );
+            return;
+        }
+    } else if (tid >= kMqaCtaThreads) {
+        return;
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float M_acc[2] = {dsa_neg_inf(), dsa_neg_inf()};
+    float L_acc[2] = {0.0f, 0.0f};
+    float O_acc[2][8] = {};
+
+    float m_g[2] = {dsa_neg_inf(), dsa_neg_inf()};
+    float l_g[2] = {0.0f, 0.0f};
+    float O_g[2][8] = {};
+
+    for (int c = 0; c < active_chunks; ++c) {
+        const int buf = c & 1;
+        const uint32_t full_parity = static_cast<uint32_t>((c >> 1) & 1);
+
+        if ((c % kMqaSegChunks) == 0) {
+            m_g[0] = dsa_neg_inf();
+            m_g[1] = dsa_neg_inf();
+            l_g[0] = 0.0f;
+            l_g[1] = 0.0f;
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                O_g[0][v] = 0.0f;
+                O_g[1][v] = 0.0f;
+            }
+        }
+
+        spark_nemochonk_tma::mbarrier_wait_parity(&sm->mbar_full[buf], full_parity);
+
+        if (mqa_chunk_has_any_valid(sm, buf)) {
+            mqa_chunk_qk_softmax<true>(sm, buf, buf, h0, h_q, sm_scale_log2, m_g, l_g, warp, lane);
+            // Synchronize ONLY the 256 math threads (`bar.sync 1, 256;`) — NEVER `__syncthreads()`!
+            spark_nemochonk_tma::math_warps_sync_256();
+            mqa_chunk_pv_accum<true>(sm, buf, buf, O_g, warp, lane);
+        }
+
+        spark_nemochonk_tma::tma_fence_view_async_shared();
+        __syncwarp();
+        if (lane == 0) {
+            spark_nemochonk_tma::mbarrier_arrive_u64(&sm->mbar_empty[buf]);
+        }
+
+        if ((c % kMqaSegChunks) == (kMqaSegChunks - 1) || (c == active_chunks - 1)) {
+            dsa_mqa_fold_segment_8(M_acc[0], L_acc[0], O_acc[0], m_g[0], l_g[0], O_g[0]);
+            dsa_mqa_fold_segment_8(M_acc[1], L_acc[1], O_acc[1], m_g[1], l_g[1], O_g[1]);
+        }
+    }
+
+    const int d0 = lane * 8;
+    #pragma unroll
+    for (int sub_h = 0; sub_h < 2; ++sub_h) {
+        const int hg = h0 + warp * 2 + sub_h;
+        if (hg < h_q) {
+            uint16_t obf[8];
+            float max_l = dsa_neg_inf();
+            float lse_v = dsa_pos_inf();
+            dsa_mqa_finalize_8(M_acc[sub_h], L_acc[sub_h], O_acc[sub_h], obf, max_l, lse_v);
+            uint16_t* dst_o = out_bf16
+                + static_cast<int64_t>(row) * stride_out_token
+                + static_cast<int64_t>(hg) * stride_out_head
+                + d0;
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                dst_o[v] = obf[v];
+            }
+            if (lane == 0) {
+                const int64_t loff = static_cast<int64_t>(row) * stride_lse_token
+                    + static_cast<int64_t>(hg) * stride_lse_head;
+                lse_out[loff] = lse_v;
+                max_logits_out[loff] = max_l;
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(288, 1) void sm121_sparse_mqa_decode_split_tma_kernel(
+    const uint16_t* q_bf16,
+    int64_t stride_q_token,
+    int64_t stride_q_head,
+    const uint8_t* kv_u8,
+    int64_t stride_kv_bytes,
+    int64_t s_kv,
+    const int32_t* indices,
+    int64_t stride_indices_token,
+    const int32_t* topk_length,
+    const int32_t* token_to_req,
+    const int32_t* block_table,
+    int64_t bt_stride0,
+    int32_t page_size,
+    int64_t block_stride_rows,
+    float* partial_o,       // [s_q, num_segments, h_q, 256]
+    float* partial_stats,   // [s_q, num_segments, h_q, 2]
+    int s_q,
+    int h_q,
+    int index_topk,
+    int num_segments,
+    float sm_scale_log2
+) {
+    extern __shared__ uint8_t raw_smem[];
+    MqaDynamicSmem* sm = reinterpret_cast<MqaDynamicSmem*>(raw_smem);
+
+    const int row = static_cast<int>(blockIdx.x);
+    const int hg_idx = static_cast<int>(blockIdx.y);
+    const int seg = static_cast<int>(blockIdx.z);
+    if (row >= s_q || seg >= num_segments) return;
+
+    const int h0 = hg_idx * kMqaBlockH;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    int eff_topk = index_topk;
+    if (topk_length != nullptr) {
+        const int tl = topk_length[row];
+        if (tl < eff_topk) eff_topk = tl;
+    }
+    if (eff_topk < 0) eff_topk = 0;
+
+    const int seg_start = seg * kMqaSegmentKeys;
+    const int seg_chunks_active = (seg_start < eff_topk)
+        ? (((seg_start + kMqaBlockI) < eff_topk) ? 2 : 1)
+        : 0;
+
+    if (seg_chunks_active > 0) {
+        if (tid < kMqaCtaThreads) {
+            mqa_load_q_block(q_bf16, stride_q_token, stride_q_head, row, h0, h_q, sm, tid);
+        }
+        if (tid == 0) {
+            spark_nemochonk_tma::mbarrier_init_u64(&sm->mbar_full[0], 1u);
+            spark_nemochonk_tma::mbarrier_init_u64(&sm->mbar_full[1], 1u);
+            spark_nemochonk_tma::mbarrier_init_u64(&sm->mbar_empty[0], 8u);
+            spark_nemochonk_tma::mbarrier_init_u64(&sm->mbar_empty[1], 8u);
+        }
+        __syncthreads();
+
+        if (tid >= kMqaCtaThreads) {
+            const int32_t* row_indices = indices + static_cast<int64_t>(row) * stride_indices_token;
+            const int32_t req_id = (block_table != nullptr)
+                ? ((token_to_req != nullptr) ? token_to_req[row] : static_cast<int32_t>(row))
+                : 0;
+            mqa_tma_producer_warp_loop(
+                kv_u8, stride_kv_bytes, s_kv, row_indices, eff_topk,
+                req_id, block_table, bt_stride0, page_size, block_stride_rows,
+                seg * kMqaSegChunks, seg_chunks_active, sm, tid - kMqaCtaThreads
+            );
+            return;
+        }
+    } else if (tid >= kMqaCtaThreads) {
+        return;
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float m_g[2] = {dsa_neg_inf(), dsa_neg_inf()};
+    float l_g[2] = {0.0f, 0.0f};
+    float O_g[2][8] = {};
+
+    for (int c = 0; c < seg_chunks_active; ++c) {
+        const int buf = c & 1;
+        spark_nemochonk_tma::mbarrier_wait_parity(&sm->mbar_full[buf], 0u);
+
+        if (mqa_chunk_has_any_valid(sm, buf)) {
+            mqa_chunk_qk_softmax<true>(sm, buf, buf, h0, h_q, sm_scale_log2, m_g, l_g, warp, lane);
+            spark_nemochonk_tma::math_warps_sync_256();
+            mqa_chunk_pv_accum<true>(sm, buf, buf, O_g, warp, lane);
+        }
+
+        spark_nemochonk_tma::tma_fence_view_async_shared();
+        __syncwarp();
+        if (lane == 0) {
+            spark_nemochonk_tma::mbarrier_arrive_u64(&sm->mbar_empty[buf]);
+        }
+    }
+
     const int d0 = lane * 8;
     #pragma unroll
     for (int sub_h = 0; sub_h < 2; ++sub_h) {
@@ -1743,6 +2287,34 @@ static bool ensure_mqa_smem_configured() {
     return true;
 }
 
+static bool ensure_mqa_tma_smem_configured() {
+#if defined(__NVCC__) && defined(__CUDA_ARCH_LIST__) && (__CUDA_ARCH_LIST__ < 1200)
+    return false;
+#else
+    static int s_tma_state = -1;
+    if (s_tma_state >= 0) return (s_tma_state == 1);
+    const int smem_bytes = static_cast<int>(sizeof(MqaDynamicSmem));
+    if (cudaFuncSetAttribute(
+            sm121_sparse_mqa_extend_tma_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            smem_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        s_tma_state = 0;
+        return false;
+    }
+    if (cudaFuncSetAttribute(
+            sm121_sparse_mqa_decode_split_tma_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            smem_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        s_tma_state = 0;
+        return false;
+    }
+    s_tma_state = 1;
+    return true;
+#endif
+}
+
 static void ensure_indexer_smem_carveout() {
     static std::atomic<uint64_t> s_carveout_mask{0};
     int dev = 0;
@@ -1784,7 +2356,7 @@ static void ensure_indexer_smem_carveout() {
 // ============================================================================
 
 __device__ __forceinline__ void dsa_fence_acq_rel_gpu() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700) && (defined(__NVCC__) || defined(__CUDA__))
     asm volatile("fence.acq_rel.gpu;" ::: "memory");
 #else
     __threadfence();
@@ -1792,8 +2364,8 @@ __device__ __forceinline__ void dsa_fence_acq_rel_gpu() {
 }
 
 __device__ __forceinline__ uint32_t dsa_atomic_inc_acq_rel_gpu_u32(uint32_t* addr, uint32_t limit) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    uint32_t prior;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700) && (defined(__NVCC__) || defined(__CUDA__))
+    uint32_t prior = 0u;
     asm volatile(
         "atom.acq_rel.gpu.global.inc.u32 %0, [%1], %2;"
         : "=r"(prior)
@@ -1807,7 +2379,7 @@ __device__ __forceinline__ uint32_t dsa_atomic_inc_acq_rel_gpu_u32(uint32_t* add
 }
 
 __device__ __forceinline__ void dsa_st_global_coherent_u16(uint16_t* dst, uint16_t v) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && (defined(__NVCC__) || defined(__CUDA__))
     asm volatile("st.global.u16 [%0], %1;" :: "l"(dst), "h"(v) : "memory");
 #else
     *dst = v;
@@ -1815,8 +2387,8 @@ __device__ __forceinline__ void dsa_st_global_coherent_u16(uint16_t* dst, uint16
 }
 
 __device__ __forceinline__ uint32_t dsa_ld_global_coherent_u32(const uint32_t* src) {
-#if defined(__CUDA_ARCH__)
-    uint32_t v;
+#if defined(__CUDA_ARCH__) && (defined(__NVCC__) || defined(__CUDA__))
+    uint32_t v = 0u;
     asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(src) : "memory");
     return v;
 #else
@@ -1825,9 +2397,9 @@ __device__ __forceinline__ uint32_t dsa_ld_global_coherent_u32(const uint32_t* s
 }
 
 __device__ __forceinline__ uint2 dsa_ld_stream_u2(const void* src) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (defined(__NVCC__) || defined(__CUDA__))
     if ((reinterpret_cast<uintptr_t>(src) & 7u) == 0u) {
-        uint2 v;
+        uint2 v = {0u, 0u};
         asm(
             "ld.global.cs.v2.u32 {%0, %1}, [%2];"
             : "=r"(v.x), "=r"(v.y)
@@ -1844,8 +2416,8 @@ __device__ __forceinline__ uint2 dsa_ld_stream_u2(const void* src) {
 }
 
 __device__ __forceinline__ Pack16 dsa_ld_bf16x8_pack16(const uint16_t* src) {
-    Pack16 out;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    Pack16 out = {{0u, 0u, 0u, 0u}};
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (defined(__NVCC__) || defined(__CUDA__))
     if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
         asm(
             "ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -2374,7 +2946,10 @@ void sm121_indexer_q_quant_scale_clear_kernel(
     }
 }
 
-#else  // !__CUDACC__ — Bit-identical C++17 host execution for offline M3 `0-ULP` unit testing
+#endif  // __CUDACC__
+
+#if !defined(__CUDACC__) || defined(SM121_CLANG_HOST_SIM)
+// Bit-identical C++17 host execution for offline M3 `0-ULP` unit testing
 
 static inline float host_warp_tree_sum32_f32(const float (&vals)[32]) {
     float v[32];
@@ -2648,16 +3223,826 @@ static void host_indexer_q_quant_scale_clear(
     }
 }
 
-#endif  // __CUDACC__
+struct alignas(16) HostAlignedMqaSmem {
+    MqaDynamicSmem sm;
+};
+
+static void host_mqa_load_q_block(
+    const uint16_t* q_bf16,
+    int64_t stride_q_token,
+    int64_t stride_q_head,
+    int row,
+    int h0,
+    int h_q,
+    MqaDynamicSmem* sm
+) {
+    for (int h = 0; h < kMqaBlockH; ++h) {
+        for (int d = 0; d < kMqaHeadDim; ++d) {
+            float qv = 0.0f;
+            if (h0 + h < h_q) {
+                qv = dsa_bf16_to_f32(
+                    q_bf16[
+                        static_cast<int64_t>(row) * stride_q_token
+                        + static_cast<int64_t>(h0 + h) * stride_q_head
+                        + d
+                    ]
+                );
+            }
+            sm->q[h][d] = qv;
+        }
+    }
+}
+
+static void host_mqa_resolve_chunk_indices(
+    const int32_t* row_indices,
+    int eff_topk,
+    int64_t s_kv,
+    int32_t req_id,
+    const int32_t* block_table,
+    int64_t bt_stride0,
+    int32_t page_size,
+    int64_t block_stride_rows,
+    int chunk_start,
+    MqaDynamicSmem* sm,
+    int meta_slot
+) {
+    uint32_t vmask0 = 0u;
+    uint32_t vmask1 = 0u;
+    for (int tx = 0; tx < kMqaBlockI; ++tx) {
+        const int pos = chunk_start + tx;
+        int32_t idx = -1;
+        uint8_t valid = 0u;
+        if (pos < eff_topk) {
+            mqa_resolve_single_key(
+                row_indices[pos],
+                req_id,
+                block_table,
+                bt_stride0,
+                page_size,
+                block_stride_rows,
+                s_kv,
+                idx,
+                valid
+            );
+        }
+        sm->chunk_indices[meta_slot][tx] = idx;
+        sm->valid_flags[meta_slot][tx] = valid;
+        if (valid != 0u) {
+            if (tx < 32) {
+                vmask0 |= (1u << tx);
+            } else {
+                vmask1 |= (1u << (tx - 32));
+            }
+        }
+    }
+    sm->valid_mask[meta_slot][0] = vmask0;
+    sm->valid_mask[meta_slot][1] = vmask1;
+}
+
+static void host_mqa_stage_fp8_chunk_simt(
+    const uint8_t* kv_u8,
+    int64_t stride_kv_bytes,
+    MqaDynamicSmem* sm,
+    int meta_slot,
+    int buf_slot
+) {
+    uint8_t* dst_base = sm->kv_buf[buf_slot];
+    for (int i = 0; i < kMqaBlockI; ++i) {
+        uint8_t* dst_row = dst_base + i * kMqaFp8SmemStride;
+        if (sm->valid_flags[meta_slot][i] != 0u) {
+            const int32_t idx = sm->chunk_indices[meta_slot][i];
+            std::memcpy(
+                dst_row,
+                kv_u8 + static_cast<int64_t>(idx) * stride_kv_bytes,
+                kMqaFp8RowBytes
+            );
+        } else {
+            std::memset(dst_row, 0, kMqaFp8RowBytes);
+        }
+    }
+}
+
+static void host_mqa_stage_bf16_half_simt(
+    const uint8_t* kv_u8,
+    int64_t stride_kv_bytes,
+    int part,
+    MqaDynamicSmem* sm,
+    int meta_slot,
+    int buf_slot
+) {
+    uint8_t* dst_base = sm->kv_buf[buf_slot];
+    const int64_t part_off = static_cast<int64_t>(part) * kMqaBf16HalfBytes;
+    for (int i = 0; i < kMqaBlockI; ++i) {
+        uint8_t* dst_row = dst_base + i * kMqaBf16SmemStride;
+        if (sm->valid_flags[meta_slot][i] != 0u) {
+            const int32_t idx = sm->chunk_indices[meta_slot][i];
+            std::memcpy(
+                dst_row,
+                kv_u8 + static_cast<int64_t>(idx) * stride_kv_bytes + part_off,
+                kMqaBf16HalfBytes
+            );
+        } else {
+            std::memset(dst_row, 0, kMqaBf16HalfBytes);
+        }
+    }
+}
+
+// Host simulation of Warp 8 (`tid in [256, 287]`) TMA IO Producer issuing 1 chunk into `buf`:
+static void host_mqa_tma_producer_step(
+    const uint8_t* kv_u8,
+    int64_t stride_kv_bytes,
+    int64_t s_kv,
+    const int32_t* row_indices,
+    int eff_topk,
+    int32_t req_id,
+    const int32_t* block_table,
+    int64_t bt_stride0,
+    int32_t page_size,
+    int64_t block_stride_rows,
+    int c_begin,
+    int step,
+    MqaDynamicSmem* sm
+) {
+    const int buf = step & 1;
+    if (step >= 2) {
+        const uint32_t empty_parity = static_cast<uint32_t>(((step - 2) >> 1) & 1);
+        spark_nemochonk_tma::mbarrier_wait_parity(&sm->mbar_empty[buf], empty_parity);
+    }
+
+    const int chunk_start = (c_begin + step) * kMqaBlockI;
+    int32_t phys0[32];
+    int32_t phys1[32];
+    uint8_t val0[32];
+    uint8_t val1[32];
+    uint32_t vmask0 = 0u;
+    uint32_t vmask1 = 0u;
+
+    for (int io_lane = 0; io_lane < 32; ++io_lane) {
+        const int pos0 = chunk_start + io_lane;
+        const int pos1 = chunk_start + 32 + io_lane;
+        phys0[io_lane] = -1;
+        val0[io_lane] = 0u;
+        if (pos0 < eff_topk) {
+            mqa_resolve_single_key(
+                row_indices[pos0], req_id, block_table, bt_stride0,
+                page_size, block_stride_rows, s_kv, phys0[io_lane], val0[io_lane]
+            );
+        }
+        phys1[io_lane] = -1;
+        val1[io_lane] = 0u;
+        if (pos1 < eff_topk) {
+            mqa_resolve_single_key(
+                row_indices[pos1], req_id, block_table, bt_stride0,
+                page_size, block_stride_rows, s_kv, phys1[io_lane], val1[io_lane]
+            );
+        }
+        if (val0[io_lane] != 0u) vmask0 |= (1u << io_lane);
+        if (val1[io_lane] != 0u) vmask1 |= (1u << io_lane);
+    }
+
+    const uint32_t n_valid = static_cast<uint32_t>(
+        __builtin_popcount(vmask0) + __builtin_popcount(vmask1)
+    );
+    spark_nemochonk_tma::mbarrier_expect_tx_only(
+        &sm->mbar_full[buf],
+        n_valid * static_cast<uint32_t>(kMqaFp8RowBytes)
+    );
+
+    uint8_t* dst_base = sm->kv_buf[buf];
+    for (int io_lane = 0; io_lane < 32; ++io_lane) {
+        if (val0[io_lane] != 0u) {
+            spark_nemochonk_tma::cp_async_bulk_g2s(
+                dst_base + io_lane * kMqaFp8SmemStride,
+                kv_u8 + static_cast<int64_t>(phys0[io_lane]) * stride_kv_bytes,
+                static_cast<uint32_t>(kMqaFp8RowBytes),
+                &sm->mbar_full[buf]
+            );
+        }
+        if (val1[io_lane] != 0u) {
+            spark_nemochonk_tma::cp_async_bulk_g2s(
+                dst_base + (32 + io_lane) * kMqaFp8SmemStride,
+                kv_u8 + static_cast<int64_t>(phys1[io_lane]) * stride_kv_bytes,
+                static_cast<uint32_t>(kMqaFp8RowBytes),
+                &sm->mbar_full[buf]
+            );
+        }
+        sm->valid_flags[buf][io_lane] = val0[io_lane];
+        sm->valid_flags[buf][32 + io_lane] = val1[io_lane];
+    }
+    sm->valid_mask[buf][0] = vmask0;
+    sm->valid_mask[buf][1] = vmask1;
+
+    spark_nemochonk_tma::tma_fence_acq_rel_cta();
+    spark_nemochonk_tma::mbarrier_arrive_u64(&sm->mbar_full[buf]);
+}
+
+template <bool IS_FP8>
+static void host_mqa_chunk_qk_softmax_8warps(
+    MqaDynamicSmem* sm,
+    int meta_slot,
+    int k_buf_slot,
+    int h0,
+    int h_q,
+    float sm_scale_log2,
+    float (&m_g)[8][2],
+    float (&l_g)[8][2]
+) {
+    const uint8_t* k_base = sm->kv_buf[k_buf_slot];
+    const float ninf = dsa_neg_inf();
+
+    for (int warp = 0; warp < 8; ++warp) {
+        float lane_scores[32][2][2];
+        float lane_sv0[32][2];
+        float lane_sv1[32][2];
+
+        for (int lane = 0; lane < 32; ++lane) {
+            lane_scores[lane][0][0] = ninf;
+            lane_scores[lane][0][1] = ninf;
+            lane_scores[lane][1][0] = ninf;
+            lane_scores[lane][1][1] = ninf;
+            lane_sv0[lane][0] = 1.0f;
+            lane_sv0[lane][1] = 1.0f;
+            lane_sv1[lane][0] = 1.0f;
+            lane_sv1[lane][1] = 1.0f;
+
+            for (int sub_i = 0; sub_i < 2; ++sub_i) {
+                const int key_i = lane + sub_i * 32;
+                if (sm->valid_flags[meta_slot][key_i] == 0u) continue;
+
+                float dot0[2] = {0.0f, 0.0f};
+                float dot1[2] = {0.0f, 0.0f};
+
+                if constexpr (IS_FP8) {
+                    const uint8_t* row_ptr = k_base + key_i * kMqaFp8SmemStride;
+                    float sk0 = 0.0f, sk1 = 0.0f;
+                    std::memcpy(&sk0, row_ptr + 512, sizeof(float));
+                    std::memcpy(&sk1, row_ptr + 516, sizeof(float));
+                    std::memcpy(&lane_sv0[lane][sub_i], row_ptr + 520, sizeof(float));
+                    std::memcpy(&lane_sv1[lane][sub_i], row_ptr + 524, sizeof(float));
+
+                    for (int c16 = 0; c16 < 8; ++c16) {
+                        Pack16 pk0, pk1;
+                        std::memcpy(&pk0, row_ptr + c16 * 16, sizeof(Pack16));
+                        std::memcpy(&pk1, row_ptr + 128 + c16 * 16, sizeof(Pack16));
+                        const int d0 = c16 * 16;
+                        for (int q4 = 0; q4 < 4; ++q4) {
+                            float kf0[4], kf1[4];
+                            dsa_fp8x4_e4m3fn_to_f32x4(pk0.w[q4], kf0[0], kf0[1], kf0[2], kf0[3]);
+                            dsa_fp8x4_e4m3fn_to_f32x4(pk1.w[q4], kf1[0], kf1[1], kf1[2], kf1[3]);
+                            const int du = d0 + q4 * 4;
+                            for (int b4 = 0; b4 < 4; ++b4) {
+                                dot0[0] = dsa_fmaf_rn(sm->q[warp * 2 + 0][du + b4], kf0[b4], dot0[0]);
+                                dot0[1] = dsa_fmaf_rn(sm->q[warp * 2 + 1][du + b4], kf0[b4], dot0[1]);
+                                dot1[0] = dsa_fmaf_rn(sm->q[warp * 2 + 0][128 + du + b4], kf1[b4], dot1[0]);
+                                dot1[1] = dsa_fmaf_rn(sm->q[warp * 2 + 1][128 + du + b4], kf1[b4], dot1[1]);
+                            }
+                        }
+                    }
+                    for (int sub_h = 0; sub_h < 2; ++sub_h) {
+                        const int hg = h0 + warp * 2 + sub_h;
+                        if (hg < h_q) {
+                            const float qk_unscaled = dsa_fmaf_rn(
+                                dot0[sub_h], sk0, dsa_fmul_rn(dot1[sub_h], sk1)
+                            );
+                            lane_scores[lane][sub_h][sub_i] = dsa_fmul_rn(qk_unscaled, sm_scale_log2);
+                        }
+                    }
+                } else {
+                    const uint8_t* row_ptr = k_base + key_i * kMqaBf16SmemStride;
+                    for (int c8 = 0; c8 < 16; ++c8) {
+                        Pack16 pk0, pk1;
+                        std::memcpy(&pk0, row_ptr + c8 * 16, sizeof(Pack16));
+                        std::memcpy(&pk1, row_ptr + 256 + c8 * 16, sizeof(Pack16));
+                        const int d0 = c8 * 8;
+                        for (int u = 0; u < 8; ++u) {
+                            const uint16_t b0_u = static_cast<uint16_t>(
+                                (pk0.w[u >> 1] >> ((u & 1) * 16)) & 0xFFFFu
+                            );
+                            const uint16_t b1_u = static_cast<uint16_t>(
+                                (pk1.w[u >> 1] >> ((u & 1) * 16)) & 0xFFFFu
+                            );
+                            const float kf0 = dsa_bf16_to_f32(b0_u);
+                            const float kf1 = dsa_bf16_to_f32(b1_u);
+                            dot0[0] = dsa_fmaf_rn(sm->q[warp * 2 + 0][d0 + u], kf0, dot0[0]);
+                            dot0[1] = dsa_fmaf_rn(sm->q[warp * 2 + 1][d0 + u], kf0, dot0[1]);
+                            dot1[0] = dsa_fmaf_rn(sm->q[warp * 2 + 0][128 + d0 + u], kf1, dot1[0]);
+                            dot1[1] = dsa_fmaf_rn(sm->q[warp * 2 + 1][128 + d0 + u], kf1, dot1[1]);
+                        }
+                    }
+                    for (int sub_h = 0; sub_h < 2; ++sub_h) {
+                        const int hg = h0 + warp * 2 + sub_h;
+                        if (hg < h_q) {
+                            const float qk_unscaled = dsa_fadd_rn(dot0[sub_h], dot1[sub_h]);
+                            lane_scores[lane][sub_h][sub_i] = dsa_fmul_rn(qk_unscaled, sm_scale_log2);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int sub_h = 0; sub_h < 2; ++sub_h) {
+            const int h_local = warp * 2 + sub_h;
+            float tile_max = ninf;
+            for (int lane = 0; lane < 32; ++lane) {
+                const float pm = dsa_fmax(
+                    lane_scores[lane][sub_h][0],
+                    lane_scores[lane][sub_h][1]
+                );
+                tile_max = dsa_fmax(tile_max, pm);
+            }
+            const float m_prev = m_g[warp][sub_h];
+            const float m_new = dsa_fmax(m_prev, tile_max);
+            const float alpha = (m_prev == ninf) ? 0.0f : dsa_exp2f(dsa_fsub_rn(m_prev, m_new));
+
+            float pair_sums[32];
+            for (int lane = 0; lane < 32; ++lane) {
+                const float s0 = lane_scores[lane][sub_h][0];
+                const float s1 = lane_scores[lane][sub_h][1];
+                const float p0 = (s0 == ninf) ? 0.0f : dsa_exp2f(dsa_fsub_rn(s0, m_new));
+                const float p1 = (s1 == ninf) ? 0.0f : dsa_exp2f(dsa_fsub_rn(s1, m_new));
+                pair_sums[lane] = dsa_fadd_rn(p0, p1);
+                if constexpr (IS_FP8) {
+                    sm->p[0][h_local][lane]      = dsa_round_bf16_f32(dsa_fmul_rn(p0, lane_sv0[lane][0]));
+                    sm->p[0][h_local][lane + 32] = dsa_round_bf16_f32(dsa_fmul_rn(p1, lane_sv0[lane][1]));
+                    sm->p[1][h_local][lane]      = dsa_round_bf16_f32(dsa_fmul_rn(p0, lane_sv1[lane][0]));
+                    sm->p[1][h_local][lane + 32] = dsa_round_bf16_f32(dsa_fmul_rn(p1, lane_sv1[lane][1]));
+                } else {
+                    const float pb0 = dsa_round_bf16_f32(p0);
+                    const float pb1 = dsa_round_bf16_f32(p1);
+                    sm->p[0][h_local][lane]      = pb0;
+                    sm->p[0][h_local][lane + 32] = pb1;
+                    sm->p[1][h_local][lane]      = pb0;
+                    sm->p[1][h_local][lane + 32] = pb1;
+                }
+            }
+            const float row_sum = host_warp_tree_sum32_f32(pair_sums);
+            l_g[warp][sub_h] = dsa_fmaf_rn(l_g[warp][sub_h], alpha, row_sum);
+            m_g[warp][sub_h] = m_new;
+            sm->alpha[h_local] = alpha;
+        }
+    }
+}
+
+template <bool IS_FP8>
+static void host_mqa_chunk_pv_accum_8warps(
+    const MqaDynamicSmem* sm,
+    int meta_slot,
+    int v_buf_slot,
+    float (&O_g)[8][2][32][8]
+) {
+    const uint8_t* v_base = sm->kv_buf[v_buf_slot];
+    for (int warp = 0; warp < 8; ++warp) {
+        const int h0_local = warp * 2 + 0;
+        const int h1_local = warp * 2 + 1;
+        const float a0 = sm->alpha[h0_local];
+        const float a1 = sm->alpha[h1_local];
+
+        for (int lane = 0; lane < 32; ++lane) {
+            const int half = lane >> 4;
+            const int d0 = lane * 8;
+            for (int v = 0; v < 8; ++v) {
+                O_g[warp][0][lane][v] = dsa_fmul_rn(O_g[warp][0][lane][v], a0);
+                O_g[warp][1][lane][v] = dsa_fmul_rn(O_g[warp][1][lane][v], a1);
+            }
+
+            for (int i = 0; i < kMqaBlockI; ++i) {
+                if (sm->valid_flags[meta_slot][i] == 0u) continue;
+                const float p0 = sm->p[half][h0_local][i];
+                const float p1 = sm->p[half][h1_local][i];
+
+                float vf[8];
+                if constexpr (IS_FP8) {
+                    const uint8_t* row_v = v_base + i * kMqaFp8SmemStride + 256 + d0;
+                    uint32_t rw0 = 0u, rw1 = 0u;
+                    std::memcpy(&rw0, row_v + 0, sizeof(uint32_t));
+                    std::memcpy(&rw1, row_v + 4, sizeof(uint32_t));
+                    dsa_fp8x4_e4m3fn_to_f32x4(rw0, vf[0], vf[1], vf[2], vf[3]);
+                    dsa_fp8x4_e4m3fn_to_f32x4(rw1, vf[4], vf[5], vf[6], vf[7]);
+                } else {
+                    const uint8_t* row_v = v_base + i * kMqaBf16SmemStride + d0 * 2;
+                    Pack16 pv16;
+                    std::memcpy(&pv16, row_v, sizeof(Pack16));
+                    for (int v = 0; v < 8; ++v) {
+                        const uint16_t bv_u = static_cast<uint16_t>(
+                            (pv16.w[v >> 1] >> ((v & 1) * 16)) & 0xFFFFu
+                        );
+                        vf[v] = dsa_bf16_to_f32(bv_u);
+                    }
+                }
+                for (int v = 0; v < 8; ++v) {
+                    O_g[warp][0][lane][v] = dsa_fmaf_rn(p0, vf[v], O_g[warp][0][lane][v]);
+                    O_g[warp][1][lane][v] = dsa_fmaf_rn(p1, vf[v], O_g[warp][1][lane][v]);
+                }
+            }
+        }
+    }
+}
+
+static void host_run_mqa_segment_range(
+    const uint16_t* q_bf16,
+    int64_t stride_q_token,
+    int64_t stride_q_head,
+    const uint8_t* kv_u8,
+    int64_t stride_kv_bytes,
+    int64_t s_kv,
+    const int32_t* row_indices,
+    int eff_topk,
+    int32_t req_id,
+    const int32_t* block_table,
+    int64_t bt_stride0,
+    int32_t page_size,
+    int64_t block_stride_rows,
+    int row,
+    int h0,
+    int h_q,
+    int c_begin,
+    int n_chunks,
+    float sm_scale_log2,
+    bool is_fp8,
+    bool use_tma,
+    bool fold_segments,
+    MqaDynamicSmem* sm,
+    float (&out_M)[8][2],
+    float (&out_L)[8][2],
+    float (&out_O)[8][2][32][8]
+) {
+    for (int w = 0; w < 8; ++w) {
+        for (int sh = 0; sh < 2; ++sh) {
+            out_M[w][sh] = dsa_neg_inf();
+            out_L[w][sh] = 0.0f;
+            for (int l = 0; l < 32; ++l) {
+                for (int v = 0; v < 8; ++v) {
+                    out_O[w][sh][l][v] = 0.0f;
+                }
+            }
+        }
+    }
+    if (n_chunks <= 0) return;
+
+    host_mqa_load_q_block(q_bf16, stride_q_token, stride_q_head, row, h0, h_q, sm);
+
+    float m_g[8][2];
+    float l_g[8][2];
+    float O_g[8][2][32][8];
+    auto reset_seg = [&]() {
+        for (int w = 0; w < 8; ++w) {
+            for (int sh = 0; sh < 2; ++sh) {
+                m_g[w][sh] = dsa_neg_inf();
+                l_g[w][sh] = 0.0f;
+                for (int l = 0; l < 32; ++l) {
+                    for (int v = 0; v < 8; ++v) {
+                        O_g[w][sh][l][v] = 0.0f;
+                    }
+                }
+            }
+        }
+    };
+    reset_seg();
+
+    if (use_tma) {
+        // Exact 288-thread (`8 + 1` warps) 2-stage TMA + `mbarrier` state-machine pipeline:
+        spark_nemochonk_tma::mbarrier_init_u64(&sm->mbar_full[0], 1u);
+        spark_nemochonk_tma::mbarrier_init_u64(&sm->mbar_full[1], 1u);
+        spark_nemochonk_tma::mbarrier_init_u64(&sm->mbar_empty[0], 8u);
+        spark_nemochonk_tma::mbarrier_init_u64(&sm->mbar_empty[1], 8u);
+
+        // Warp 8 primes double-buffered stages 0 and 1 ahead of Warps 0..7:
+        host_mqa_tma_producer_step(
+            kv_u8, stride_kv_bytes, s_kv, row_indices, eff_topk,
+            req_id, block_table, bt_stride0, page_size, block_stride_rows,
+            c_begin, 0, sm
+        );
+        if (n_chunks > 1) {
+            host_mqa_tma_producer_step(
+                kv_u8, stride_kv_bytes, s_kv, row_indices, eff_topk,
+                req_id, block_table, bt_stride0, page_size, block_stride_rows,
+                c_begin, 1, sm
+            );
+        }
+
+        for (int step = 0; step < n_chunks; ++step) {
+            const int buf = step & 1;
+            const uint32_t full_parity = static_cast<uint32_t>((step >> 1) & 1);
+            if (fold_segments && (step % kMqaSegChunks) == 0) {
+                reset_seg();
+            }
+
+            spark_nemochonk_tma::mbarrier_wait_parity(&sm->mbar_full[buf], full_parity);
+            if ((sm->valid_mask[buf][0] | sm->valid_mask[buf][1]) != 0u) {
+                host_mqa_chunk_qk_softmax_8warps<true>(
+                    sm, buf, buf, h0, h_q, sm_scale_log2, m_g, l_g
+                );
+                spark_nemochonk_tma::math_warps_sync_256();
+                host_mqa_chunk_pv_accum_8warps<true>(sm, buf, buf, O_g);
+            }
+
+            spark_nemochonk_tma::tma_fence_view_async_shared();
+            // `lane == 0` of each of the 8 Math Warps arrives on `mbar_empty[buf]`:
+            for (int w = 0; w < 8; ++w) {
+                spark_nemochonk_tma::mbarrier_arrive_u64(&sm->mbar_empty[buf]);
+            }
+
+            // Warp 8 refills `buf` for `step + 2` once `mbar_empty[buf]` parity flips:
+            if (step + 2 < n_chunks) {
+                host_mqa_tma_producer_step(
+                    kv_u8, stride_kv_bytes, s_kv, row_indices, eff_topk,
+                    req_id, block_table, bt_stride0, page_size, block_stride_rows,
+                    c_begin, step + 2, sm
+                );
+            }
+
+            if (fold_segments && ((step % kMqaSegChunks) == (kMqaSegChunks - 1) || step == n_chunks - 1)) {
+                for (int w = 0; w < 8; ++w) {
+                    for (int sh = 0; sh < 2; ++sh) {
+                        const float m_prior = out_M[w][sh];
+                        const float l_prior = out_L[w][sh];
+                        float m_upd = m_prior;
+                        float l_upd = l_prior;
+                        for (int l = 0; l < 32; ++l) {
+                            m_upd = m_prior;
+                            l_upd = l_prior;
+                            dsa_mqa_fold_segment_8(
+                                m_upd, l_upd, out_O[w][sh][l],
+                                m_g[w][sh], l_g[w][sh], O_g[w][sh][l]
+                            );
+                        }
+                        out_M[w][sh] = m_upd;
+                        out_L[w][sh] = l_upd;
+                    }
+                }
+            }
+        }
+    } else {
+        // 256-thread SIMT `cp.async.cg` v3 baseline:
+        for (int step = 0; step < n_chunks; ++step) {
+            const int buf = step & 1;
+            if (fold_segments && (step % kMqaSegChunks) == 0) {
+                reset_seg();
+            }
+            host_mqa_resolve_chunk_indices(
+                row_indices, eff_topk, s_kv, req_id, block_table, bt_stride0,
+                page_size, block_stride_rows, (c_begin + step) * kMqaBlockI, sm, buf
+            );
+            if ((sm->valid_mask[buf][0] | sm->valid_mask[buf][1]) != 0u) {
+                if (is_fp8) {
+                    host_mqa_stage_fp8_chunk_simt(kv_u8, stride_kv_bytes, sm, buf, buf);
+                    host_mqa_chunk_qk_softmax_8warps<true>(
+                        sm, buf, buf, h0, h_q, sm_scale_log2, m_g, l_g
+                    );
+                    host_mqa_chunk_pv_accum_8warps<true>(sm, buf, buf, O_g);
+                } else {
+                    host_mqa_stage_bf16_half_simt(kv_u8, stride_kv_bytes, 0, sm, buf, 0);
+                    host_mqa_chunk_qk_softmax_8warps<false>(
+                        sm, buf, 0, h0, h_q, sm_scale_log2, m_g, l_g
+                    );
+                    host_mqa_stage_bf16_half_simt(kv_u8, stride_kv_bytes, 1, sm, buf, 1);
+                    host_mqa_chunk_pv_accum_8warps<false>(sm, buf, 1, O_g);
+                }
+            }
+
+            if (fold_segments && ((step % kMqaSegChunks) == (kMqaSegChunks - 1) || step == n_chunks - 1)) {
+                for (int w = 0; w < 8; ++w) {
+                    for (int sh = 0; sh < 2; ++sh) {
+                        const float m_prior = out_M[w][sh];
+                        const float l_prior = out_L[w][sh];
+                        float m_upd = m_prior;
+                        float l_upd = l_prior;
+                        for (int l = 0; l < 32; ++l) {
+                            m_upd = m_prior;
+                            l_upd = l_prior;
+                            dsa_mqa_fold_segment_8(
+                                m_upd, l_upd, out_O[w][sh][l],
+                                m_g[w][sh], l_g[w][sh], O_g[w][sh][l]
+                            );
+                        }
+                        out_M[w][sh] = m_upd;
+                        out_L[w][sh] = l_upd;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!fold_segments) {
+        for (int w = 0; w < 8; ++w) {
+            for (int sh = 0; sh < 2; ++sh) {
+                out_M[w][sh] = m_g[w][sh];
+                out_L[w][sh] = l_g[w][sh];
+                for (int l = 0; l < 32; ++l) {
+                    for (int v = 0; v < 8; ++v) {
+                        out_O[w][sh][l][v] = O_g[w][sh][l][v];
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void host_sparse_mqa_v3(
+    const uint16_t* q_bf16,
+    int64_t stride_q_token,
+    int64_t stride_q_head,
+    const uint8_t* kv_u8,
+    int64_t stride_kv_bytes,
+    int64_t s_kv,
+    const int32_t* indices,
+    int64_t stride_indices_token,
+    const int32_t* topk_length,
+    const int32_t* token_to_req,
+    const int32_t* block_table,
+    int64_t bt_stride0,
+    int32_t page_size,
+    int64_t block_stride_rows,
+    uint16_t* out_bf16,
+    int64_t stride_out_token,
+    int64_t stride_out_head,
+    float* max_logits_out,
+    float* lse_out,
+    int64_t stride_lse_token,
+    int64_t stride_lse_head,
+    void* scratch,
+    int s_q,
+    int h_q,
+    int index_topk,
+    int num_head_groups,
+    int num_segments,
+    float sm_scale_log2,
+    bool is_fp8,
+    bool use_decode,
+    bool use_tma
+) {
+    std::unique_ptr<HostAlignedMqaSmem> sm_box(new HostAlignedMqaSmem{});
+    MqaDynamicSmem* sm = &sm_box->sm;
+
+    if (!use_decode) {
+        for (int row = 0; row < s_q; ++row) {
+            int eff_topk = index_topk;
+            if (topk_length != nullptr) {
+                const int tl = topk_length[row];
+                if (tl < eff_topk) eff_topk = tl;
+            }
+            if (eff_topk < 0) eff_topk = 0;
+            const int active_chunks = (eff_topk + kMqaBlockI - 1) / kMqaBlockI;
+            const int32_t* row_indices = indices + static_cast<int64_t>(row) * stride_indices_token;
+            const int32_t req_id = (block_table != nullptr)
+                ? ((token_to_req != nullptr) ? token_to_req[row] : static_cast<int32_t>(row))
+                : 0;
+
+            for (int hg_idx = 0; hg_idx < num_head_groups; ++hg_idx) {
+                const int h0 = hg_idx * kMqaBlockH;
+                float M_acc[8][2];
+                float L_acc[8][2];
+                float O_acc[8][2][32][8];
+                host_run_mqa_segment_range(
+                    q_bf16, stride_q_token, stride_q_head,
+                    kv_u8, stride_kv_bytes, s_kv,
+                    row_indices, eff_topk, req_id,
+                    block_table, bt_stride0, page_size, block_stride_rows,
+                    row, h0, h_q, 0, active_chunks,
+                    sm_scale_log2, is_fp8, use_tma, /*fold_segments=*/true,
+                    sm, M_acc, L_acc, O_acc
+                );
+
+                for (int w = 0; w < 8; ++w) {
+                    for (int sh = 0; sh < 2; ++sh) {
+                        const int hg = h0 + w * 2 + sh;
+                        if (hg >= h_q) continue;
+                        for (int lane = 0; lane < 32; ++lane) {
+                            uint16_t obf[8];
+                            float max_l = dsa_neg_inf();
+                            float lse_v = dsa_pos_inf();
+                            dsa_mqa_finalize_8(
+                                M_acc[w][sh], L_acc[w][sh], O_acc[w][sh][lane],
+                                obf, max_l, lse_v
+                            );
+                            uint16_t* dst_o = out_bf16
+                                + static_cast<int64_t>(row) * stride_out_token
+                                + static_cast<int64_t>(hg) * stride_out_head
+                                + lane * 8;
+                            for (int v = 0; v < 8; ++v) dst_o[v] = obf[v];
+                            if (lane == 0) {
+                                const int64_t loff = static_cast<int64_t>(row) * stride_lse_token
+                                    + static_cast<int64_t>(hg) * stride_lse_head;
+                                lse_out[loff] = lse_v;
+                                max_logits_out[loff] = max_l;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        const size_t po_bytes = ((static_cast<size_t>(s_q) * static_cast<size_t>(num_segments)
+            * static_cast<size_t>(h_q) * kMqaHeadDim * sizeof(float)) + 255u) & ~size_t(255u);
+        float* partial_o = reinterpret_cast<float*>(scratch);
+        float* partial_stats = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch) + po_bytes);
+
+        for (int row = 0; row < s_q; ++row) {
+            int eff_topk = index_topk;
+            if (topk_length != nullptr) {
+                const int tl = topk_length[row];
+                if (tl < eff_topk) eff_topk = tl;
+            }
+            if (eff_topk < 0) eff_topk = 0;
+            const int32_t* row_indices = indices + static_cast<int64_t>(row) * stride_indices_token;
+            const int32_t req_id = (block_table != nullptr)
+                ? ((token_to_req != nullptr) ? token_to_req[row] : static_cast<int32_t>(row))
+                : 0;
+
+            for (int hg_idx = 0; hg_idx < num_head_groups; ++hg_idx) {
+                const int h0 = hg_idx * kMqaBlockH;
+                for (int seg = 0; seg < num_segments; ++seg) {
+                    const int seg_start = seg * kMqaSegmentKeys;
+                    const int seg_chunks = (seg_start < eff_topk)
+                        ? (((seg_start + kMqaBlockI) < eff_topk) ? 2 : 1)
+                        : 0;
+                    float m_seg[8][2];
+                    float l_seg[8][2];
+                    float O_seg[8][2][32][8];
+                    host_run_mqa_segment_range(
+                        q_bf16, stride_q_token, stride_q_head,
+                        kv_u8, stride_kv_bytes, s_kv,
+                        row_indices, eff_topk, req_id,
+                        block_table, bt_stride0, page_size, block_stride_rows,
+                        row, h0, h_q, seg * kMqaSegChunks, seg_chunks,
+                        sm_scale_log2, is_fp8, use_tma, /*fold_segments=*/false,
+                        sm, m_seg, l_seg, O_seg
+                    );
+
+                    for (int w = 0; w < 8; ++w) {
+                        for (int sh = 0; sh < 2; ++sh) {
+                            const int hg = h0 + w * 2 + sh;
+                            if (hg >= h_q) continue;
+                            const int64_t base_idx =
+                                (static_cast<int64_t>(row) * num_segments + seg) * h_q + hg;
+                            partial_stats[base_idx * 2 + 0] = m_seg[w][sh];
+                            partial_stats[base_idx * 2 + 1] = l_seg[w][sh];
+                            for (int lane = 0; lane < 32; ++lane) {
+                                float* dst_po = partial_o + base_idx * kMqaHeadDim + lane * 8;
+                                for (int v = 0; v < 8; ++v) dst_po[v] = O_seg[w][sh][lane][v];
+                            }
+                        }
+                    }
+                }
+
+                // Merge segments in deterministic order `0 .. num_segments - 1`:
+                for (int w = 0; w < 8; ++w) {
+                    for (int sh = 0; sh < 2; ++sh) {
+                        const int hg = h0 + w * 2 + sh;
+                        if (hg >= h_q) continue;
+                        for (int lane = 0; lane < 32; ++lane) {
+                            float M_acc = dsa_neg_inf();
+                            float L_acc = 0.0f;
+                            float O_acc[8] = {};
+                            for (int seg = 0; seg < num_segments; ++seg) {
+                                const int64_t base_idx =
+                                    (static_cast<int64_t>(row) * num_segments + seg) * h_q + hg;
+                                const float ms = partial_stats[base_idx * 2 + 0];
+                                const float ls = partial_stats[base_idx * 2 + 1];
+                                const float* src_po = partial_o + base_idx * kMqaHeadDim + lane * 8;
+                                dsa_mqa_fold_segment_8(M_acc, L_acc, O_acc, ms, ls, src_po);
+                            }
+                            uint16_t obf[8];
+                            float max_l = dsa_neg_inf();
+                            float lse_v = dsa_pos_inf();
+                            dsa_mqa_finalize_8(M_acc, L_acc, O_acc, obf, max_l, lse_v);
+                            uint16_t* dst_o = out_bf16
+                                + static_cast<int64_t>(row) * stride_out_token
+                                + static_cast<int64_t>(hg) * stride_out_head
+                                + lane * 8;
+                            for (int v = 0; v < 8; ++v) dst_o[v] = obf[v];
+                            if (lane == 0) {
+                                const int64_t loff = static_cast<int64_t>(row) * stride_lse_token
+                                    + static_cast<int64_t>(hg) * stride_lse_head;
+                                lse_out[loff] = lse_v;
+                                max_logits_out[loff] = max_l;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#endif  // !__CUDACC__ || SM121_CLANG_HOST_SIM
 
 }  // namespace
 
 // ============================================================================
-// Extern "C" ABI for `/opt/spark-nemochonk/libsm121_dsa_indexer.so` (`ABI v2`)
+// Extern "C" ABI for `/opt/spark-nemochonk/libsm121_dsa_indexer.so` (`ABI v3`)
 // ============================================================================
 
 extern "C" int sm121_dsa_abi_version() {
     return 2;
+}
+
+extern "C" int sdsa_abi_version() {
+    return 3;
+}
+
+extern "C" int sm121_sparse_mqa_last_used_tma() {
+    return g_last_sparse_mqa_used_tma.load(std::memory_order_relaxed);
 }
 
 // Compute scratch byte requirement for `m_tile_rows` rows at `max_width`:
@@ -2758,7 +4143,7 @@ extern "C" int sm121_indexer_launch(
         return -4;
     }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) && !defined(SM121_CLANG_HOST_SIM)
     ensure_indexer_smem_carveout();
     float* scores_buf = reinterpret_cast<float*>(scratch);
     uint32_t* bmax_buf = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(scratch) + scores_bytes);
@@ -2901,6 +4286,9 @@ extern "C" int sm121_indexer_launch(
 
     return (cudaGetLastError() == cudaSuccess) ? 0 : -5;
 #else
+#ifdef __CUDACC__
+    (void)&ensure_indexer_smem_carveout;
+#endif
     (void)q_stride_row;
     (void)q_stride_head;
     (void)w_stride_row;
@@ -2933,9 +4321,13 @@ extern "C" size_t sm121_sparse_mqa_scratch_bytes(int max_decode_rows, int max_he
     return po_bytes + ps_bytes;
 }
 
-// Launch AoT SM121 `0-ULP` Batch-Invariant Sparse MQA (`BLOCK_I = 64, SEG_CHUNKS = 2`):
+// Launch AoT SM121 `0-ULP` Batch-Invariant Sparse MQA (`BLOCK_I = 64, SEG_CHUNKS = 2`, ABI v3):
+// Supports optional in-register `block_table` page translation (`block_table != nullptr`,
+// eliminating Triton `triton_convert_req_index_to_global_index`) and Blackwell `sm_121a`
+// `8 + 1` Warp-Specialized (`288` threads) 1D Hardware TMA (`cp.async.bulk`) on `fp8_ds_mla`.
 // `schedule_mode`: `0 = auto (s_q <= decode_max_m ? decode : extend)`, `1 = force decode`, `2 = force extend`.
-extern "C" int sm121_sparse_mqa_launch(
+// `enable_tma`: `< 0 = env default`, `0 = force 256-thread cp.async.cg`, `> 0 = request 288-thread TMA`.
+extern "C" int sm121_sparse_mqa_v3_launch(
     const void* q_bf16,
     int64_t stride_q_token,
     int64_t stride_q_head,
@@ -2945,6 +4337,11 @@ extern "C" int sm121_sparse_mqa_launch(
     const void* indices,
     int64_t stride_indices_token,
     const void* topk_length,
+    const void* token_to_req,
+    const void* block_table,
+    int64_t bt_stride0,
+    int32_t page_size,
+    int64_t block_stride_rows,
     void* out_bf16,
     int64_t stride_out_token,
     int64_t stride_out_head,
@@ -2961,8 +4358,13 @@ extern "C" int sm121_sparse_mqa_launch(
     int is_fp8,
     int schedule_mode,
     int decode_max_m,
+    int enable_tma,
     void* stream_ptr
 ) {
+    static_assert(
+        (kMqaFp8RowBytes % 16) == 0 && (kMqaFp8SmemStride % 16) == 0,
+        "SM121a 1D TMA requires 16-byte aligned FP8 row bytes (528) and SMEM stride (544)"
+    );
     if (s_q <= 0) return 0;
     if (q_bf16 == nullptr || kv_data == nullptr || indices == nullptr || out_bf16 == nullptr || max_logits_out == nullptr || lse_out == nullptr) {
         return -1;
@@ -2970,9 +4372,8 @@ extern "C" int sm121_sparse_mqa_launch(
     if (h_q < 1 || h_q > 128 || index_topk < 0) {
         return -2;
     }
-#ifdef __CUDACC__
-    if (!ensure_mqa_smem_configured()) {
-        return -3;
+    if (block_table != nullptr && (page_size <= 0 || block_stride_rows <= 0 || bt_stride0 <= 0)) {
+        return -2;
     }
 
     const int num_head_groups = (h_q + kMqaBlockH - 1) / kMqaBlockH;
@@ -2995,13 +4396,57 @@ extern "C" int sm121_sparse_mqa_launch(
         use_decode = false;
     }
 
+    const bool aligned_16b = ((reinterpret_cast<uintptr_t>(kv_data) & 15u) == 0u)
+        && (stride_kv_bytes > 0)
+        && ((static_cast<uint64_t>(stride_kv_bytes) & 15ull) == 0ull);
+    const bool tma_requested = (enable_tma > 0) || (
+        enable_tma < 0
+        && dsa_env_flag_enabled("VLLM_NEMOCHONK_SM121_TMA_SPARSE_MQA", true)
+        && dsa_env_flag_enabled("VLLM_NEMOCHONK_SM121_TMA", true)
+    );
     const float sm_scale_log2 = dsa_fmul_rn(sm_scale, kLog2Ef);
+
+#if defined(__CUDACC__) && !defined(SM121_CLANG_HOST_SIM)
+    const bool use_tma = (is_fp8 != 0) && aligned_16b && tma_requested && ensure_mqa_tma_smem_configured();
+    if (!use_tma && !ensure_mqa_smem_configured()) {
+        return -3;
+    }
+    g_last_sparse_mqa_used_tma.store(use_tma ? 1 : 0, std::memory_order_relaxed);
+
     const size_t smem_bytes = sizeof(MqaDynamicSmem);
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
 
     if (!use_decode) {
         const dim3 grid(static_cast<unsigned int>(s_q), static_cast<unsigned int>(num_head_groups), 1u);
-        if (is_fp8 != 0) {
+        if (use_tma) {
+            sm121_sparse_mqa_extend_tma_kernel<<<grid, kMqaTmaThreads, smem_bytes, stream>>>(
+                reinterpret_cast<const uint16_t*>(q_bf16),
+                stride_q_token,
+                stride_q_head,
+                reinterpret_cast<const uint8_t*>(kv_data),
+                stride_kv_bytes,
+                s_kv,
+                reinterpret_cast<const int32_t*>(indices),
+                stride_indices_token,
+                reinterpret_cast<const int32_t*>(topk_length),
+                reinterpret_cast<const int32_t*>(token_to_req),
+                reinterpret_cast<const int32_t*>(block_table),
+                bt_stride0,
+                page_size,
+                block_stride_rows,
+                reinterpret_cast<uint16_t*>(out_bf16),
+                stride_out_token,
+                stride_out_head,
+                reinterpret_cast<float*>(max_logits_out),
+                reinterpret_cast<float*>(lse_out),
+                stride_lse_token,
+                stride_lse_head,
+                s_q,
+                h_q,
+                index_topk,
+                sm_scale_log2
+            );
+        } else if (is_fp8 != 0) {
             sm121_sparse_mqa_extend_kernel<true><<<grid, kMqaCtaThreads, smem_bytes, stream>>>(
                 reinterpret_cast<const uint16_t*>(q_bf16),
                 stride_q_token,
@@ -3012,6 +4457,11 @@ extern "C" int sm121_sparse_mqa_launch(
                 reinterpret_cast<const int32_t*>(indices),
                 stride_indices_token,
                 reinterpret_cast<const int32_t*>(topk_length),
+                reinterpret_cast<const int32_t*>(token_to_req),
+                reinterpret_cast<const int32_t*>(block_table),
+                bt_stride0,
+                page_size,
+                block_stride_rows,
                 reinterpret_cast<uint16_t*>(out_bf16),
                 stride_out_token,
                 stride_out_head,
@@ -3035,6 +4485,11 @@ extern "C" int sm121_sparse_mqa_launch(
                 reinterpret_cast<const int32_t*>(indices),
                 stride_indices_token,
                 reinterpret_cast<const int32_t*>(topk_length),
+                reinterpret_cast<const int32_t*>(token_to_req),
+                reinterpret_cast<const int32_t*>(block_table),
+                bt_stride0,
+                page_size,
+                block_stride_rows,
                 reinterpret_cast<uint16_t*>(out_bf16),
                 stride_out_token,
                 stride_out_head,
@@ -3058,7 +4513,31 @@ extern "C" int sm121_sparse_mqa_launch(
             static_cast<unsigned int>(num_head_groups),
             static_cast<unsigned int>(num_segments)
         );
-        if (is_fp8 != 0) {
+        if (use_tma) {
+            sm121_sparse_mqa_decode_split_tma_kernel<<<split_grid, kMqaTmaThreads, smem_bytes, stream>>>(
+                reinterpret_cast<const uint16_t*>(q_bf16),
+                stride_q_token,
+                stride_q_head,
+                reinterpret_cast<const uint8_t*>(kv_data),
+                stride_kv_bytes,
+                s_kv,
+                reinterpret_cast<const int32_t*>(indices),
+                stride_indices_token,
+                reinterpret_cast<const int32_t*>(topk_length),
+                reinterpret_cast<const int32_t*>(token_to_req),
+                reinterpret_cast<const int32_t*>(block_table),
+                bt_stride0,
+                page_size,
+                block_stride_rows,
+                partial_o,
+                partial_stats,
+                s_q,
+                h_q,
+                index_topk,
+                num_segments,
+                sm_scale_log2
+            );
+        } else if (is_fp8 != 0) {
             sm121_sparse_mqa_decode_split_kernel<true><<<split_grid, kMqaCtaThreads, smem_bytes, stream>>>(
                 reinterpret_cast<const uint16_t*>(q_bf16),
                 stride_q_token,
@@ -3069,6 +4548,11 @@ extern "C" int sm121_sparse_mqa_launch(
                 reinterpret_cast<const int32_t*>(indices),
                 stride_indices_token,
                 reinterpret_cast<const int32_t*>(topk_length),
+                reinterpret_cast<const int32_t*>(token_to_req),
+                reinterpret_cast<const int32_t*>(block_table),
+                bt_stride0,
+                page_size,
+                block_stride_rows,
                 partial_o,
                 partial_stats,
                 s_q,
@@ -3088,6 +4572,11 @@ extern "C" int sm121_sparse_mqa_launch(
                 reinterpret_cast<const int32_t*>(indices),
                 stride_indices_token,
                 reinterpret_cast<const int32_t*>(topk_length),
+                reinterpret_cast<const int32_t*>(token_to_req),
+                reinterpret_cast<const int32_t*>(block_table),
+                bt_stride0,
+                page_size,
+                block_stride_rows,
                 partial_o,
                 partial_stats,
                 s_q,
@@ -3117,25 +4606,114 @@ extern "C" int sm121_sparse_mqa_launch(
 
     return (cudaGetLastError() == cudaSuccess) ? 0 : -5;
 #else
-    (void)stride_q_token;
-    (void)stride_q_head;
-    (void)stride_kv_bytes;
-    (void)s_kv;
-    (void)stride_indices_token;
-    (void)topk_length;
-    (void)stride_out_token;
-    (void)stride_out_head;
-    (void)stride_lse_token;
-    (void)stride_lse_head;
-    (void)scratch;
-    (void)scratch_bytes;
-    (void)sm_scale;
-    (void)is_fp8;
-    (void)schedule_mode;
-    (void)decode_max_m;
-    (void)stream_ptr;
-    return -99;
+#ifdef __CUDACC__
+    (void)&ensure_mqa_smem_configured;
+    (void)&ensure_mqa_tma_smem_configured;
+    (void)&sm121_sparse_mqa_merge_kernel;
 #endif
+    (void)stream_ptr;
+    const bool use_tma = (is_fp8 != 0) && aligned_16b && tma_requested;
+    g_last_sparse_mqa_used_tma.store(use_tma ? 1 : 0, std::memory_order_relaxed);
+    host_sparse_mqa_v3(
+        reinterpret_cast<const uint16_t*>(q_bf16),
+        stride_q_token,
+        stride_q_head,
+        reinterpret_cast<const uint8_t*>(kv_data),
+        stride_kv_bytes,
+        s_kv,
+        reinterpret_cast<const int32_t*>(indices),
+        stride_indices_token,
+        reinterpret_cast<const int32_t*>(topk_length),
+        reinterpret_cast<const int32_t*>(token_to_req),
+        reinterpret_cast<const int32_t*>(block_table),
+        bt_stride0,
+        page_size,
+        block_stride_rows,
+        reinterpret_cast<uint16_t*>(out_bf16),
+        stride_out_token,
+        stride_out_head,
+        reinterpret_cast<float*>(max_logits_out),
+        reinterpret_cast<float*>(lse_out),
+        stride_lse_token,
+        stride_lse_head,
+        scratch,
+        s_q,
+        h_q,
+        index_topk,
+        num_head_groups,
+        num_segments,
+        sm_scale_log2,
+        is_fp8 != 0,
+        use_decode,
+        use_tma
+    );
+    return 0;
+#endif
+}
+
+// ABI v1/v2 backward-compatible entrypoint forwarding to `sm121_sparse_mqa_v3_launch`:
+extern "C" int sm121_sparse_mqa_launch(
+    const void* q_bf16,
+    int64_t stride_q_token,
+    int64_t stride_q_head,
+    const void* kv_data,
+    int64_t stride_kv_bytes,
+    int64_t s_kv,
+    const void* indices,
+    int64_t stride_indices_token,
+    const void* topk_length,
+    void* out_bf16,
+    int64_t stride_out_token,
+    int64_t stride_out_head,
+    void* max_logits_out,
+    void* lse_out,
+    int64_t stride_lse_token,
+    int64_t stride_lse_head,
+    void* scratch,
+    size_t scratch_bytes,
+    int s_q,
+    int h_q,
+    int index_topk,
+    float sm_scale,
+    int is_fp8,
+    int schedule_mode,
+    int decode_max_m,
+    void* stream_ptr
+) {
+    return sm121_sparse_mqa_v3_launch(
+        q_bf16,
+        stride_q_token,
+        stride_q_head,
+        kv_data,
+        stride_kv_bytes,
+        s_kv,
+        indices,
+        stride_indices_token,
+        topk_length,
+        /*token_to_req=*/nullptr,
+        /*block_table=*/nullptr,
+        /*bt_stride0=*/0,
+        /*page_size=*/0,
+        /*block_stride_rows=*/0,
+        out_bf16,
+        stride_out_token,
+        stride_out_head,
+        max_logits_out,
+        lse_out,
+        stride_lse_token,
+        stride_lse_head,
+        scratch,
+        scratch_bytes,
+        s_q,
+        h_q,
+        index_topk,
+        sm_scale,
+        is_fp8,
+        schedule_mode,
+        decode_max_m,
+        /*enable_tma=*/-1,
+        stream_ptr
+    );
 }
 
 // ============================================================================
@@ -3208,7 +4786,7 @@ extern "C" int sm121_indexer_prologue_launch(
         }
     }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) && !defined(SM121_CLANG_HOST_SIM)
     const size_t req_scratch = compute_prologue_scratch_bytes(M);
     if (scratch == nullptr || scratch_bytes < req_scratch) {
         return -4;
@@ -3276,6 +4854,12 @@ extern "C" int sm121_indexer_prologue_launch(
 
     return (cudaGetLastError() == cudaSuccess) ? 0 : -5;
 #else
+#ifdef __CUDACC__
+    (void)&sm121_indexer_prologue_qnorm_wk_kcache_kernel<1>;
+    (void)&sm121_indexer_prologue_qnorm_wk_kcache_kernel<2>;
+    (void)&sm121_indexer_prologue_qnorm_wk_kcache_kernel<3>;
+    (void)&sm121_indexer_prologue_qnorm_wk_kcache_kernel<4>;
+#endif
     (void)scratch;
     (void)scratch_bytes;
     (void)stream_ptr;
@@ -3347,7 +4931,7 @@ extern "C" int sm121_indexer_q_quant_scale_clear_launch(
         return -3;
     }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) && !defined(SM121_CLANG_HOST_SIM)
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     sm121_indexer_q_quant_scale_clear_kernel<<<static_cast<unsigned int>(M), 256, 0, stream>>>(
         reinterpret_cast<const uint16_t*>(q_bf16),
@@ -3372,6 +4956,9 @@ extern "C" int sm121_indexer_q_quant_scale_clear_launch(
     );
     return (cudaGetLastError() == cudaSuccess) ? 0 : -5;
 #else
+#ifdef __CUDACC__
+    (void)&sm121_indexer_q_quant_scale_clear_kernel;
+#endif
     (void)stream_ptr;
     host_indexer_q_quant_scale_clear(
         reinterpret_cast<const uint16_t*>(q_bf16),

@@ -29,6 +29,14 @@ Environment controls:
   `-26` launches/step) + AoT SM121 `q_quant_scale_clear` (`1 <= M <= 64`, `-13` Triton
   dispatcher calls/step = `-39` total Indexer launches/step across `13` DSA layers).
 - `VLLM_NEMOCHONK_SM121_SPARSE_MQA` (default `"1"`): enable AoT SM121 Sparse MQA.
+- `VLLM_NEMOCHONK_DSA_INLINE_PAGE_TRANSLATE` (default `"1"`): resolve logical request-relative
+  `topk_indices` via `block_table` directly in registers inside `sm121_sparse_mqa` (`ABI v3`),
+  bypassing stock Triton `triton_convert_req_index_to_global_index` (`-15` Triton launches and
+  `-15` `global_indices[M, 2048]` DRAM roundtrips/cycle when `dcp_world_size == 1` & `prefill is None`).
+- `VLLM_NEMOCHONK_SM121_TMA_SPARSE_MQA` (default `"1"`): enable Blackwell `sm_121a` `8 + 1`
+  warp-specialized (`288`-thread) 1D Hardware TMA (`cp.async.bulk`) Sparse MQA on 16B-aligned
+  `fp8_ds_mla` KV caches (`2,112 -> 64` G2S ops/chunk), with automatic fallback to `256`-thread
+  `cp.async.cg`.
 - `VLLM_NEMOCHONK_INPLACE_DRAFT_META` (default `"1"`): enable in-place MTP draft decode
   attention metadata updates on `SparseMQAMetadataBuilder` (`MISTRAL_SPARSE_MQA`),
   `DeepseekV32IndexerMetadataBuilder` / `KimiK3IndexerBackend` (SM121 non-DeepGEMM path),
@@ -100,6 +108,20 @@ def is_sm121_sparse_mqa_enabled() -> bool:
     return _env_flag("VLLM_NEMOCHONK_SM121_SPARSE_MQA", "1")
 
 
+def is_dsa_inline_page_translate_enabled() -> bool:
+    return _env_flag("VLLM_NEMOCHONK_DSA_INLINE_PAGE_TRANSLATE", "1")
+
+
+def is_sm121_tma_sparse_mqa_enabled() -> bool:
+    return _env_flag("VLLM_NEMOCHONK_SM121_TMA_SPARSE_MQA", "1") and _env_flag(
+        "VLLM_NEMOCHONK_SM121_TMA", "1"
+    )
+
+
+def _allow_dsa_cpu_host_execution() -> bool:
+    return _env_flag("VLLM_NEMOCHONK_SM121_DSA_ALLOW_CPU", "0")
+
+
 def is_inplace_draft_meta_enabled() -> bool:
     return _env_flag("VLLM_NEMOCHONK_INPLACE_DRAFT_META", "1")
 
@@ -131,9 +153,17 @@ _DSA_LIB_LOADED = False
 def _configure_dsa_cdll(lib: ctypes.CDLL) -> bool:
     lib.sm121_dsa_abi_version.argtypes = []
     lib.sm121_dsa_abi_version.restype = ctypes.c_int
-    abi = int(lib.sm121_dsa_abi_version())
-    if abi not in (1, 2):
+    base_abi = int(lib.sm121_dsa_abi_version())
+    if base_abi not in (1, 2, 3):
         return False
+    abi = base_abi
+    if hasattr(lib, "sdsa_abi_version"):
+        lib.sdsa_abi_version.argtypes = []
+        lib.sdsa_abi_version.restype = ctypes.c_int
+        sdsa_abi = int(lib.sdsa_abi_version())
+        if sdsa_abi not in (1, 2, 3):
+            return False
+        abi = max(abi, sdsa_abi)
 
     vp = ctypes.c_void_p
     ci = ctypes.c_int
@@ -201,6 +231,25 @@ def _configure_dsa_cdll(lib: ctypes.CDLL) -> bool:
             ci, ci, ci, vp,          # M, n_heads, n_heads_padded, stream_ptr
         ]
         lib.sm121_indexer_q_quant_scale_clear_launch.restype = ci
+
+    if abi >= 3:
+        lib.sm121_sparse_mqa_v3_launch.argtypes = [
+            vp, ci64, ci64,          # q_bf16, stride_q_token, stride_q_head
+            vp, ci64, ci64,          # kv_data, stride_kv_bytes, s_kv
+            vp, ci64,                # indices, stride_indices_token
+            vp,                      # topk_length
+            vp, vp, ci64, ci, ci64,  # token_to_req, block_table, bt_stride0, page_size, block_stride_rows
+            vp, ci64, ci64,          # out_bf16, stride_out_token, stride_out_head
+            vp, vp, ci64, ci64,      # max_logits_out, lse_out, stride_lse_token, stride_lse_head
+            vp, csz,                 # scratch, scratch_bytes
+            ci, ci, ci, cf,          # s_q, h_q, index_topk, sm_scale
+            ci, ci, ci, ci, vp,      # is_fp8, schedule_mode, decode_max_m, enable_tma, stream_ptr
+        ]
+        lib.sm121_sparse_mqa_v3_launch.restype = ci
+
+        if hasattr(lib, "sm121_sparse_mqa_last_used_tma"):
+            lib.sm121_sparse_mqa_last_used_tma.argtypes = []
+            lib.sm121_sparse_mqa_last_used_tma.restype = ci
 
     lib._sm121_dsa_abi = abi  # type: ignore[attr-defined]
     return True
@@ -338,6 +387,12 @@ def try_sm121_sparse_mqa_fwd(
     *,
     is_fp8: bool,
     schedule_mode: int = 0,
+    token_to_req: Any = None,
+    block_table: Any = None,
+    page_size: int = 0,
+    block_stride_rows: int = 0,
+    enable_tma: bool | None = None,
+    allow_cpu: bool = False,
 ) -> tuple[Any, Any, Any] | None:
     """Attempt AoT SM121 `0-ULP` Sparse MQA; return `None` to fall back cleanly to Triton."""
     if not is_sm121_sparse_mqa_enabled():
@@ -350,7 +405,10 @@ def try_sm121_sparse_mqa_fwd(
 
     if not (isinstance(q, torch.Tensor) and isinstance(kv, torch.Tensor) and isinstance(indices, torch.Tensor)):
         return None
-    if q.device.type != "cuda" or kv.device != q.device or indices.device != q.device:
+    allow_cpu_exec = bool(allow_cpu or _allow_dsa_cpu_host_execution())
+    if (
+        q.device.type != "cuda" and not (allow_cpu_exec and q.device.type == "cpu")
+    ) or kv.device != q.device or indices.device != q.device:
         return None
     if q.ndim != 3 or kv.ndim != 3 or indices.ndim != 3:
         return None
@@ -372,6 +430,33 @@ def try_sm121_sparse_mqa_fwd(
             return None
         if int(topk_length.stride(-1)) != 1:
             return None
+
+    abi = int(getattr(lib, "_sm121_dsa_abi", 1))
+    bt_ptr = 0
+    bt_stride0 = 0
+    t2r_ptr = 0
+    if block_table is not None:
+        if abi < 3:
+            return None
+        if not isinstance(block_table, torch.Tensor) or block_table.device != q.device:
+            return None
+        if block_table.dtype != torch.int32 or block_table.ndim != 2 or int(block_table.stride(-1)) != 1:
+            return None
+        if int(page_size) <= 0 or int(block_stride_rows) <= 0 or int(block_table.stride(0)) <= 0:
+            return None
+        bt_ptr = int(block_table.data_ptr())
+        bt_stride0 = int(block_table.stride(0))
+        if token_to_req is not None:
+            if not isinstance(token_to_req, torch.Tensor) or token_to_req.device != q.device:
+                return None
+            if (
+                token_to_req.dtype != torch.int32
+                or token_to_req.ndim != 1
+                or int(token_to_req.shape[0]) < s_q
+                or int(token_to_req.stride(-1)) != 1
+            ):
+                return None
+            t2r_ptr = int(token_to_req.data_ptr())
 
     if is_fp8:
         if kv.dtype != torch.uint8 or int(kv.shape[2]) != FP8_MQA_ROW_BYTES:
@@ -407,36 +492,78 @@ def try_sm121_sparse_mqa_fwd(
         else (0, 0)
     )
 
-    rc = int(
-        lib.sm121_sparse_mqa_launch(
-            ctypes.c_void_p(int(q.data_ptr())),
-            int(q.stride(0)),
-            int(q.stride(1)),
-            ctypes.c_void_p(int(kv.data_ptr())),
-            stride_kv_bytes,
-            int(kv.shape[0]),
-            ctypes.c_void_p(int(indices.data_ptr())),
-            int(indices.stride(0)),
-            ctypes.c_void_p(int(topk_length.data_ptr())) if topk_length is not None else ctypes.c_void_p(0),
-            ctypes.c_void_p(int(out_t.data_ptr())),
-            int(out_t.stride(0)),
-            int(out_t.stride(1)),
-            ctypes.c_void_p(int(max_logits.data_ptr())),
-            ctypes.c_void_p(int(lse.data_ptr())),
-            int(lse.stride(0)),
-            int(lse.stride(1)),
-            ctypes.c_void_p(scratch_ptr),
-            scratch_bytes,
-            s_q,
-            h_q,
-            index_topk,
-            ctypes.c_float(float(sm_scale)),
-            1 if is_fp8 else 0,
-            int(schedule_mode),
-            decode_max_m,
-            ctypes.c_void_p(_current_cuda_stream_ptr(q.device)),
+    if abi >= 3:
+        if enable_tma is None:
+            enable_tma_int = 1 if is_sm121_tma_sparse_mqa_enabled() else 0
+        else:
+            enable_tma_int = 1 if enable_tma else 0
+        rc = int(
+            lib.sm121_sparse_mqa_v3_launch(
+                ctypes.c_void_p(int(q.data_ptr())),
+                int(q.stride(0)),
+                int(q.stride(1)),
+                ctypes.c_void_p(int(kv.data_ptr())),
+                stride_kv_bytes,
+                int(kv.shape[0]),
+                ctypes.c_void_p(int(indices.data_ptr())),
+                int(indices.stride(0)),
+                ctypes.c_void_p(int(topk_length.data_ptr())) if topk_length is not None else ctypes.c_void_p(0),
+                ctypes.c_void_p(t2r_ptr),
+                ctypes.c_void_p(bt_ptr),
+                bt_stride0,
+                int(page_size) if block_table is not None else 0,
+                int(block_stride_rows) if block_table is not None else 0,
+                ctypes.c_void_p(int(out_t.data_ptr())),
+                int(out_t.stride(0)),
+                int(out_t.stride(1)),
+                ctypes.c_void_p(int(max_logits.data_ptr())),
+                ctypes.c_void_p(int(lse.data_ptr())),
+                int(lse.stride(0)),
+                int(lse.stride(1)),
+                ctypes.c_void_p(scratch_ptr),
+                scratch_bytes,
+                s_q,
+                h_q,
+                index_topk,
+                ctypes.c_float(float(sm_scale)),
+                1 if is_fp8 else 0,
+                int(schedule_mode),
+                decode_max_m,
+                enable_tma_int,
+                ctypes.c_void_p(_current_cuda_stream_ptr(q.device)),
+            )
         )
-    )
+    else:
+        rc = int(
+            lib.sm121_sparse_mqa_launch(
+                ctypes.c_void_p(int(q.data_ptr())),
+                int(q.stride(0)),
+                int(q.stride(1)),
+                ctypes.c_void_p(int(kv.data_ptr())),
+                stride_kv_bytes,
+                int(kv.shape[0]),
+                ctypes.c_void_p(int(indices.data_ptr())),
+                int(indices.stride(0)),
+                ctypes.c_void_p(int(topk_length.data_ptr())) if topk_length is not None else ctypes.c_void_p(0),
+                ctypes.c_void_p(int(out_t.data_ptr())),
+                int(out_t.stride(0)),
+                int(out_t.stride(1)),
+                ctypes.c_void_p(int(max_logits.data_ptr())),
+                ctypes.c_void_p(int(lse.data_ptr())),
+                int(lse.stride(0)),
+                int(lse.stride(1)),
+                ctypes.c_void_p(scratch_ptr),
+                scratch_bytes,
+                s_q,
+                h_q,
+                index_topk,
+                ctypes.c_float(float(sm_scale)),
+                1 if is_fp8 else 0,
+                int(schedule_mode),
+                decode_max_m,
+                ctypes.c_void_p(_current_cuda_stream_ptr(q.device)),
+            )
+        )
     if rc != 0:
         logger.warning("[sm121_dsa] sm121_sparse_mqa_launch returned %d; falling back to Triton.", rc)
         return None
@@ -1707,8 +1834,148 @@ def _install_post_import_sparse_attn_indexer_cls_hook() -> bool:
     return True
 
 
+def _flat_kv_row_view(
+    blocks: Any,
+    page_size: int,
+    ext_fn: Any = None,
+) -> tuple[Any, int] | None:
+    """Return `(flat_rows_2d, block_stride_rows)` matching `vllm...sparse_utils.flat_kv_row_view`."""
+    if callable(ext_fn):
+        return ext_fn(blocks, page_size)
+    with contextlib.suppress(ImportError):
+        from vllm.v1.attention.backends.mla.sparse_utils import (
+            flat_kv_row_view as _vllm_flat_kv_row_view,
+        )
+
+        return _vllm_flat_kv_row_view(blocks, page_size)
+
+    if torch is None or not isinstance(blocks, torch.Tensor) or blocks.ndim != 3:
+        return None
+    ps = int(page_size)
+    if ps <= 0 or int(blocks.shape[1]) != ps or int(blocks.stride(2)) != 1:
+        return None
+    num_blocks = int(blocks.shape[0])
+    row_width = int(blocks.shape[2])
+    if row_width <= 0 or int(blocks.stride(1)) != row_width:
+        return None
+    b_stride0 = int(blocks.stride(0))
+    if b_stride0 > 0 and (b_stride0 % row_width) == 0:
+        block_stride_rows = b_stride0 // row_width
+    elif num_blocks <= 1:
+        block_stride_rows = ps
+    else:
+        return None
+    if block_stride_rows < ps:
+        return None
+    if blocks.is_contiguous() and block_stride_rows == ps:
+        return blocks.view(num_blocks * ps, row_width), block_stride_rows
+    total_rows = ((num_blocks - 1) * block_stride_rows + ps) if num_blocks > 0 else 0
+    return blocks.as_strided((total_rows, row_width), (row_width, 1)), block_stride_rows
+
+
+def _make_sparse_mqa_impl_forward_wrapper(
+    orig_forward: Any,
+    flat_kv_row_view_fn: Any = None,
+) -> Any:
+    """Wrap `SparseMQAImpl.forward` to translate logical `topk_indices` via `block_table` in-kernel.
+
+    Eliminates stock Triton `triton_convert_req_index_to_global_index` (`-15` Triton launches
+    and `-15` `global_indices[M, 2048]` DRAM roundtrips/cycle across `13` target + `2` MTP
+    DSA layers) when `VLLM_NEMOCHONK_DSA_INLINE_PAGE_TRANSLATE="1"`, `dcp_world_size == 1`,
+    and `attn_metadata.prefill is None`.
+    """
+    if getattr(orig_forward, "_spark_nemochonk_sm121_impl_fwd_wrapped", False):
+        return orig_forward
+
+    def wrapped_sparse_mqa_impl_forward(
+        self: Any,
+        layer: Any,
+        query: Any,
+        key: Any,
+        value: Any,
+        kv_cache: Any,
+        attn_metadata: Any,
+        output: Any,
+        output_scale: Any = None,
+        output_block_scale: Any = None,
+    ) -> Any:
+        if (
+            output_scale is None
+            and output_block_scale is None
+            and attn_metadata is not None
+            and torch is not None
+            and is_dsa_inline_page_translate_enabled()
+            and is_sm121_sparse_mqa_enabled()
+            and int(getattr(self, "dcp_world_size", 1) or 1) == 1
+            and getattr(attn_metadata, "prefill", None) is None
+        ):
+            num_tokens = int(getattr(attn_metadata, "num_actual_tokens", -1))
+            if num_tokens == 0 and isinstance(output, torch.Tensor):
+                return output[:0]
+            topk_buf = getattr(layer, "topk_indices_buffer", None)
+            block_table = getattr(attn_metadata, "block_table", None)
+            token_to_req = getattr(attn_metadata, "token_to_req", None)
+            if (
+                num_tokens > 0
+                and isinstance(query, torch.Tensor)
+                and isinstance(output, torch.Tensor)
+                and isinstance(kv_cache, torch.Tensor)
+                and kv_cache.ndim == 4
+                and isinstance(topk_buf, torch.Tensor)
+                and topk_buf.ndim == 2
+                and int(topk_buf.shape[0]) >= num_tokens
+                and isinstance(block_table, torch.Tensor)
+                and isinstance(token_to_req, torch.Tensor)
+                and int(token_to_req.shape[0]) >= num_tokens
+            ):
+                page_size = int(kv_cache.shape[2])
+                fkrv = None
+                with contextlib.suppress(Exception):
+                    fkrv = _flat_kv_row_view(
+                        kv_cache[:, 0], page_size, ext_fn=flat_kv_row_view_fn
+                    )
+                if fkrv is not None:
+                    rows, block_stride_rows = fkrv
+                    q_slice = query[:num_tokens]
+                    out_slice = output[:num_tokens]
+                    topk_slice = topk_buf[:num_tokens].unsqueeze(1)
+                    res = try_sm121_sparse_mqa_fwd(
+                        q_slice,
+                        rows.unsqueeze(1),
+                        topk_slice,
+                        float(getattr(self, "scale", MQA_HEAD_DIM**-0.5)),
+                        attn_sink=None,
+                        topk_length=None,
+                        out=out_slice,
+                        is_fp8=bool(getattr(self, "is_fp8", False)),
+                        token_to_req=token_to_req[:num_tokens],
+                        block_table=block_table,
+                        page_size=page_size,
+                        block_stride_rows=int(block_stride_rows),
+                    )
+                    if res is not None:
+                        return out_slice
+
+        return orig_forward(
+            self,
+            layer,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output,
+            output_scale=output_scale,
+            output_block_scale=output_block_scale,
+        )
+
+    wrapped_sparse_mqa_impl_forward._spark_nemochonk_sm121_impl_fwd_wrapped = True  # type: ignore[attr-defined]
+    wrapped_sparse_mqa_impl_forward._spark_nemochonk_orig = orig_forward  # type: ignore[attr-defined]
+    return wrapped_sparse_mqa_impl_forward
+
+
 def _install_sparse_mqa_module_hooks(root: Any = None) -> bool:
-    """Wrap `triton_sparse_mqa_fp8_fwd` & `triton_sparse_mqa_fwd` across ML5 modules and live instances."""
+    """Wrap `SparseMQAImpl.forward`, `triton_sparse_mqa_fp8_fwd`, & `triton_sparse_mqa_fwd`."""
     global _SPARSE_MQA_TRITON_HOOKED
     hooked_any = False
 
@@ -1735,14 +2002,26 @@ def _install_sparse_mqa_module_hooks(root: Any = None) -> bool:
             smqa.triton_sparse_mqa_fwd = _make_sparse_mqa_wrapper(
                 smqa.triton_sparse_mqa_fwd, is_fp8=False
             )
+        smqa_impl_cls = getattr(smqa, "SparseMQAImpl", None)
+        if smqa_impl_cls is not None and callable(getattr(smqa_impl_cls, "forward", None)):
+            smqa_impl_cls.forward = _make_sparse_mqa_impl_forward_wrapper(
+                smqa_impl_cls.forward,
+                flat_kv_row_view_fn=getattr(smqa, "flat_kv_row_view", None),
+            )
         hooked_any = True
 
     # Upgrade any already-instantiated `SparseMQAImpl` backends under `root`:
     if root is not None and hasattr(root, "modules"):
         for mod in root.modules():
-            impl = getattr(mod, "impl", None)
+            impl = mod if mod.__class__.__name__ == "SparseMQAImpl" else getattr(mod, "impl", None)
             if impl is None or impl.__class__.__name__ != "SparseMQAImpl":
                 continue
+            impl_cls = impl.__class__
+            if callable(getattr(impl_cls, "forward", None)) and not getattr(
+                impl_cls.forward, "_spark_nemochonk_sm121_impl_fwd_wrapped", False
+            ):
+                impl_cls.forward = _make_sparse_mqa_impl_forward_wrapper(impl_cls.forward)
+                hooked_any = True
             is_fp8 = bool(getattr(impl, "is_fp8", False))
             cur_k = getattr(impl, "kernel", None)
             if cur_k is not None and getattr(cur_k, "__name__", "") in (
@@ -2574,11 +2853,13 @@ __all__ = [
     "apply_registered_ml5_indexer_prologue",
     "install_inplace_draft_metadata_hooks",
     "install_sm121_dsa_hooks",
+    "is_dsa_inline_page_translate_enabled",
     "is_inplace_draft_meta_enabled",
     "is_sm121_indexer_enabled",
     "is_sm121_indexer_prologue_enabled",
     "is_sm121_indexer_tp_shard_enabled",
     "is_sm121_sparse_mqa_enabled",
+    "is_sm121_tma_sparse_mqa_enabled",
     "load_sm121_dsa_lib",
     "reference_bf16_u16_to_f32",
     "reference_f32_to_bf16_u16_rne",

@@ -76,6 +76,12 @@ def is_sm121_gdp_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "off", "no", "")
 
 
+def is_sm121_gdp_inline_conv_enabled() -> bool:
+    """Return True when `VLLM_NEMOCHONK_SM121_GDP_INLINE_CONV` is enabled (default `'1'`)."""
+    raw = os.environ.get("VLLM_NEMOCHONK_SM121_GDP_INLINE_CONV", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
 def sm121_gdp_max_tokens() -> int:
     """Maximum total decode/verify tokens `M` dispatched to `libsm121_gdp.so` (default `128`)."""
     return int(os.environ.get("VLLM_NEMOCHONK_SM121_GDP_MAX_M", "128"))
@@ -93,6 +99,82 @@ def _allow_cpu_host_execution() -> bool:
     return os.environ.get("VLLM_NEMOCHONK_SM121_GDP_ALLOW_CPU", "0") == "1"
 
 
+def _configure_gdp_cdll(lib: ctypes.CDLL) -> bool:
+    lib.sm121_gdp_abi_version.argtypes = []
+    lib.sm121_gdp_abi_version.restype = ctypes.c_int
+    base_abi = int(lib.sm121_gdp_abi_version())
+    if base_abi not in (1, 2):
+        return False
+    abi = base_abi
+    if hasattr(lib, "sgdp_abi_version"):
+        lib.sgdp_abi_version.argtypes = []
+        lib.sgdp_abi_version.restype = ctypes.c_int
+        sgdp_abi = int(lib.sgdp_abi_version())
+        if sgdp_abi not in (1, 2):
+            return False
+        abi = max(abi, sgdp_abi)
+
+    vp = ctypes.c_void_p
+    ci = ctypes.c_int
+    ci64 = ctypes.c_int64
+    cf = ctypes.c_float
+
+    prep_v1_args = [
+        vp, ci64,
+        vp, ci64, ci64, ci64,
+        vp, vp, ci64,
+        vp, vp,
+        vp, ci64,
+        vp, ci64,
+        vp, ci64,
+        ci, ci, ci, ci, ci, ci, ci, ci, ci, ci,
+        vp,
+    ]
+    lib.sm121_gdp_prep_launch.argtypes = prep_v1_args
+    lib.sm121_gdp_prep_launch.restype = ci
+
+    rec_v1_args = [
+        vp, ci64, ci64,
+        vp, ci64, ci64, ci64,
+        vp, ci64, ci64, ci64,
+        vp, ci64,
+        vp, ci64, ci64,
+        vp, ci64, ci64, ci64,
+        ci,
+        vp, ci,
+        vp, ci,
+        vp, ci,
+        vp, ci64, ci64, ci64,
+        vp, ci64, ci64,
+        vp, vp,
+        vp, ci64,
+        ci, ci, ci, ci, ci, ci, ci, ci, ci,
+        cf, ci, cf, ci, cf, ci,
+        vp,
+    ]
+    lib.sm121_gdp_recurrent_gated_norm_launch.argtypes = rec_v1_args
+    lib.sm121_gdp_recurrent_gated_norm_launch.restype = ci
+
+    if abi >= 2:
+        lib.sm121_gdp_prep_v2_launch.argtypes = prep_v1_args[:-1] + [ci, vp]
+        lib.sm121_gdp_prep_v2_launch.restype = ci
+
+        lib.sm121_gdp_recurrent_gated_norm_v2_launch.argtypes = (
+            rec_v1_args[:-1]
+            + [
+                ci,                 # inline_conv
+                vp, ci64,           # mixed_qkv, stride_qkv_tok
+                vp, ci64, ci64, ci64,  # conv_state, s_slot, s_dim, s_tok
+                vp, vp, ci64,       # conv_weight, conv_slots, stride_conv_slots
+                vp,                 # stream
+            ]
+        )
+        lib.sm121_gdp_recurrent_gated_norm_v2_launch.restype = ci
+
+    lib._sm121_gdp_abi = abi  # type: ignore[attr-defined]
+    return True
+
+
 def load_sm121_gdp_lib(explicit_path: str | None = None) -> ctypes.CDLL | None:
     """Load and bind `/opt/spark-nemochonk/libsm121_gdp.so` (or host C++17 test `.so`)."""
     path = explicit_path or sm121_gdp_lib_path()
@@ -103,52 +185,10 @@ def load_sm121_gdp_lib(explicit_path: str | None = None) -> ctypes.CDLL | None:
         return None
     try:
         lib = ctypes.CDLL(path)
-        lib.sm121_gdp_abi_version.argtypes = []
-        lib.sm121_gdp_abi_version.restype = ctypes.c_int
-        if int(lib.sm121_gdp_abi_version()) != 1:
+        if not _configure_gdp_cdll(lib):
             logger.warning("[sm121_gdp] ABI mismatch in %s", path)
             _GDP_LIBS_BY_PATH[path] = None
             return None
-
-        vp = ctypes.c_void_p
-        ci = ctypes.c_int
-        ci64 = ctypes.c_int64
-        cf = ctypes.c_float
-
-        lib.sm121_gdp_prep_launch.argtypes = [
-            vp, ci64,
-            vp, ci64, ci64, ci64,
-            vp, vp, ci64,
-            vp, vp,
-            vp, ci64,
-            vp, ci64,
-            vp, ci64,
-            ci, ci, ci, ci, ci, ci, ci, ci, ci, ci,
-            vp,
-        ]
-        lib.sm121_gdp_prep_launch.restype = ci
-
-        lib.sm121_gdp_recurrent_gated_norm_launch.argtypes = [
-            vp, ci64, ci64,
-            vp, ci64, ci64, ci64,
-            vp, ci64, ci64, ci64,
-            vp, ci64,
-            vp, ci64, ci64,
-            vp, ci64, ci64, ci64,
-            ci,
-            vp, ci,
-            vp, ci,
-            vp, ci,
-            vp, ci64, ci64, ci64,
-            vp, ci64, ci64,
-            vp, vp,
-            vp, ci64,
-            ci, ci, ci, ci, ci, ci, ci, ci, ci,
-            cf, ci, cf, ci, cf, ci,
-            vp,
-        ]
-        lib.sm121_gdp_recurrent_gated_norm_launch.restype = ci
-
         _GDP_LIBS_BY_PATH[path] = lib
         return lib
     except OSError as exc:
@@ -245,6 +285,7 @@ def launch_sm121_gdp_prep(
     query_start_loc: Any | None = None,
     num_accepted_tokens: Any | None = None,
     decay_beta_out: Any | None = None,
+    conv_in_recurrent: bool = False,
     lib: ctypes.CDLL | None = None,
 ) -> tuple[Any, Any]:
     """Launch `sm121_gdp_prep_kernel` (in-place conv1d+silu + single-read `w_decay_beta`).
@@ -299,36 +340,73 @@ def launch_sm121_gdp_prep(
             and int(decay_beta_out.shape[1]) >= num_rows
         )
 
-    rc = clib.sm121_gdp_prep_launch(
-        ctypes.c_void_p(mixed_qkv.data_ptr()),
-        ctypes.c_int64(int(mixed_qkv.stride(0))),
-        ctypes.c_void_p(conv_state.data_ptr()),
-        ctypes.c_int64(int(conv_state.stride(0))),
-        ctypes.c_int64(int(conv_state.stride(1))),
-        ctypes.c_int64(int(conv_state.stride(2))),
-        ctypes.c_void_p(conv_weight.data_ptr()),
-        ctypes.c_void_p(conv_slots.data_ptr()),
-        ctypes.c_int64(int(conv_slots.stride(0))),
-        ctypes.c_void_p(query_start_loc.data_ptr()) if query_start_loc is not None else ctypes.c_void_p(0),
-        ctypes.c_void_p(num_accepted_tokens.data_ptr()) if num_accepted_tokens is not None else ctypes.c_void_p(0),
-        ctypes.c_void_p(hidden_states.data_ptr()),
-        ctypes.c_int64(int(hidden_states.stride(0))),
-        ctypes.c_void_p(decay_beta_weight.data_ptr()),
-        ctypes.c_int64(int(decay_beta_weight.stride(0))),
-        ctypes.c_void_p(decay_beta_out.data_ptr()),
-        ctypes.c_int64(int(decay_beta_out.stride(0))),
-        num_tokens,
-        num_seqs,
-        hidden_size,
-        conv_dim_local,
-        int(local_v_heads),
-        int(n_valid_heads),
-        int(num_householder),
-        int(head_k_dim),
-        int(head_v_dim),
-        int(null_block_id),
-        _stream_handle(hidden_states),
-    )
+    if conv_in_recurrent:
+        if int(getattr(clib, "_sm121_gdp_abi", 1)) < 2 or not hasattr(
+            clib, "sm121_gdp_prep_v2_launch"
+        ):
+            raise RuntimeError("libsm121_gdp.so ABI v2 required for conv_in_recurrent")
+        rc = clib.sm121_gdp_prep_v2_launch(
+            ctypes.c_void_p(mixed_qkv.data_ptr()),
+            ctypes.c_int64(int(mixed_qkv.stride(0))),
+            ctypes.c_void_p(conv_state.data_ptr()),
+            ctypes.c_int64(int(conv_state.stride(0))),
+            ctypes.c_int64(int(conv_state.stride(1))),
+            ctypes.c_int64(int(conv_state.stride(2))),
+            ctypes.c_void_p(conv_weight.data_ptr()),
+            ctypes.c_void_p(conv_slots.data_ptr()),
+            ctypes.c_int64(int(conv_slots.stride(0))),
+            ctypes.c_void_p(query_start_loc.data_ptr()) if query_start_loc is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(num_accepted_tokens.data_ptr()) if num_accepted_tokens is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(hidden_states.data_ptr()),
+            ctypes.c_int64(int(hidden_states.stride(0))),
+            ctypes.c_void_p(decay_beta_weight.data_ptr()),
+            ctypes.c_int64(int(decay_beta_weight.stride(0))),
+            ctypes.c_void_p(decay_beta_out.data_ptr()),
+            ctypes.c_int64(int(decay_beta_out.stride(0))),
+            num_tokens,
+            num_seqs,
+            hidden_size,
+            conv_dim_local,
+            int(local_v_heads),
+            int(n_valid_heads),
+            int(num_householder),
+            int(head_k_dim),
+            int(head_v_dim),
+            int(null_block_id),
+            1,
+            _stream_handle(hidden_states),
+        )
+    else:
+        rc = clib.sm121_gdp_prep_launch(
+            ctypes.c_void_p(mixed_qkv.data_ptr()),
+            ctypes.c_int64(int(mixed_qkv.stride(0))),
+            ctypes.c_void_p(conv_state.data_ptr()),
+            ctypes.c_int64(int(conv_state.stride(0))),
+            ctypes.c_int64(int(conv_state.stride(1))),
+            ctypes.c_int64(int(conv_state.stride(2))),
+            ctypes.c_void_p(conv_weight.data_ptr()),
+            ctypes.c_void_p(conv_slots.data_ptr()),
+            ctypes.c_int64(int(conv_slots.stride(0))),
+            ctypes.c_void_p(query_start_loc.data_ptr()) if query_start_loc is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(num_accepted_tokens.data_ptr()) if num_accepted_tokens is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(hidden_states.data_ptr()),
+            ctypes.c_int64(int(hidden_states.stride(0))),
+            ctypes.c_void_p(decay_beta_weight.data_ptr()),
+            ctypes.c_int64(int(decay_beta_weight.stride(0))),
+            ctypes.c_void_p(decay_beta_out.data_ptr()),
+            ctypes.c_int64(int(decay_beta_out.stride(0))),
+            num_tokens,
+            num_seqs,
+            hidden_size,
+            conv_dim_local,
+            int(local_v_heads),
+            int(n_valid_heads),
+            int(num_householder),
+            int(head_k_dim),
+            int(head_v_dim),
+            int(null_block_id),
+            _stream_handle(hidden_states),
+        )
     if rc != 0:
         raise RuntimeError(f"sm121_gdp_prep_launch failed with error {rc}")
 
@@ -361,6 +439,11 @@ def launch_sm121_gdp_recurrent_gated_norm(
     use_qk_l2norm_in_kernel: bool = True,
     rms_norm_eps: float = 1e-5,
     norm_before_gate: bool = False,
+    inline_conv: bool = False,
+    mixed_qkv: Any | None = None,
+    conv_state: Any | None = None,
+    conv_weight: Any | None = None,
+    conv_slots: Any | None = None,
     lib: ctypes.CDLL | None = None,
 ) -> Any:
     """Launch `sm121_gdp_recurrent_gated_norm_kernel` (16-warp full-head recurrent + `RMSNormGated`)."""
@@ -428,62 +511,157 @@ def launch_sm121_gdp_recurrent_gated_norm(
     has_lb = 1 if decay_lower_bound is not None else 0
     lb_val = float(decay_lower_bound) if decay_lower_bound is not None else 0.0
 
-    rc = clib.sm121_gdp_recurrent_gated_norm_launch(
-        ctypes.c_void_p(q.data_ptr()),
-        ctypes.c_int64(int(q.stride(0))),
-        ctypes.c_int64(int(q.stride(1))),
-        ctypes.c_void_p(k.data_ptr()),
-        ctypes.c_int64(int(k.stride(0))),
-        ctypes.c_int64(int(k.stride(1))),
-        ctypes.c_int64(int(k.stride(2))),
-        ctypes.c_void_p(v.data_ptr()),
-        ctypes.c_int64(int(v.stride(0))),
-        ctypes.c_int64(int(v.stride(1))),
-        ctypes.c_int64(int(v.stride(2))),
-        ctypes.c_void_p(gate.data_ptr()),
-        ctypes.c_int64(int(gate.stride(0))),
-        ctypes.c_void_p(decay.data_ptr()),
-        ctypes.c_int64(int(decay.stride(0))),
-        ctypes.c_int64(int(decay.stride(1))),
-        ctypes.c_void_p(beta_logits.data_ptr()),
-        ctypes.c_int64(int(beta_logits.stride(0))),
-        ctypes.c_int64(int(beta_logits.stride(1))),
-        ctypes.c_int64(int(beta_logits.stride(2))),
-        1 if decay.dtype == torch.bfloat16 else 0,
-        ctypes.c_void_p(a_log.data_ptr()),
-        1 if a_log.dtype == torch.bfloat16 else 0,
-        ctypes.c_void_p(dt_bias.data_ptr()),
-        1 if dt_bias.dtype == torch.bfloat16 else 0,
-        ctypes.c_void_p(norm_weight.data_ptr()),
-        1 if norm_weight.dtype == torch.bfloat16 else 0,
-        ctypes.c_void_p(ssm_state.data_ptr()),
-        ctypes.c_int64(int(ssm_state.stride(0))),
-        ctypes.c_int64(int(ssm_state.stride(1))),
-        ctypes.c_int64(int(ssm_state.stride(2))),
-        ctypes.c_void_p(state_indices.data_ptr()),
-        ctypes.c_int64(stride_si_seq),
-        ctypes.c_int64(stride_si_tok),
-        ctypes.c_void_p(query_start_loc.data_ptr()) if query_start_loc is not None else ctypes.c_void_p(0),
-        ctypes.c_void_p(num_accepted_tokens.data_ptr()) if num_accepted_tokens is not None else ctypes.c_void_p(0),
-        ctypes.c_void_p(normed_out.data_ptr()),
-        ctypes.c_int64(int(normed_out.stride(0))),
-        num_seqs,
-        total_tokens,
-        int(t_max),
-        local_heads,
-        eff_valid_heads,
-        num_householder,
-        head_k_dim,
-        head_v_dim,
-        int(null_block_id),
-        ctypes.c_float(eff_scale),
-        has_lb,
-        ctypes.c_float(lb_val),
-        1 if use_qk_l2norm_in_kernel else 0,
-        ctypes.c_float(float(rms_norm_eps)),
-        1 if norm_before_gate else 0,
-        _stream_handle(q),
-    )
+    if inline_conv:
+        if int(getattr(clib, "_sm121_gdp_abi", 1)) < 2 or not hasattr(
+            clib, "sm121_gdp_recurrent_gated_norm_v2_launch"
+        ):
+            raise RuntimeError("libsm121_gdp.so ABI v2 required for inline_conv")
+        if (
+            mixed_qkv is None
+            or conv_state is None
+            or conv_weight is None
+            or conv_slots is None
+        ):
+            raise ValueError("inline_conv=True requires mixed_qkv, conv_state, conv_weight, conv_slots")
+        conv_dim_local = local_heads * (head_k_dim + num_householder * (head_k_dim + head_v_dim))
+        if (
+            mixed_qkv.dtype != torch.bfloat16
+            or mixed_qkv.stride(1) != 1
+            or int(mixed_qkv.shape[0]) < total_tokens
+            or int(mixed_qkv.shape[1]) != conv_dim_local
+            or conv_state.dtype != torch.bfloat16
+            or conv_state.ndim != 3
+            or int(conv_state.shape[1]) != conv_dim_local
+            or conv_weight.dtype != torch.bfloat16
+            or not conv_weight.is_contiguous()
+            or tuple(conv_weight.shape) != (conv_dim_local, 4)
+        ):
+            raise ValueError("Unsupported conv tensor dtype/shape/stride for inline_conv")
+        if conv_slots.dtype != torch.int32:
+            conv_slots = conv_slots.to(torch.int32)
+        rc = clib.sm121_gdp_recurrent_gated_norm_v2_launch(
+            ctypes.c_void_p(q.data_ptr()),
+            ctypes.c_int64(int(q.stride(0))),
+            ctypes.c_int64(int(q.stride(1))),
+            ctypes.c_void_p(k.data_ptr()),
+            ctypes.c_int64(int(k.stride(0))),
+            ctypes.c_int64(int(k.stride(1))),
+            ctypes.c_int64(int(k.stride(2))),
+            ctypes.c_void_p(v.data_ptr()),
+            ctypes.c_int64(int(v.stride(0))),
+            ctypes.c_int64(int(v.stride(1))),
+            ctypes.c_int64(int(v.stride(2))),
+            ctypes.c_void_p(gate.data_ptr()),
+            ctypes.c_int64(int(gate.stride(0))),
+            ctypes.c_void_p(decay.data_ptr()),
+            ctypes.c_int64(int(decay.stride(0))),
+            ctypes.c_int64(int(decay.stride(1))),
+            ctypes.c_void_p(beta_logits.data_ptr()),
+            ctypes.c_int64(int(beta_logits.stride(0))),
+            ctypes.c_int64(int(beta_logits.stride(1))),
+            ctypes.c_int64(int(beta_logits.stride(2))),
+            1 if decay.dtype == torch.bfloat16 else 0,
+            ctypes.c_void_p(a_log.data_ptr()),
+            1 if a_log.dtype == torch.bfloat16 else 0,
+            ctypes.c_void_p(dt_bias.data_ptr()),
+            1 if dt_bias.dtype == torch.bfloat16 else 0,
+            ctypes.c_void_p(norm_weight.data_ptr()),
+            1 if norm_weight.dtype == torch.bfloat16 else 0,
+            ctypes.c_void_p(ssm_state.data_ptr()),
+            ctypes.c_int64(int(ssm_state.stride(0))),
+            ctypes.c_int64(int(ssm_state.stride(1))),
+            ctypes.c_int64(int(ssm_state.stride(2))),
+            ctypes.c_void_p(state_indices.data_ptr()),
+            ctypes.c_int64(stride_si_seq),
+            ctypes.c_int64(stride_si_tok),
+            ctypes.c_void_p(query_start_loc.data_ptr()) if query_start_loc is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(num_accepted_tokens.data_ptr()) if num_accepted_tokens is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(normed_out.data_ptr()),
+            ctypes.c_int64(int(normed_out.stride(0))),
+            num_seqs,
+            total_tokens,
+            int(t_max),
+            local_heads,
+            eff_valid_heads,
+            num_householder,
+            head_k_dim,
+            head_v_dim,
+            int(null_block_id),
+            ctypes.c_float(eff_scale),
+            has_lb,
+            ctypes.c_float(lb_val),
+            1 if use_qk_l2norm_in_kernel else 0,
+            ctypes.c_float(float(rms_norm_eps)),
+            1 if norm_before_gate else 0,
+            1,
+            ctypes.c_void_p(mixed_qkv.data_ptr()),
+            ctypes.c_int64(int(mixed_qkv.stride(0))),
+            ctypes.c_void_p(conv_state.data_ptr()),
+            ctypes.c_int64(int(conv_state.stride(0))),
+            ctypes.c_int64(int(conv_state.stride(1))),
+            ctypes.c_int64(int(conv_state.stride(2))),
+            ctypes.c_void_p(conv_weight.data_ptr()),
+            ctypes.c_void_p(conv_slots.data_ptr()),
+            ctypes.c_int64(int(conv_slots.stride(0))),
+            _stream_handle(q),
+        )
+    else:
+        rc = clib.sm121_gdp_recurrent_gated_norm_launch(
+            ctypes.c_void_p(q.data_ptr()),
+            ctypes.c_int64(int(q.stride(0))),
+            ctypes.c_int64(int(q.stride(1))),
+            ctypes.c_void_p(k.data_ptr()),
+            ctypes.c_int64(int(k.stride(0))),
+            ctypes.c_int64(int(k.stride(1))),
+            ctypes.c_int64(int(k.stride(2))),
+            ctypes.c_void_p(v.data_ptr()),
+            ctypes.c_int64(int(v.stride(0))),
+            ctypes.c_int64(int(v.stride(1))),
+            ctypes.c_int64(int(v.stride(2))),
+            ctypes.c_void_p(gate.data_ptr()),
+            ctypes.c_int64(int(gate.stride(0))),
+            ctypes.c_void_p(decay.data_ptr()),
+            ctypes.c_int64(int(decay.stride(0))),
+            ctypes.c_int64(int(decay.stride(1))),
+            ctypes.c_void_p(beta_logits.data_ptr()),
+            ctypes.c_int64(int(beta_logits.stride(0))),
+            ctypes.c_int64(int(beta_logits.stride(1))),
+            ctypes.c_int64(int(beta_logits.stride(2))),
+            1 if decay.dtype == torch.bfloat16 else 0,
+            ctypes.c_void_p(a_log.data_ptr()),
+            1 if a_log.dtype == torch.bfloat16 else 0,
+            ctypes.c_void_p(dt_bias.data_ptr()),
+            1 if dt_bias.dtype == torch.bfloat16 else 0,
+            ctypes.c_void_p(norm_weight.data_ptr()),
+            1 if norm_weight.dtype == torch.bfloat16 else 0,
+            ctypes.c_void_p(ssm_state.data_ptr()),
+            ctypes.c_int64(int(ssm_state.stride(0))),
+            ctypes.c_int64(int(ssm_state.stride(1))),
+            ctypes.c_int64(int(ssm_state.stride(2))),
+            ctypes.c_void_p(state_indices.data_ptr()),
+            ctypes.c_int64(stride_si_seq),
+            ctypes.c_int64(stride_si_tok),
+            ctypes.c_void_p(query_start_loc.data_ptr()) if query_start_loc is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(num_accepted_tokens.data_ptr()) if num_accepted_tokens is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(normed_out.data_ptr()),
+            ctypes.c_int64(int(normed_out.stride(0))),
+            num_seqs,
+            total_tokens,
+            int(t_max),
+            local_heads,
+            eff_valid_heads,
+            num_householder,
+            head_k_dim,
+            head_v_dim,
+            int(null_block_id),
+            ctypes.c_float(eff_scale),
+            has_lb,
+            ctypes.c_float(lb_val),
+            1 if use_qk_l2norm_in_kernel else 0,
+            ctypes.c_float(float(rms_norm_eps)),
+            1 if norm_before_gate else 0,
+            _stream_handle(q),
+        )
     if rc != 0:
         raise RuntimeError(f"sm121_gdp_recurrent_gated_norm_launch failed with error {rc}")
     return normed_out
@@ -685,6 +863,33 @@ def try_sm121_gdp_decode_and_norm(
     gate_live = gate[:num_tokens]
     out_live = normed_out[:num_tokens]
 
+    clib = load_sm121_gdp_lib()
+    if clib is None:
+        return False
+
+    num_hh = int(layer.num_householder)
+    can_inline_conv = (
+        is_sm121_gdp_inline_conv_enabled()
+        and int(getattr(clib, "_sm121_gdp_abi", 1)) >= 2
+        and num_hh <= 3
+    )
+    if can_inline_conv:
+        if int(metadata.num_spec_decodes) == 0:
+            max_seqlen_ok = True
+        else:
+            max_q_meta = getattr(metadata, "max_query_len", None)
+            if max_q_meta is not None:
+                max_seqlen_ok = int(max_q_meta) <= 4
+            elif state_indices.ndim >= 2 and int(state_indices.shape[1]) <= 4:
+                max_seqlen_ok = True
+            elif not query_start_loc.is_cuda and int(query_start_loc.numel()) >= 2:
+                max_seqlen_ok = bool(
+                    int((query_start_loc[1:] - query_start_loc[:-1]).max().item()) <= 4
+                )
+            else:
+                max_seqlen_ok = False
+        can_inline_conv = max_seqlen_ok
+
     decay, beta_logits = launch_sm121_gdp_prep(
         mixed_qkv=qkv_live,
         conv_state=conv_state,
@@ -694,12 +899,14 @@ def try_sm121_gdp_decode_and_norm(
         decay_beta_weight=layer.w_decay_beta.weight,
         local_v_heads=int(layer.local_v_heads),
         n_valid_heads=n_valid,
-        num_householder=int(layer.num_householder),
+        num_householder=num_hh,
         head_k_dim=int(layer.head_k_dim),
         head_v_dim=int(layer.head_v_dim),
         null_block_id=null_block_id,
         query_start_loc=query_start_loc,
         num_accepted_tokens=num_accepted,
+        conv_in_recurrent=can_inline_conv,
+        lib=clib,
     )
 
     q, k, v = layer._split_qkv(qkv_live)
@@ -725,6 +932,12 @@ def try_sm121_gdp_decode_and_norm(
         use_qk_l2norm_in_kernel=True,
         rms_norm_eps=float(layer.o_norm.eps),
         norm_before_gate=bool(layer.o_norm.norm_before_gate),
+        inline_conv=can_inline_conv,
+        mixed_qkv=qkv_live if can_inline_conv else None,
+        conv_state=conv_state if can_inline_conv else None,
+        conv_weight=conv_weight if can_inline_conv else None,
+        conv_slots=conv_slots if can_inline_conv else None,
+        lib=clib,
     )
 
     if num_tokens < int(normed_out.shape[0]):
@@ -1127,6 +1340,7 @@ __all__ = [
     "can_use_sm121_gdp_decode",
     "install_sm121_gdp_hook",
     "is_sm121_gdp_enabled",
+    "is_sm121_gdp_inline_conv_enabled",
     "launch_sm121_gdp_prep",
     "launch_sm121_gdp_recurrent_gated_norm",
     "load_sm121_gdp_lib",
