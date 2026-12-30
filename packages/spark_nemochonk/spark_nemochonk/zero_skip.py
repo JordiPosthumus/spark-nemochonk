@@ -62,6 +62,13 @@ def is_zero_skip_tc_fc2_enabled() -> bool:
     return os.environ.get("VLLM_NEMOCHONK_ZERO_SKIP_TC_FC2", "1") == "1"
 
 
+def is_sm121_tma_moe_tc_enabled() -> bool:
+    raw = os.environ.get("VLLM_NEMOCHONK_SM121_TMA_MOE_TC")
+    if raw is None or raw == "":
+        raw = os.environ.get("VLLM_NEMOCHONK_SM121_TMA", "1")
+    return raw.strip().lower() not in ("0", "false", "off", "no")
+
+
 def zero_skip_lib_path() -> str:
     return os.environ.get(
         "VLLM_NEMOCHONK_ZERO_SKIP_LIB",
@@ -137,6 +144,10 @@ def maybe_install_multi_tp_zero_skip() -> bool:
         and hasattr(lib, "zs_tc_route_out_bytes")
         and hasattr(lib, "zs_moe_tc")
     )
+    has_sm121_tma = False
+    if hasattr(lib, "zs_has_sm121_tma"):
+        lib.zs_has_sm121_tma.restype, lib.zs_has_sm121_tma.argtypes = num, []
+        has_sm121_tma = bool(int(lib.zs_has_sm121_tma()) != 0)
     if has_tc_moe:
         lib.zs_tc_meta_inter_bytes.restype, lib.zs_tc_meta_inter_bytes.argtypes = (
             ctypes.c_size_t,
@@ -285,7 +296,11 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                 if skip_tile_arena
                 else ensure_scratch_tile(experts, n, w2.device)
             )
-            own = torch.empty(lib.zs_bytes(experts, 1, n), dtype=torch.uint8, device=w2.device)
+            own_bytes = int(lib.zs_bytes(experts, 1, n))
+            own_raw = torch.empty(own_bytes + 16, dtype=torch.uint8, device=w2.device)
+            own_mis = int(own_raw.data_ptr()) & 15
+            own_off = (16 - own_mis) & 15
+            own = own_raw[own_off : own_off + own_bytes]
             flat = w2.view(torch.uint8).reshape(-1)
             err = lib.zs_build(
                 key,
@@ -575,7 +590,10 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                 raise RuntimeError(
                     "spark_nemochonk zero-skip: TC workspace must be sized before CUDA capture"
                 )
-            tc_ws[:] = [torch.empty(need_bytes, dtype=torch.uint8, device=device)]
+            raw_ws = torch.empty(need_bytes + 256, dtype=torch.uint8, device=device)
+            mis = int(raw_ws.data_ptr()) & 255
+            off = (256 - mis) & 255
+            tc_ws[:] = [raw_ws[off : off + need_bytes]]
         return tc_ws[0]
 
     def wrap_dynamic(original: Any) -> Any:
@@ -799,16 +817,18 @@ def maybe_install_multi_tp_zero_skip() -> bool:
 
     _INSTALLED = True
     logger.info(
-        "Spark NemoChonk multi-TP zero-skip installed in %d b12x module(s) (up to %d rows, tc_fc2=%s).",
+        "Spark NemoChonk multi-TP zero-skip installed in %d b12x module(s) (up to %d rows, tc_fc2=%s, sm121_tma=%s).",
         done,
         rows,
         dynamic_hooked[0] and is_zero_skip_tc_fc2_enabled(),
+        has_sm121_tma and is_sm121_tma_moe_tc_enabled(),
     )
     return True
 
 
 __all__ = [
     "SUPPORTED_INTERMEDIATE_SHARDS",
+    "is_sm121_tma_moe_tc_enabled",
     "is_zero_skip_tc_fc2_enabled",
     "maybe_install_multi_tp_zero_skip",
     "zero_skip_active_tile_max_rows",
