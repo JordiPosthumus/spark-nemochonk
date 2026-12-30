@@ -1031,7 +1031,7 @@ def test_031_recipe_dockerfile_upstreams_immutability_and_wave12_probe_selftest(
         "moe_router,",
         "bf12ug.bf12ug_abi_version() == 6",
         "bf12ug.bf12ug_has_sm121_tma() == 1",
-        "frwr.frwr_abi_version() == 4",
+        "frwr.frwr_abi_version() == 5",
         "dsa.sdsa_abi_version() == 4",
         "dsa.sdsa_has_sm121_tma() == 1",
         "router.sm121_router_abi_version() == 1",

@@ -5,7 +5,7 @@ Verifies:
 1. SM121 device compilation (`clang++ -std=c++17 -O2 -D__CUDACC__=1 -D__CUDA_ARCH__=1210
    -Wall -Wextra -Werror`) with zero warnings, `__launch_bounds__` `>= 64` regs/thread
    headroom, and pure-C++17 `-ffp-contract=off` host shared-library compilation of
-   `csrc/cert2_lmhead.cu` (`cert2_abi_version() == 3`).
+   `csrc/cert2_lmhead.cu` (`cert2_abi_version() == 4`).
 2. Track 10B-2 (`VLLM_NEMOCHONK_CERT2_FUSED_PIPELINE="1"`):
    - `cert2_prologue_quant_act_kernel` / `cert2_screen_gemv_inline_quant_v3_kernel`
      inline `packet_out[0..M] = 0` clear (eliminating `cert2_init_packet_header_kernel`)
@@ -281,7 +281,7 @@ class Lane1GraphMtp3Cert2Tests(unittest.TestCase):
         cls._tmpdir.cleanup()
 
     def test_01_abi_v3_and_sm121_launch_bounds_headroom(self) -> None:
-        self.assertEqual(self.lib.cert2_abi_version(), 3)
+        self.assertEqual(self.lib.cert2_abi_version(), 4)
         for sym in (
             "cert2_pack_weights",
             "cert2_quant_act_and_screen",

@@ -508,7 +508,7 @@ def test_wave9_028_standing_invariants_23_patches_immutability_and_probe_selftes
     # 2. `docker/Dockerfile` Stage 5 checks (`frwr_abi_version() >= 2`, `probe_sm121_wave1..9.py`, `sp_prefill`):
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
     assert "ARG SPARK_NEMOCHONK_VERSION=0.3.1" in dockerfile
-    assert "frwr.frwr_abi_version() == 4" in dockerfile
+    assert "frwr.frwr_abi_version() == 5" in dockerfile
     assert 'hasattr(frwr, "sparknet_direct_stage_doorbell_launch")' in dockerfile
     assert 'hasattr(frwr, "sparknet_direct_wait_reduce_bf16_launch")' in dockerfile
     assert 'hasattr(frwr, "fused_roce_wideresidual_v2_launch")' in dockerfile

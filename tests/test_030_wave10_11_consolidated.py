@@ -1054,8 +1054,8 @@ def test_030_plugin_register_idempotency_recipe_dockerfile_and_wave10_11_probes(
     )
     for abi_assertion in (
         "bf12ug.bf12ug_abi_version() == 6",
-        "cert2.cert2_abi_version() == 3",
-        "frwr.frwr_abi_version() == 4",
+        "cert2.cert2_abi_version() == 4",
+        "frwr.frwr_abi_version() == 5",
         "sgdp.sgdp_abi_version() == 2",
         "dsa.sdsa_abi_version() == 4",
         "zskip.zs_has_sm121_tma() == 1",

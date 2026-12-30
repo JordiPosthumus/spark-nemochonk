@@ -745,7 +745,7 @@ def run_offline_self_test() -> dict[str, Any]:
         assert int(bf12_cdll.bf12ug_has_sm121_tma()) == 1
         assert int(dsa_cdll.sdsa_abi_version()) == 4
         assert int(dsa_cdll.sdsa_has_sm121_tma()) == 1
-        assert int(frwr_cdll.frwr_abi_version()) == 4
+        assert int(frwr_cdll.frwr_abi_version()) == 5
         assert int(router_cdll.sm121_router_abi_version()) == 1
 
         from spark_nemochonk import bf12_lossless as bf12_mod

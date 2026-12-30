@@ -315,14 +315,14 @@ assert bf12ug.bf12ug_abi_version() == 6, "libbf12_unpack_gemm ABI mismatch"
 assert bf12ug.bf12ug_has_sm121_tma() == 1, "libbf12_unpack_gemm missing sm_121a 1D TMA codegen"
 
 cert2 = ctypes.CDLL("/opt/spark-nemochonk/libcert2_lmhead.so")
-assert cert2.cert2_abi_version() == 3, "libcert2_lmhead ABI mismatch"
+assert cert2.cert2_abi_version() == 4, "libcert2_lmhead ABI mismatch"
 assert hasattr(cert2, "cert2_reset_survivors"), "libcert2_lmhead missing Wave-7 cert2_reset_survivors"
 
 l2pf = ctypes.CDLL("/opt/spark-nemochonk/libl2_prefetch.so")
 assert l2pf.l2pf_abi_version() == 2, "libl2_prefetch ABI mismatch"
 
 frwr = ctypes.CDLL("/opt/spark-nemochonk/libfused_roce_wideresidual.so")
-assert frwr.frwr_abi_version() == 4, "libfused_roce_wideresidual ABI mismatch"
+assert frwr.frwr_abi_version() == 5, "libfused_roce_wideresidual ABI mismatch"
 assert hasattr(frwr, "sparknet_direct_stage_doorbell_launch"), "libfused_roce_wideresidual missing Wave-9 doorbell stage"
 assert hasattr(frwr, "sparknet_direct_wait_reduce_bf16_launch"), "libfused_roce_wideresidual missing Wave-9 wait_reduce_bf16"
 assert hasattr(frwr, "fused_roce_wideresidual_v2_launch"), "libfused_roce_wideresidual missing Wave-9 v2 launch"

@@ -789,9 +789,9 @@ def test_full_35_patch_stack_dockerfile_8_libs_and_probe_sm121_wave2_selftest(
     for expected_so, abi_check in (
         ("/opt/spark-nemochonk/libzskip.so", "zskip.zs_abi_version() == 3"),
         ("/opt/spark-nemochonk/libbf12_unpack_gemm.so", "bf12ug.bf12ug_abi_version() == 6"),
-        ("/opt/spark-nemochonk/libcert2_lmhead.so", "cert2.cert2_abi_version() == 3"),
+        ("/opt/spark-nemochonk/libcert2_lmhead.so", "cert2.cert2_abi_version() == 4"),
         ("/opt/spark-nemochonk/libl2_prefetch.so", "l2pf.l2pf_abi_version() == 2"),
-        ("/opt/spark-nemochonk/libfused_roce_wideresidual.so", "frwr.frwr_abi_version() == 4"),
+        ("/opt/spark-nemochonk/libfused_roce_wideresidual.so", "frwr.frwr_abi_version() == 5"),
         ("/opt/spark-nemochonk/libsm121_dsa_indexer.so", "dsa.sm121_dsa_abi_version() == 2"),
         ("/opt/spark-nemochonk/libsm121_gdp.so", "sgdp.sm121_gdp_abi_version() == 1"),
         ("/opt/spark-nemochonk/libdirect_pread.so", "dpread.dp_bounce_abi_version() == 2"),

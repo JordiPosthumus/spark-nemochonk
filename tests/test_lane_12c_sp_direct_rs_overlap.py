@@ -9,7 +9,7 @@ Covers:
    - Clean `clang++ -x c++ -std=c++17 -O2 -D__CUDACC__=1 -D__CUDA_ARCH__=1210 -Wall -Wextra -Werror`
      device compilation + `>= 64` regs/thread (`__launch_bounds__(256, 3)`, `48` persistent CTAs,
      `Carveout = 100`) and `!__CUDACC__` C++17 multi-rank `SparknetDirectHandle` C-proxy simulator
-     (`frwr_abi_version() == 4` with 100% `v1`/`v2`/`v3` entrypoint backward compatibility).
+     (`frwr_abi_version() == 5` with 100% `v1`/`v2`/`v3`/`v4` entrypoint backward compatibility).
 2. Target 1 (`VLLM_NEMOCHONK_SP_DIRECT_RS="1"`, `VLLM_NEMOCHONK_SP_RS_DOUBLE_SLOT` `"0"` & `"1"`):
    - Multi-rank asynchronous C++17 SparkNet `ctrl[0]` proxy (`ROCE_SLOTS = 2`, `pending <= 2` enforced)
      `0-ULP` proof across `TP in {3, 4}`, `M in {512, 513, 1000, 2048, 2049}`, `width in {1536, 5632}`,
@@ -414,8 +414,8 @@ def test_lane12c_abi4_zero_forbidden_tokens_dual_compile_and_proxy_contract(
     lb_count = wave9.audit_all_csrc_launch_bounds_64regs(csrc_dir)
     assert lb_count >= 49
 
-    # 3. Verify `frwr_abi_version() == 4` and 100% of `v1`/`v2`/`v3`/`v4` entrypoints exist:
-    assert frwr_mod.frwr_loaded_abi() == 4
+    # 3. Verify `frwr_abi_version() == 5` and 100% of `v1`/`v2`/`v3`/`v4`/`v5` entrypoints exist:
+    assert frwr_mod.frwr_loaded_abi() == 5
     lib = frwr_mod.load_fused_roce_wr_lib()
     assert lib is not None
     for sym in (
