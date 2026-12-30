@@ -824,6 +824,7 @@ def apply_bf12_aot_gemv_m1_16(
     out_f32: torch.Tensor | None = None,
     stream_l2_evict: int | None = None,
     l2_prefetched_bytes: int | None = None,
+    skip_bf16_out: bool = False,
 ) -> torch.Tensor | None:
     """Execute AoT SM121 zero-split-K warp-specialized `BF12+CSR` decode GEMV (`M = 1..16`, `ABI v4`/`v3`)."""
     global _LAST_AOT_GEMV_STREAM_L2_EVICT, _LAST_AOT_GEMV_L2_PREFETCHED_BYTES
@@ -852,9 +853,20 @@ def apply_bf12_aot_gemv_m1_16(
     if m > 16:
         return None
     if out is None:
-        out = torch.empty((m, cache.n_rows), dtype=torch.bfloat16, device=flat.device)
+        if skip_bf16_out:
+            if out_f32 is None:
+                raise ValueError("skip_bf16_out=True requires out_f32 when out is None")
+            out_ptr = 0
+            ret_t = out_f32
+        else:
+            out = torch.empty((m, cache.n_rows), dtype=torch.bfloat16, device=flat.device)
+            out_ptr = out.data_ptr()
+            ret_t = out
+    else:
+        out_ptr = out.data_ptr()
+        ret_t = out
     if m == 0:
-        return out if x_in.ndim == 2 else out.reshape(*orig_prefix, cache.n_rows)
+        return ret_t if x_in.ndim == 2 else ret_t.reshape(*orig_prefix, cache.n_rows)
 
     bias_contig = (
         bias.contiguous()
@@ -888,7 +900,7 @@ def apply_bf12_aot_gemv_m1_16(
                 cache.csr_col_val_ptr,
                 bias_contig.data_ptr() if bias_contig is not None else 0,
                 0,
-                out.data_ptr(),
+                out_ptr,
                 out_f32.data_ptr() if out_f32 is not None else 0,
                 m,
                 cache.n_rows,
@@ -910,7 +922,7 @@ def apply_bf12_aot_gemv_m1_16(
                 cache.csr_row_ptr_ptr,
                 cache.csr_col_val_ptr,
                 bias_contig.data_ptr() if bias_contig is not None else 0,
-                out.data_ptr(),
+                out_ptr,
                 out_f32.data_ptr() if out_f32 is not None else 0,
                 m,
                 cache.n_rows,
@@ -927,8 +939,8 @@ def apply_bf12_aot_gemv_m1_16(
     if err != 0:
         raise RuntimeError(f"bf12ug_gemv_m1_16 failed with code {err}")
     if bias is not None and bias_contig is None:
-        out = out + bias
-    return out if x_in.ndim == 2 else out.reshape(*orig_prefix, cache.n_rows)
+        ret_t = ret_t + bias.to(ret_t.dtype)
+    return ret_t if x_in.ndim == 2 else ret_t.reshape(*orig_prefix, cache.n_rows)
 
 
 def apply_bf12_fused_rmsnorm_slice_gemv_m1_16(
@@ -1062,6 +1074,7 @@ def apply_bf12_tc_gemm_m17_128(
     lut_u32: tuple[int, int, int, int] | None = None,
     out: torch.Tensor | None = None,
     out_f32: torch.Tensor | None = None,
+    skip_bf16_out: bool = False,
 ) -> torch.Tensor | None:
     """Execute AoT SM121 `cp.async` SMEM-staged `BF12+CSR` Tensor-Core GEMM (`0-ULP`, `ABI v2`)."""
     if not is_bf12_tc_gemm_enabled():
@@ -1086,9 +1099,20 @@ def apply_bf12_tc_gemm_m17_128(
     if int(flat.shape[1]) != k:
         raise ValueError(f"activation K={flat.shape[1]} != BF12CSRWeight K={k}")
     if out is None:
-        out = torch.empty((m, n), dtype=torch.bfloat16, device=flat.device)
+        if skip_bf16_out:
+            if out_f32 is None:
+                raise ValueError("skip_bf16_out=True requires out_f32 when out is None")
+            out_ptr = 0
+            ret_t = out_f32
+        else:
+            out = torch.empty((m, n), dtype=torch.bfloat16, device=flat.device)
+            out_ptr = out.data_ptr()
+            ret_t = out
+    else:
+        out_ptr = out.data_ptr()
+        ret_t = out
     if m == 0:
-        return out.reshape(*orig_prefix, n)
+        return ret_t.reshape(*orig_prefix, n)
 
     if lut_u32 is None:
         lut_u32 = getattr(packed, "lut_u32", None) or pack_exp_lut_u32(packed.exp_lut)
@@ -1105,7 +1129,7 @@ def apply_bf12_tc_gemm_m17_128(
             ctypes.c_void_p(packed.csr_row_ptr.data_ptr()),
             ctypes.c_void_p(packed.csr_col_val.data_ptr() if nnz > 0 else 0),
             ctypes.c_void_p(bias_contig.data_ptr() if bias_contig is not None else 0),
-            ctypes.c_void_p(out.data_ptr()),
+            ctypes.c_void_p(out_ptr),
             ctypes.c_void_p(out_f32.data_ptr() if out_f32 is not None else 0),
             m,
             n,
@@ -1121,8 +1145,120 @@ def apply_bf12_tc_gemm_m17_128(
     if err != 0:
         raise RuntimeError(f"bf12ug_tc_gemm_m17_128 failed with code {err}")
     if bias is not None and bias_contig is None:
-        out = out + bias
-    return out.reshape(*orig_prefix, n)
+        ret_t = ret_t + bias.to(ret_t.dtype)
+    return ret_t.reshape(*orig_prefix, n)
+
+
+def apply_bf12_lm_head_logits(
+    packed: Any,
+    x_in: torch.Tensor,
+    *,
+    embedding_bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+    lut_u32: tuple[int, int, int, int] | None = None,
+) -> torch.Tensor | None:
+    """Zero-JIT AoT Wave-3/4/6 `BF12+CSR` `lm_head` dispatch whenever `CERT=2` declines.
+
+    Routes:
+    - `1 <= M <= 16`: `apply_bf12_aot_gemv_m1_16` (`0` CuTe-DSL JIT, direct FP32/BF16 output);
+    - `17 <= M <= 128`: `apply_bf12_tc_gemm_m17_128` (`0` CuTe-DSL JIT, direct FP32/BF16 output);
+    - `M > 128` (e.g. `256`-token `prompt_logprobs` chunks): `fast_unpack_bf12_csr_weight`
+      into the shared stream-keyed `[N, K]` BF16 scratch buffer + cuBLASLt `torch.mm(..., out_dtype=...)`
+      / `F.linear` (`0` temporary weight cast allocations, `0` CuTe-DSL JIT).
+    """
+    if torch is None or packed is None:
+        return None
+    target_dtype = torch.float32 if out_dtype is None else out_dtype
+    if target_dtype not in (torch.float32, torch.bfloat16):
+        return None
+    if x_in.dtype != torch.bfloat16:
+        return None
+    if x_in.device != packed.packed_dense.device:
+        raise RuntimeError(
+            f"activation device {x_in.device} != weight device {packed.packed_dense.device}"
+        )
+
+    is_2d = x_in.ndim == 2
+    orig_prefix = x_in.shape[:-1]
+    flat = x_in if is_2d else x_in.reshape(-1, x_in.shape[-1])
+    if not flat.is_contiguous():
+        flat = flat.contiguous()
+    m = int(flat.shape[0])
+    n = int(packed.out_features)
+    k = int(packed.in_features)
+    if int(flat.shape[1]) != k:
+        raise ValueError(f"activation K={flat.shape[1]} != BF12CSRWeight K={k}")
+    if m == 0:
+        return torch.empty((*orig_prefix, n), dtype=target_dtype, device=flat.device)
+
+    lib = load_bf12_unpack_gemm_lib()
+    if lib is None:
+        return None
+
+    logits_2d: torch.Tensor | None = None
+    max_gemv_m = min(16, bf12_aot_gemv_max_m())
+    max_tc_m = bf12_max_gemv_rows()
+
+    if 1 <= m <= max_gemv_m and is_bf12_aot_gemv_enabled():
+        if target_dtype == torch.float32:
+            buf_f32 = torch.empty((m, n), dtype=torch.float32, device=flat.device)
+            logits_2d = apply_bf12_aot_gemv_m1_16(
+                packed,
+                flat,
+                lut_u32=lut_u32,
+                out_f32=buf_f32,
+                skip_bf16_out=True,
+            )
+        else:
+            logits_2d = apply_bf12_aot_gemv_m1_16(packed, flat, lut_u32=lut_u32)
+
+    if (
+        logits_2d is None
+        and bf12_tc_gemm_min_m() <= m <= max_tc_m
+        and is_bf12_tc_gemm_enabled()
+    ):
+        if target_dtype == torch.float32:
+            buf_f32 = torch.empty((m, n), dtype=torch.float32, device=flat.device)
+            logits_2d = apply_bf12_tc_gemm_m17_128(
+                packed,
+                flat,
+                lut_u32=lut_u32,
+                out_f32=buf_f32,
+                skip_bf16_out=True,
+            )
+        else:
+            logits_2d = apply_bf12_tc_gemm_m17_128(packed, flat, lut_u32=lut_u32)
+
+    if (
+        logits_2d is None
+        and m > max_tc_m
+        and not (flat.is_cuda and torch.cuda.is_current_stream_capturing())
+    ):
+        scratch = _get_unpack_scratch(flat.device, n, k)
+        unpacked = fast_unpack_bf12_csr_weight(packed, out=scratch, lut_u32=lut_u32)
+        if unpacked is not None:
+            if target_dtype == torch.bfloat16:
+                logits_2d = F.linear(flat, unpacked)
+            elif flat.is_cuda:
+                try:
+                    logits_2d = torch.mm(flat, unpacked.t(), out_dtype=torch.float32)
+                except (NotImplementedError, TypeError):
+                    xf = flat.float()
+                    logits_2d = torch.empty(
+                        (m, n), dtype=torch.float32, device=flat.device
+                    )
+                    step = 4096
+                    for r0 in range(0, n, step):
+                        r1 = min(n, r0 + step)
+                        logits_2d[:, r0:r1] = F.linear(xf, unpacked[r0:r1].float())
+            else:
+                logits_2d = F.linear(flat.float(), unpacked.float())
+
+    if logits_2d is None:
+        return None
+    if embedding_bias is not None:
+        logits_2d = logits_2d + embedding_bias.to(target_dtype)
+    return logits_2d if is_2d else logits_2d.reshape(*orig_prefix, n)
 
 
 def fast_unpack_bf12_colskip_weight(
@@ -2115,6 +2251,7 @@ __all__ = [
     "apply_bf12_colskip_w2",
     "apply_bf12_fused_rmsnorm_slice_gemv_m1_16",
     "apply_bf12_linear_if_packed",
+    "apply_bf12_lm_head_logits",
     "apply_bf12_tc_gemm_m17_128",
     "apply_registered_clamped_relu2_w2",
     "apply_registered_fused_latent_moe_up",

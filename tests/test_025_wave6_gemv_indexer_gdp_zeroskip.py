@@ -1662,13 +1662,13 @@ class Wave6Candidate7Tests(unittest.TestCase):
     def test_wave6_standing_invariants_static_zero_spill_audit_and_probe_selftest(
         self,
     ) -> None:
-        # 1. Version `0.2.5` & cluster config standing invariants (`VLLM_HUMMING_BATCH_INVARIANT="1"`, `--limit-mm-per-prompt "{}"`):
-        self.assertEqual(spark_nemochonk.__version__, "0.2.5")
+        # 1. Version `0.2.6` & cluster config standing invariants (`VLLM_HUMMING_BATCH_INVARIANT="1"`, `--limit-mm-per-prompt "{}"`):
+        self.assertEqual(spark_nemochonk.__version__, "0.2.6")
         cluster_doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
-        self.assertEqual(cluster_doc["container"]["image"], "spark-nemochonk:0.2.5")
+        self.assertEqual(cluster_doc["container"]["image"], "spark-nemochonk:0.2.6")
         self.assertEqual(
             cluster_doc["container"]["expected_labels"]["local.spark-nemochonk.spark_nemochonk.version"],
-            "0.2.5",
+            "0.2.6",
         )
         env = cluster_doc["environment"]
         self.assertEqual(env["VLLM_HUMMING_BATCH_INVARIANT"], "1")
@@ -1692,9 +1692,9 @@ class Wave6Candidate7Tests(unittest.TestCase):
             self.assertIn("Christopher Owen", txt, f"Missing Christopher Owen attribution in {rel_path}")
             self.assertIn("christopherowen/spark-ds41f", txt, f"Missing spark-ds41f attribution in {rel_path}")
 
-        # 3. Dockerfile includes `0.2.5`, `probe_sm121_wave1..wave6.py`, `ABI v4` & `ABI v2`:
+        # 3. Dockerfile includes `0.2.6`, `probe_sm121_wave1..wave6.py`, `ABI v4` & `ABI v2`:
         dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
-        self.assertIn("ARG SPARK_NEMOCHONK_VERSION=0.2.5", dockerfile)
+        self.assertIn("ARG SPARK_NEMOCHONK_VERSION=0.2.6", dockerfile)
         self.assertIn("bf12ug.bf12ug_abi_version() == 4", dockerfile)
         self.assertIn("dsa.sm121_dsa_abi_version() == 2", dockerfile)
         self.assertIn("/workspace/probe_sm121_wave5.py", dockerfile)
@@ -1742,7 +1742,7 @@ class Wave6Candidate7Tests(unittest.TestCase):
             self.assertIn("self-test OK", proc.stdout)
             doc = json.loads(json_out.read_text(encoding="utf-8"))
             self.assertTrue(doc["ok"])
-            self.assertEqual(doc["version"], "0.2.5")
+            self.assertEqual(doc["version"], "0.2.6")
             self.assertTrue(doc["bf12_gemv_v4_fused_tile16_zero_ulp"])
             self.assertEqual(doc["bf12_gemv_exp_sector_reduction_pct"], 50.0)
             self.assertEqual(doc["bf12_gemv_dense_weight_bytes_per_elem"], 1.5)

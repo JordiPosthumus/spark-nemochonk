@@ -1,16 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Multi-TP (`TP=1..8`, including `TP=3` `N=2560`) clamped-ReLU2 zero-skipping & shared-row MoE driver.
 
-Hooks `vllm.model_executor.layers.fused_moe.b12x` and `b12x.moe` to execute
-`csrc/zero_skip.cu` (`libzskip.so`) on steps up to `VLLM_NEMOCHONK_ZERO_SKIP_ROWS`
-(default `48`):
-- Shares one `w1` read across rows in the step that routed to the same expert
-  (exact BF16 activations * exact MXFP4 weights accumulated in FP32);
-- Rewrites `w2` in place in column order and skips reading columns whose
-  clamped-ReLU2 activation is exact `0.0` (~77% of real columns, plus 100% of
-  uneven-TP padded columns on TP=3);
-- Rebuilds `b12x` prompt tiles on the fly in one shared 1-layer scratch buffer
-  for large prefill steps (`M > 48`).
+Attribution & Lineage:
+- Uneven-TP water-filling shard placement, pre-trimmed MoE geometry, and zero-fork
+  SM121 Candidate Process modeled on Christopher Owen's design in
+  `christopherowen/spark-ds41f` (Apache-2.0).
+- Hooks `vllm.model_executor.layers.fused_moe.b12x` and `b12x.moe` (`local-inference-lab/b12x`,
+  Luke Alonso, Apache-2.0) to execute `csrc/zero_skip.cu` (`libzskip.so`):
+  * `M <= VLLM_NEMOCHONK_ZERO_SKIP_ROWS` (default `48`): SIMT shared-row `w1` +
+    column-major `w2` zero-skipping (`~77%` zero columns skipped at `M=1`);
+  * `M > 48` (`VLLM_NEMOCHONK_ZERO_SKIP_TC_FC2=1`, default `1`, when all expert
+    UE8M0 scales lie in `2..252`): AoT SM121 `0-ULP` BF16 Tensor-Core grouped-MoE
+    (`zs_moe_tc`, `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`) reading `w1`
+    and column-major `W` + `S` directly once per expert tile with 32-col / 16-col
+    zero-group skipping — eliminating `63.0 GiB/chunk` (`TP=1`) / `34.56 GiB/chunk`
+    (`TP=3`) `zs_tile` re-tiling and freeing `+0.94..1.69 GiB/rank` of `tile_arena` UMA,
+    with automatic `zs_tile` fallback if any scale `< 2` (or `> 252`) or
+    `VLLM_NEMOCHONK_ZERO_SKIP_TC_FC2=0`.
 """
 
 from __future__ import annotations
@@ -50,6 +56,10 @@ def zero_skip_max_rows() -> int:
 def zero_skip_active_tile_max_rows() -> int:
     raw = os.environ.get("VLLM_NEMOCHONK_ZERO_SKIP_ACTIVE_TILE_MAX_ROWS", "256")
     return max(0, int(raw))
+
+
+def is_zero_skip_tc_fc2_enabled() -> bool:
+    return os.environ.get("VLLM_NEMOCHONK_ZERO_SKIP_TC_FC2", "1") == "1"
 
 
 def zero_skip_lib_path() -> str:
@@ -121,15 +131,41 @@ def maybe_install_multi_tp_zero_skip() -> bool:
         lib.zs_fc2_preact.restype, lib.zs_fc2_preact.argtypes = num, [
             ptr, ptr, ptr, ptr, ptr, ptr, ptr, num, num, num, num, ctypes.c_float, ptr,
         ]
+    has_tc_moe = (
+        abi >= 3
+        and hasattr(lib, "zs_tc_meta_inter_bytes")
+        and hasattr(lib, "zs_tc_route_out_bytes")
+        and hasattr(lib, "zs_moe_tc")
+    )
+    if has_tc_moe:
+        lib.zs_tc_meta_inter_bytes.restype, lib.zs_tc_meta_inter_bytes.argtypes = (
+            ctypes.c_size_t,
+            [num, num],
+        )
+        lib.zs_tc_route_out_bytes.restype, lib.zs_tc_route_out_bytes.argtypes = (
+            ctypes.c_size_t,
+            [num],
+        )
+        lib.zs_moe_tc.restype, lib.zs_moe_tc.argtypes = num, [
+            ptr, num, ptr, ptr, ptr, ptr, ptr, ptr,
+            ptr, ptr, ptr,
+            num, num, num, num, num,
+            ctypes.c_float, num, num, ptr,
+        ]
 
-    scales: dict[int, tuple[torch.Tensor, int, int]] = {}  # w2 ptr -> (col-scales, n_inter, n_valid)
+    # w2 ptr -> (col-scales, n_inter, n_valid, tc_scale_ok)
+    scales: dict[int, tuple[torch.Tensor, int, int, bool]] = {}
+    converted: dict[int, bool] = {}
     twins: dict[int, Any] = {}
     prepared_by_key: dict[int, Any] = {}
     tiles_by_n: dict[int, torch.Tensor] = {}
     tile_arena: list[torch.Tensor] = []
+    tc_ws: list[torch.Tensor] = []
     sums: list[torch.Tensor] = []
     slots: list[torch.Tensor] = []
     calls = [0]
+    tc_calls = [0]
+    dynamic_hooked = [False]
 
     def need(ok: bool, what: str) -> None:
         if not ok:
@@ -162,10 +198,52 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                     object.__setattr__(obj, name, val)
         return obj
 
+    def ensure_scratch_tile(experts: int, n: int, device: torch.device) -> torch.Tensor:
+        size = int(lib.zs_bytes(experts, 0, n))
+        if not tile_arena or int(tile_arena[0].numel()) < size:
+            new_arena = torch.empty(size, dtype=torch.uint8, device=device)
+            tile_arena[:] = [new_arena]
+            for prev_n in list(tiles_by_n):
+                prev_sz = int(lib.zs_bytes(experts, 0, prev_n))
+                tiles_by_n[prev_n] = new_arena[:prev_sz]
+            for prev_k, prev_prep in list(prepared_by_key.items()):
+                if prev_k in twins and twins[prev_k] is not None:
+                    _, prev_n, _, _ = scales[prev_k]
+                    if prev_n in tiles_by_n:
+                        twins[prev_k] = twin(prev_prep, prev_k, tiles_by_n[prev_n])
+        scratch_tile = tiles_by_n.get(n)
+        if scratch_tile is None:
+            scratch_tile = tile_arena[0][:size]
+            tiles_by_n[n] = scratch_tile
+        return scratch_tile
+
+    def ensure_tile_twin(key: int) -> Any:
+        existing = twins.get(key)
+        if existing is not None:
+            return existing
+        prep = prepared_by_key.get(key)
+        if prep is None:
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "spark_nemochonk zero-skip: tile_arena fallback cannot allocate during CUDA capture"
+            )
+        _, n_inter, _, _ = scales[key]
+        scratch_tile = ensure_scratch_tile(
+            int(prep.num_experts), n_inter, prep.w2_fp4.device
+        )
+        t_obj = twin(prep, key, scratch_tile)
+        need(
+            t_obj.w2_fp4.data_ptr() == scratch_tile.data_ptr(),
+            "prompt twin does not bind scratch tiles",
+        )
+        twins[key] = t_obj
+        return t_obj
+
     def convert(prepared: Any) -> int:
         w2 = prepared.w2_fp4
         key = int(w2.data_ptr())
-        if key in twins:
+        if key in converted:
             return key
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("spark_nemochonk zero-skip: experts must be converted before CUDA capture")
@@ -176,6 +254,7 @@ def maybe_install_multi_tp_zero_skip() -> bool:
         size = int(lib.zs_bytes(experts, 0, n)) if lib.zs_supported_n(n) else 0
         if k != 1536 or size == 0 or w2.numel() * w2.element_size() != size:
             logger.info("zero-skip: left untouched for shape %d x %d x %d", experts, k, n)
+            converted[key] = False
             twins[key] = None
             return key
         with torch.inference_mode():
@@ -185,34 +264,33 @@ def maybe_install_multi_tp_zero_skip() -> bool:
             )
             sfb = prepared.w2_blockscale.view(torch.uint8)
             sf1 = prepared.w1_blockscale.view(torch.uint8)
+            min_sf = min(int(sfb.min()), int(sf1.min()))
+            max_sf = max(int(sfb.max()), int(sf1.max()))
             need(
-                min(int(sfb.min()), int(sf1.min())) > 0
-                and max(int(sfb.max()), int(sf1.max())) < 255,
+                min_sf > 0 and max_sf < 255,
                 "UE8M0 scale is 0 or 255 (padded scales must use 0x7F unit scale)",
+            )
+            # Every FP4 E2M1 value {0, +-0.5, +-1, +-1.5, +-2, +-3, +-4, +-6} * 2^(s - 127)
+            # is strictly normal & 0-ULP exact in BF16 for all UE8M0 scales s in [2, 252].
+            tc_scale_ok = bool(2 <= min_sf and max_sf <= 252)
+            skip_tile_arena = bool(
+                dynamic_hooked[0] and is_zero_skip_tc_fc2_enabled() and tc_scale_ok
             )
             if not sums:
                 sum_elems = int(lib.zs_sum_floats(max_slots)) if has_v3_fastpath else (rows * k)
                 sums.append(torch.zeros(sum_elems, dtype=torch.float32, device=w2.device))
                 slots.append(torch.empty(lib.zs_slot_bytes(max_slots), dtype=torch.uint8, device=w2.device))
-            if not tile_arena or int(tile_arena[0].numel()) < size:
-                new_arena = torch.empty(size, dtype=torch.uint8, device=w2.device)
-                tile_arena[:] = [new_arena]
-                for prev_n in list(tiles_by_n):
-                    prev_sz = int(lib.zs_bytes(experts, 0, prev_n))
-                    tiles_by_n[prev_n] = new_arena[:prev_sz]
-                for prev_k, prev_prep in list(prepared_by_key.items()):
-                    _, prev_n, _ = scales[prev_k]
-                    twins[prev_k] = twin(prev_prep, prev_k, tiles_by_n[prev_n])
-            scratch_tile = tiles_by_n.get(n)
-            if scratch_tile is None:
-                scratch_tile = tile_arena[0][:size]
-                tiles_by_n[n] = scratch_tile
+            work_tile = (
+                torch.empty(size, dtype=torch.uint8, device=w2.device)
+                if skip_tile_arena
+                else ensure_scratch_tile(experts, n, w2.device)
+            )
             own = torch.empty(lib.zs_bytes(experts, 1, n), dtype=torch.uint8, device=w2.device)
             flat = w2.view(torch.uint8).reshape(-1)
             err = lib.zs_build(
                 key,
                 prepared.w2_blockscale.data_ptr(),
-                scratch_tile.data_ptr(),
+                work_tile.data_ptr(),
                 own.data_ptr(),
                 experts,
                 n,
@@ -220,34 +298,48 @@ def maybe_install_multi_tp_zero_skip() -> bool:
             )
             need(err == 0, f"zs_build failed: {err}")
             # Auto-detect active (non-zero-padded) 256-column blocks for this rank's water-filling shard:
-            blk_nz = scratch_tile.view(experts, n // 256, 256 * 768).any(dim=(0, 2))
+            blk_nz = work_tile.view(experts, n // 256, 256 * 768).any(dim=(0, 2))
             nz_idx = torch.nonzero(blk_nz, as_tuple=False)
             n_valid = int((int(nz_idx[-1].item()) + 1) * 256) if nz_idx.numel() > 0 else 0
             before = flat[::4097].clone()
-            flat.copy_(scratch_tile)
-            err = lib.zs_tile(key, scratch_tile.data_ptr(), experts, n, stream())
+            flat.copy_(work_tile)
+            err = lib.zs_tile(key, work_tile.data_ptr(), experts, n, stream())
             need(err == 0, f"zs_tile verification failed: {err}")
             need(
-                torch.equal(scratch_tile[::4097], before),
+                torch.equal(work_tile[::4097], before),
                 "rebuilt b12x tiles differ from original",
             )
-        scales[key] = (own, n, n_valid)
+        scales[key] = (own, n, n_valid, tc_scale_ok)
         prepared_by_key[key] = prepared
-        twins[key] = twin(prepared, key, scratch_tile)
-        need(
-            twins[key].w2_fp4.data_ptr() == scratch_tile.data_ptr(),
-            "prompt twin does not bind scratch tiles",
-        )
+        converted[key] = True
+        if skip_tile_arena:
+            del work_tile
+            twins[key] = None
+        else:
+            twins[key] = twin(prepared, key, work_tile)
+            need(
+                twins[key].w2_fp4.data_ptr() == work_tile.data_ptr(),
+                "prompt twin does not bind scratch tiles",
+            )
         return key
 
     orig_run_plan = getattr(vllm_b12x, "_run_b12x_moe_plan")
 
     def run_plan(*, hidden_states: torch.Tensor, prepared: Any, **kw: Any) -> Any:
         key = convert(prepared)
+        if not converted.get(key, False):
+            return orig_run_plan(hidden_states=hidden_states, prepared=prepared, **kw)
         m_rows = int(hidden_states.shape[0])
         small = m_rows <= rows
-        if twins[key] is not None and not small:
-            _, n_inter, _ = scales[key]
+        _, n_inter, _, tc_scale_ok = scales[key]
+        use_tc = (
+            not small
+            and dynamic_hooked[0]
+            and is_zero_skip_tc_fc2_enabled()
+            and tc_scale_ok
+        )
+        if not small and not use_tc:
+            twin_prep = ensure_tile_twin(key)
             scratch_tile = tiles_by_n[n_inter]
             num_e = int(prepared.num_experts)
             topk_ids = kw.get("topk_ids")
@@ -284,13 +376,25 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                     key, scratch_tile.data_ptr(), num_e, n_inter, stream()
                 )
                 need(err == 0, f"zs_tile failed: {err}")
-            prepared = twins[key]
+            prepared = twin_prep
         before = calls[0]
+        before_tc = tc_calls[0]
         res = orig_run_plan(hidden_states=hidden_states, prepared=prepared, **kw)
-        need(
-            twins[key] is None or (calls[0] != before) == small,
-            "b12x dispatch disagreed with zero-skip row threshold",
-        )
+        if small:
+            need(
+                calls[0] != before,
+                "b12x dispatch disagreed with zero-skip row threshold",
+            )
+        elif use_tc:
+            need(
+                calls[0] == before and tc_calls[0] != before_tc,
+                "b12x dynamic dispatch missed zero-skip TC MoE hook",
+            )
+        else:
+            need(
+                calls[0] == before,
+                "b12x dispatch disagreed with zero-skip row threshold",
+            )
         return res
 
     setattr(vllm_b12x, "_run_b12x_moe_plan", run_plan)
@@ -300,11 +404,13 @@ def maybe_install_multi_tp_zero_skip() -> bool:
         if getattr(self, "_prepared_experts", None) is not None:
             old_ptr = int(self._prepared_experts.w2_fp4.data_ptr())
             scales.pop(old_ptr, None)
+            converted.pop(old_ptr, None)
             twins.pop(old_ptr, None)
             prepared_by_key.pop(old_ptr, None)
         orig_load(self, layer)
         new_ptr = int(self._prepared().w2_fp4.data_ptr())
         scales.pop(new_ptr, None)
+        converted.pop(new_ptr, None)
         twins.pop(new_ptr, None)
         prepared_by_key.pop(new_ptr, None)
 
@@ -320,7 +426,7 @@ def maybe_install_multi_tp_zero_skip() -> bool:
                     "scratch tiles entered small-step decode path",
                 )
                 return original(**kw)
-            own, n_inter, n_valid = entry
+            own, n_inter, n_valid, _ = entry
             m, k, n, topk, experts = (
                 int(kw[x]) for x in ("m", "k", "n", "num_topk", "weight_E")
             )
@@ -463,6 +569,180 @@ def maybe_install_multi_tp_zero_skip() -> bool:
 
         return launch
 
+    def ensure_tc_workspace(need_bytes: int, device: torch.device) -> torch.Tensor:
+        if not tc_ws or int(tc_ws[0].numel()) < need_bytes or tc_ws[0].device != device:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "spark_nemochonk zero-skip: TC workspace must be sized before CUDA capture"
+                )
+            tc_ws[:] = [torch.empty(need_bytes, dtype=torch.uint8, device=device)]
+        return tc_ws[0]
+
+    def wrap_dynamic(original: Any) -> Any:
+        def launch_dynamic(**kw: Any) -> Any:
+            w4a8_repacked = bool(kw.get("w4a8_repacked", True))
+            down_t = (
+                kw.get("down_rp")
+                if (w4a8_repacked and "down_rp" in kw)
+                else kw.get("down_fp4")
+            )
+            if not isinstance(down_t, torch.Tensor):
+                return original(**kw)
+            key = int(down_t.data_ptr())
+            entry = scales.get(key)
+            if entry is None:
+                return original(**kw)
+
+            own, n_inter, n_valid, tc_scale_ok = entry
+            m = int(kw["m"])
+            k = int(kw["k"])
+            n = int(kw["n"])
+            topk = int(kw["num_topk"])
+            experts = int(kw["E"])
+            routed_rows = int(kw.get("routed_rows", m * topk))
+            w_pack = str(kw.get("w4a8_weight_pack", "standard")).lower()
+            q_mode = str(kw.get("quant_mode", "w4a8_mx")).lower()
+            supported = (
+                tc_scale_ok
+                and is_zero_skip_tc_fc2_enabled()
+                and kw.get("activation") == "clamped_relu2"
+                and q_mode == "w4a8_mx"
+                and w_pack == "standard"
+                and not bool(kw.get("raw_routes", False))
+                and int(kw.get("split_phase_launch", 0)) == 0
+                and not bool(kw.get("prequantized_input", False))
+                and not bool(kw.get("csf_inline_scales", False))
+                and not bool(kw.get("csf_inline_phase2", False))
+                and not bool(kw.get("skip_zero_scatter", False))
+                and not bool(kw.get("trellis_exact_hadamard", False))
+                and kw.get("relu2_clamp_scale") is not None
+                and k == 1536
+                and n == n_inter
+                and routed_rows == m * topk
+                and 0 <= experts <= 512
+            )
+            if not supported:
+                ensure_tile_twin(key)
+                scratch_tile = tiles_by_n[n_inter]
+                err = lib.zs_tile(
+                    key, scratch_tile.data_ptr(), experts, n_inter, stream()
+                )
+                need(err == 0, f"zs_tile dynamic fallback failed: {err}")
+                patched_kw = dict(kw)
+                if "down_rp" in patched_kw and isinstance(patched_kw["down_rp"], torch.Tensor):
+                    drp = patched_kw["down_rp"]
+                    patched_kw["down_rp"] = scratch_tile.view(drp.dtype).reshape(drp.shape)
+                if "down_fp4" in patched_kw and isinstance(patched_kw["down_fp4"], torch.Tensor):
+                    dfp = patched_kw["down_fp4"]
+                    if int(dfp.data_ptr()) == key:
+                        patched_kw["down_fp4"] = scratch_tile.view(dfp.dtype).reshape(dfp.shape)
+                tc_calls[0] += 1
+                return original(**patched_kw)
+
+            if m == 0 or routed_rows == 0:
+                tc_calls[0] += 1
+                return None
+
+            a = kw["a"]
+            flat_ids = kw["flat_ids"]
+            flat_weights = kw["flat_weights"]
+            scatter_output = kw["scatter_output"]
+            w1_t = (
+                kw["w13_rp"]
+                if (w4a8_repacked and "w13_rp" in kw)
+                else kw["w13_fp4"]
+            )
+            sf1_t = (
+                kw["w13_sfb_rp"]
+                if (w4a8_repacked and "w13_sfb_rp" in kw)
+                else kw["w13_sf"]
+            )
+            det_out = bool(kw.get("deterministic_output", False))
+            write_per_route = 1 if det_out else 0
+            expected_out_rows = routed_rows if det_out else m
+            need(
+                a.dtype == torch.bfloat16
+                and a.is_contiguous()
+                and a.numel() >= m * k,
+                "dynamic TC MoE input `a` must be contiguous BF16",
+            )
+            need(
+                scatter_output.dtype == torch.bfloat16
+                and scatter_output.is_contiguous()
+                and scatter_output.numel() >= expected_out_rows * k,
+                "dynamic TC MoE `scatter_output` must be contiguous BF16",
+            )
+            need(
+                flat_ids.dtype in (torch.int32, torch.int64)
+                and flat_ids.is_contiguous()
+                and flat_ids.numel() >= routed_rows,
+                "dynamic TC MoE `flat_ids` must be contiguous int32/int64",
+            )
+            need(
+                flat_weights.dtype == torch.float32
+                and flat_weights.is_contiguous()
+                and flat_weights.numel() >= routed_rows,
+                "dynamic TC MoE `flat_weights` must be contiguous FP32",
+            )
+
+            need_meta = int(lib.zs_tc_meta_inter_bytes(routed_rows, n))
+            need_route = 0 if det_out else int(lib.zs_tc_route_out_bytes(routed_rows))
+            mat_inter = kw.get("materialized_intermediate")
+            mat_u8 = (
+                mat_inter.view(torch.uint8).reshape(-1)
+                if (
+                    isinstance(mat_inter, torch.Tensor)
+                    and mat_inter.is_contiguous()
+                    and mat_inter.device == a.device
+                    and int(mat_inter.data_ptr()) % 256 == 0
+                )
+                else None
+            )
+            mat_bytes = (int(mat_u8.numel()) // 256) * 256 if mat_u8 is not None else 0
+
+            if mat_u8 is not None and mat_bytes >= need_meta + need_route:
+                meta_ptr = int(mat_u8.data_ptr())
+                route_ptr = (meta_ptr + need_meta) if need_route > 0 else 0
+            elif mat_u8 is not None and need_route > 0 and mat_bytes >= need_route:
+                ws_buf = ensure_tc_workspace(need_meta, a.device)
+                meta_ptr = int(ws_buf.data_ptr())
+                route_ptr = int(mat_u8.data_ptr())
+            else:
+                ws_buf = ensure_tc_workspace(need_meta + need_route, a.device)
+                meta_ptr = int(ws_buf.data_ptr())
+                route_ptr = (meta_ptr + need_meta) if need_route > 0 else 0
+
+            wide = int(flat_ids.dtype != torch.int32)
+            clamp_s = float(kw["relu2_clamp_scale"])
+            bm_pref = int(os.environ.get("VLLM_NEMOCHONK_ZERO_SKIP_TC_BM", "0"))
+            err = lib.zs_moe_tc(
+                flat_ids.data_ptr(),
+                wide,
+                a.data_ptr(),
+                w1_t.data_ptr(),
+                sf1_t.data_ptr(),
+                key,
+                own.data_ptr(),
+                flat_weights.data_ptr(),
+                meta_ptr,
+                route_ptr,
+                scatter_output.data_ptr(),
+                routed_rows,
+                topk,
+                experts,
+                n,
+                n_valid,
+                clamp_s,
+                write_per_route,
+                bm_pref,
+                stream(),
+            )
+            need(err == 0, f"zs_moe_tc failed: {err}")
+            tc_calls[0] += 1
+            return None
+
+        return launch_dynamic
+
     orig_limit = td.tiny_decode_max_tokens
     orig_clamped_default = getattr(
         moe_tuning, "_sm121_clamped_relu2_default_config", None
@@ -483,33 +763,53 @@ def maybe_install_multi_tp_zero_skip() -> bool:
         return orig_clamped_default(query, config, device)  # type: ignore[misc]
 
     done = 0
+    seen_tiny: set[int] = set()
+    seen_dyn: set[int] = set()
+    seen_td: set[int] = set()
+    seen_tune: set[int] = set()
     for mod_name, module in list(sys.modules.items()):
-        if mod_name.endswith("moe._shared.kernels.tiny_decode"):
+        if module is None:
+            continue
+        mid = id(module)
+        if mod_name.endswith("moe._shared.kernels.tiny_decode") and mid not in seen_td:
+            seen_td.add(mid)
             module.tiny_decode_max_tokens = raised_limit
         if (
             orig_clamped_default is not None
             and mod_name.endswith("moe.fused_moe._tuning")
             and hasattr(module, "_sm121_clamped_relu2_default_config")
+            and mid not in seen_tune
         ):
+            seen_tune.add(mid)
             module._sm121_clamped_relu2_default_config = keep_zero_skip_micro
-        if mod_name.endswith("moe.fused_moe._impl") and hasattr(
-            module, "_launch_tiny_decode_flat"
-        ):
-            module._launch_tiny_decode_flat = wrap(module._launch_tiny_decode_flat)
-            module._MICRO_MAX_TOKENS = rows
-            done += 1
+        if mod_name.endswith("moe.fused_moe._impl"):
+            if hasattr(module, "_launch_tiny_decode_flat") and mid not in seen_tiny:
+                seen_tiny.add(mid)
+                module._launch_tiny_decode_flat = wrap(module._launch_tiny_decode_flat)
+                module._MICRO_MAX_TOKENS = rows
+                done += 1
+            if (
+                has_tc_moe
+                and hasattr(module, "_launch_dynamic_flat")
+                and mid not in seen_dyn
+            ):
+                seen_dyn.add(mid)
+                module._launch_dynamic_flat = wrap_dynamic(module._launch_dynamic_flat)
+                dynamic_hooked[0] = True
 
     _INSTALLED = True
     logger.info(
-        "Spark NemoChonk multi-TP zero-skip installed in %d b12x module(s) (up to %d rows).",
+        "Spark NemoChonk multi-TP zero-skip installed in %d b12x module(s) (up to %d rows, tc_fc2=%s).",
         done,
         rows,
+        dynamic_hooked[0] and is_zero_skip_tc_fc2_enabled(),
     )
     return True
 
 
 __all__ = [
     "SUPPORTED_INTERMEDIATE_SHARDS",
+    "is_zero_skip_tc_fc2_enabled",
     "maybe_install_multi_tp_zero_skip",
     "zero_skip_active_tile_max_rows",
     "zero_skip_lib_path",

@@ -102,6 +102,10 @@ def is_cert2_coupled_gumbel_enabled() -> bool:
     return os.environ.get("VLLM_NEMOCHONK_CERT2_COUPLED_GUMBEL", "1") == "1"
 
 
+def is_cert2_sparse_reset_enabled() -> bool:
+    return os.environ.get("VLLM_NEMOCHONK_CERT2_SPARSE_RESET", "1") == "1"
+
+
 def cert2_allgather_max_bytes() -> int:
     return int(os.environ.get("SPARKNET_ROCE_ALLGATHER_MAX_BYTES", str(2 << 20)))
 
@@ -194,6 +198,10 @@ def load_cert2_lib() -> ctypes.CDLL | None:
             ]
             lib.cert2_compact_and_eval_bf12_ex.restype = ci
 
+        if hasattr(lib, "cert2_reset_survivors"):
+            lib.cert2_reset_survivors.argtypes = [vp, vp, ci, ci, ci, ci, vp]
+            lib.cert2_reset_survivors.restype = ci
+
         _CERT2_LIB = lib
         return lib
     except OSError as exc:
@@ -234,6 +242,20 @@ class Cert2PackedHead:
     greedy_idx_gpu: Any = None
     greedy_temp_gpu: Any = None
     greedy_minp_gpu: Any = None
+    # Double-buffered persistent `[max_m, org_vocab_size]` FP32 `-inf` logits pool
+    # (`-235 MB/step` DRAM RW at `c=16` via `cert2_reset_survivors` `<= 12 KiB` reset):
+    logits_pool_m_cap: int = 0
+    logits_pool_vocab_size: int = 0
+    logits_slots: Any = None
+    logits_slot_cursor: int = 0
+    logits_slot_dirty: Any = None
+    logits_slot_prev_pkt: Any = None
+    logits_slot_prev_tp: Any = None
+    logits_slot_prev_m: Any = None
+    logits_slot_prev_scap: Any = None
+    logits_slot_tp1_pkt: Any = None
+    logits_slot_stream_id: Any = None
+    logits_slot_event: Any = None
 
     def ensure_workspace(self, m: int, s_cap: int, device: Any) -> None:
         need_m = max(int(m), self.ws_m_cap)
@@ -278,6 +300,205 @@ class Cert2PackedHead:
         self.greedy_minp_gpu = torch.zeros((1,), dtype=torch.float32, device=device)
         self.ws_m_cap = cap
         self.ws_s_cap = need_s
+
+    def ensure_persistent_logits_pool(
+        self,
+        m: int,
+        org_vocab_size: int,
+        s_cap: int,
+        device: Any,
+        *,
+        need_tp1_pkt_swap: bool = False,
+    ) -> None:
+        need_cap = max(int(m), self.logits_pool_m_cap, 64 if int(m) > 16 else 16)
+        if (
+            self.logits_slots is None
+            or self.logits_pool_m_cap < int(m)
+            or self.logits_pool_vocab_size != int(org_vocab_size)
+            or self.logits_slots[0].device != device
+        ):
+            self.logits_slots = [
+                torch.full(
+                    (need_cap, int(org_vocab_size)),
+                    -float("inf"),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+                torch.full(
+                    (need_cap, int(org_vocab_size)),
+                    -float("inf"),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+            ]
+            self.logits_pool_m_cap = need_cap
+            self.logits_pool_vocab_size = int(org_vocab_size)
+            self.logits_slot_cursor = 0
+            self.logits_slot_dirty = [False, False]
+            self.logits_slot_prev_pkt = [None, None]
+            self.logits_slot_prev_tp = [0, 0]
+            self.logits_slot_prev_m = [0, 0]
+            self.logits_slot_prev_scap = [0, 0]
+            self.logits_slot_stream_id = [None, None]
+            self.logits_slot_event = [
+                torch.cuda.Event(enable_timing=False)
+                if getattr(device, "type", "") == "cuda"
+                else None,
+                torch.cuda.Event(enable_timing=False)
+                if getattr(device, "type", "") == "cuda"
+                else None,
+            ]
+        if need_tp1_pkt_swap:
+            max_m = max(need_cap, self.ws_m_cap)
+            max_s = max(int(s_cap), self.ws_s_cap)
+            pkt_words = 1 + max_m + max_m * max_s
+            if (
+                self.logits_slot_tp1_pkt is None
+                or self.logits_slot_tp1_pkt[0].device != device
+                or int(self.logits_slot_tp1_pkt[0].numel()) < pkt_words
+            ):
+                self.logits_slot_tp1_pkt = [
+                    torch.empty((1, pkt_words), dtype=torch.int64, device=device),
+                    torch.empty((1, pkt_words), dtype=torch.int64, device=device),
+                ]
+
+    def scatter_survivors_persistent(
+        self,
+        *,
+        lib: Any,
+        gathered_pkt: Any,
+        tp_size: int,
+        m: int,
+        org_vocab_size: int,
+        s_cap: int,
+        is_draft: bool,
+        device: Any,
+        stream_ptr: int = 0,
+        swap_tp1_packet_buf: bool = False,
+    ) -> Any | None:
+        """Reset previous slot survivors (`<= 12 KiB`) and scatter current `gathered_pkt` (`0-ULP`)."""
+        do_tp1_swap = bool(
+            swap_tp1_packet_buf and int(tp_size) == 1 and self.packet_buf is not None
+        )
+        self.ensure_persistent_logits_pool(
+            m,
+            org_vocab_size,
+            s_cap,
+            device,
+            need_tp1_pkt_swap=do_tp1_swap,
+        )
+        slot = int(self.logits_slot_cursor)
+        self.logits_slot_cursor = 1 - slot
+        slot_buf = self.logits_slots[slot]
+
+        cur_stream = (
+            torch.cuda.current_stream(device)
+            if getattr(device, "type", "") == "cuda"
+            else None
+        )
+        cur_stream_id = int(cur_stream.cuda_stream) if cur_stream is not None else 0
+        st = ctypes.c_void_p(int(stream_ptr) if int(stream_ptr) != 0 else cur_stream_id)
+
+        prev_stream_id = self.logits_slot_stream_id[slot]
+        prev_ev = self.logits_slot_event[slot]
+        if (
+            cur_stream is not None
+            and prev_ev is not None
+            and prev_stream_id is not None
+            and prev_stream_id != cur_stream_id
+        ):
+            cur_stream.wait_event(prev_ev)
+
+        if self.logits_slot_dirty[slot]:
+            prev_pkt = self.logits_slot_prev_pkt[slot]
+            err = int(
+                lib.cert2_reset_survivors(
+                    ctypes.c_void_p(prev_pkt.data_ptr()),
+                    ctypes.c_void_p(slot_buf.data_ptr()),
+                    int(self.logits_slot_prev_tp[slot]),
+                    int(self.logits_slot_prev_m[slot]),
+                    int(org_vocab_size),
+                    int(self.logits_slot_prev_scap[slot]),
+                    st,
+                )
+            )
+            if err != 0:
+                raise RuntimeError(
+                    f"cert2_reset_survivors failed with CUDA error {err}"
+                )
+            self.logits_slot_dirty[slot] = False
+            self.logits_slot_prev_pkt[slot] = None
+
+        gathered_c = gathered_pkt.contiguous()
+        logits_view = slot_buf[: int(m)]
+
+        if is_draft:
+            err = int(
+                lib.cert2_scatter_survivors(
+                    ctypes.c_void_p(gathered_c.data_ptr()),
+                    ctypes.c_void_p(logits_view.data_ptr()),
+                    int(tp_size),
+                    int(m),
+                    int(org_vocab_size),
+                    int(s_cap),
+                    st,
+                )
+            )
+            if err != 0:
+                raise RuntimeError(
+                    f"cert2_scatter_survivors failed with CUDA error {err}"
+                )
+        else:
+            if self.overflow_gpu is None or self.overflow_gpu.device != device:
+                self.overflow_gpu = torch.zeros((1,), dtype=torch.int32, device=device)
+            err = int(
+                lib.cert2_scatter_survivors_checked(
+                    ctypes.c_void_p(gathered_c.data_ptr()),
+                    ctypes.c_void_p(logits_view.data_ptr()),
+                    ctypes.c_void_p(self.overflow_gpu.data_ptr()),
+                    int(tp_size),
+                    int(m),
+                    int(org_vocab_size),
+                    int(s_cap),
+                    st,
+                )
+            )
+            if err != 0:
+                raise RuntimeError(
+                    f"cert2_scatter_survivors_checked failed with CUDA error {err}"
+                )
+            if cur_stream is not None and self.overflow_event is not None:
+                self.overflow_cpu.copy_(self.overflow_gpu, non_blocking=True)
+                self.overflow_event.record(cur_stream)
+                self.overflow_event.synchronize()
+                ovf = int(self.overflow_cpu[0])
+            else:
+                ovf = int(self.overflow_gpu[0])
+            if ovf != 0:
+                # Every CTA exited before writing any float (`slot_buf` remains 100% `-inf`).
+                return None
+
+        if do_tp1_swap:
+            kept_pkt = gathered_c
+            spare = self.logits_slot_tp1_pkt[slot]
+            self.logits_slot_tp1_pkt[slot] = self.packet_buf
+            self.packet_buf = spare
+        elif int(tp_size) == 1 and self.packet_buf is not None and (
+            int(gathered_c.data_ptr()) == int(self.packet_buf.data_ptr())
+        ):
+            kept_pkt = gathered_c.clone()
+        else:
+            kept_pkt = gathered_c
+
+        self.logits_slot_dirty[slot] = True
+        self.logits_slot_prev_pkt[slot] = kept_pkt
+        self.logits_slot_prev_tp[slot] = int(tp_size)
+        self.logits_slot_prev_m[slot] = int(m)
+        self.logits_slot_prev_scap[slot] = int(s_cap)
+        if cur_stream is not None and prev_ev is not None:
+            prev_ev.record(cur_stream)
+            self.logits_slot_stream_id[slot] = cur_stream_id
+        return logits_view
 
 
 def pack_cert2_head_cuda(weight_bf16: Any) -> Cert2PackedHead | None:
@@ -579,48 +800,64 @@ def try_cert2_screened_get_logits(
         if tp_size > 1
         else local_pkt
     )
-    logits_out = torch.full(
-        (m, org_vocab_size),
-        -float("inf"),
-        dtype=torch.float32,
-        device=dev,
-    )
-    if ctx.is_draft:
-        err = lib.cert2_scatter_survivors(
-            ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
-            ctypes.c_void_p(logits_out.data_ptr()),
-            tp_size,
-            m,
-            org_vocab_size,
-            s_cap,
-            st,
+    if is_cert2_sparse_reset_enabled() and hasattr(lib, "cert2_reset_survivors"):
+        logits_out = cert2_w.scatter_survivors_persistent(
+            lib=lib,
+            gathered_pkt=gathered_pkt,
+            tp_size=tp_size,
+            m=m,
+            org_vocab_size=org_vocab_size,
+            s_cap=s_cap,
+            is_draft=bool(ctx.is_draft),
+            device=dev,
+            stream_ptr=int(st.value or 0),
+            swap_tp1_packet_buf=(tp_size == 1),
         )
-        if err != 0:
-            raise RuntimeError(
-                f"cert2_scatter_survivors failed with CUDA error {err}"
-            )
-    else:
-        err = lib.cert2_scatter_survivors_checked(
-            ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
-            ctypes.c_void_p(logits_out.data_ptr()),
-            ctypes.c_void_p(cert2_w.overflow_gpu.data_ptr()),
-            tp_size,
-            m,
-            org_vocab_size,
-            s_cap,
-            st,
-        )
-        if err != 0:
-            raise RuntimeError(
-                f"cert2_scatter_survivors_checked failed with CUDA error {err}"
-            )
-        cur_stream = torch.cuda.current_stream(dev)
-        cert2_w.overflow_cpu.copy_(cert2_w.overflow_gpu, non_blocking=True)
-        cert2_w.overflow_event.record(cur_stream)
-        cert2_w.overflow_event.synchronize()
-        if int(cert2_w.overflow_cpu[0]) != 0:
-            # Rank-symmetric overflow (> s_cap survivors on at least one shard): fall back cleanly.
+        if logits_out is None:
             return None
+    else:
+        logits_out = torch.full(
+            (m, org_vocab_size),
+            -float("inf"),
+            dtype=torch.float32,
+            device=dev,
+        )
+        if ctx.is_draft:
+            err = lib.cert2_scatter_survivors(
+                ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
+                ctypes.c_void_p(logits_out.data_ptr()),
+                tp_size,
+                m,
+                org_vocab_size,
+                s_cap,
+                st,
+            )
+            if err != 0:
+                raise RuntimeError(
+                    f"cert2_scatter_survivors failed with CUDA error {err}"
+                )
+        else:
+            err = lib.cert2_scatter_survivors_checked(
+                ctypes.c_void_p(gathered_pkt.contiguous().data_ptr()),
+                ctypes.c_void_p(logits_out.data_ptr()),
+                ctypes.c_void_p(cert2_w.overflow_gpu.data_ptr()),
+                tp_size,
+                m,
+                org_vocab_size,
+                s_cap,
+                st,
+            )
+            if err != 0:
+                raise RuntimeError(
+                    f"cert2_scatter_survivors_checked failed with CUDA error {err}"
+                )
+            cur_stream = torch.cuda.current_stream(dev)
+            cert2_w.overflow_cpu.copy_(cert2_w.overflow_gpu, non_blocking=True)
+            cert2_w.overflow_event.record(cur_stream)
+            cert2_w.overflow_event.synchronize()
+            if int(cert2_w.overflow_cpu[0]) != 0:
+                # Rank-symmetric overflow (> s_cap survivors on at least one shard): fall back cleanly.
+                return None
 
     out = logits_out.reshape(*hidden_states.shape[:-1], org_vocab_size)
     return out.to(out_dtype) if out_dtype != torch.float32 else out

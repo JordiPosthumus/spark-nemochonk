@@ -510,7 +510,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.2.5",
+        "version": "0.2.6",
         "ok": True,
         "wave3_self_test": wave3_self["ok"],
         "bf12_gemv_m1_16_abi3_host_zero_ulp": True,
@@ -580,7 +580,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave4] offline 0.2.5 self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave4] offline 0.2.6 self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(8 .so parser, BF12 AoT GEMV ABI v3+ M=1..16 0-ULP, L2 prefetch routing, GDP L2 PTX)"
         )
         return 0
@@ -641,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "mode": "sm121_silicon_probe_wave4",
-        "version": "0.2.5",
+        "version": "0.2.6",
         "ok": True,
         "device_name": dev_name,
         "compute_capability": list(cap),
@@ -670,7 +670,7 @@ def main(argv: list[str] | None = None) -> int:
     gemv_m3 = bf12_gemv_rep["shapes"]["gdp_wqkv_gate_19008x5632"]["rows"]["3"]["speedup_x"]
     tc_m64 = bf12_tc_rep["shapes"]["qkv_10752x5632"]["rows"]["64"]["speedup_x"]
     print(
-        f"[probe_sm121_wave4] SM121 0.2.5 Wave-4 probe PASSED in {elapsed:.2f}s on {dev_name}: "
+        f"[probe_sm121_wave4] SM121 0.2.6 Wave-4 probe PASSED in {elapsed:.2f}s on {dev_name}: "
         f"8 .so libs 0 spills, BF12 AoT GEMV 19008x5632 M=1 {gemv_m1:.2f}x / M=3 {gemv_m3:.2f}x, "
         f"BF12 TC GEMM M=64 {tc_m64:.2f}x, GDP M=4 {gdp_rep['rows']['4']['aot_median_us']:.1f} us."
     )

@@ -1366,6 +1366,102 @@ def pad_and_permute_nemochonk_weight(
     return tensor
 
 
+_EAGLE_SHARD_BUFFERS: dict[tuple[Any, int, Any, int, int], Any] = {}
+
+
+def clear_eagle_shard_buffers() -> None:
+    """Release cached static zero-initialized EAGLE shard buffers."""
+    _EAGLE_SHARD_BUFFERS.clear()
+
+
+def _shard_padded_eagle_inputs_2d_torch(
+    flat_e: Any,
+    flat_h: Any,
+    tp_rank: int,
+    shard_size: int,
+    raw_total: int,
+) -> Any:
+    hidden_size = int(flat_e.shape[1])
+    m = int(flat_e.shape[0])
+    if m == 0:
+        return torch.empty(
+            (0, shard_size), dtype=flat_e.dtype, device=flat_e.device
+        )
+
+    dev = flat_e.device
+    is_cuda = dev.type == "cuda"
+    capturing = bool(is_cuda and torch.cuda.is_current_stream_capturing())
+    stream_id = int(torch.cuda.current_stream(dev).cuda_stream) if is_cuda else 0
+    key = (dev, stream_id, flat_e.dtype, int(shard_size), int(tp_rank))
+    buf = _EAGLE_SHARD_BUFFERS.get(key)
+    if buf is None and capturing and is_cuda:
+        default_sid = int(torch.cuda.default_stream(dev).cuda_stream)
+        buf = _EAGLE_SHARD_BUFFERS.get(
+            (dev, default_sid, flat_e.dtype, int(shard_size), int(tp_rank))
+        )
+
+    if buf is None or int(buf.shape[0]) < m:
+        if capturing:
+            # Never store a CUDA-graph-private pool pointer into the global cache.
+            buf = torch.zeros((m, shard_size), dtype=flat_e.dtype, device=dev)
+        else:
+            prev_cap = int(buf.shape[0]) if buf is not None else 0
+            cap = max(m, 64, prev_cap * 2)
+            buf = torch.zeros((cap, shard_size), dtype=flat_e.dtype, device=dev)
+            _EAGLE_SHARD_BUFFERS[key] = buf
+
+    out = buf[:m]
+    start = int(tp_rank) * int(shard_size)
+    end = start + int(shard_size)
+    cursor = 0
+    if start < hidden_size:
+        e_end = min(end, hidden_size)
+        w1 = e_end - start
+        if w1 > 0:
+            out[:, :w1].copy_(flat_e[:, start:e_end])
+            cursor = w1
+    if end > hidden_size and start < raw_total:
+        h_start = max(0, start - hidden_size)
+        h_end = min(raw_total - hidden_size, end - hidden_size)
+        w2 = h_end - h_start
+        if w2 > 0:
+            out[:, cursor : cursor + w2].copy_(flat_h[:, h_start:h_end])
+    # Any trailing uneven-TP padding columns `[cursor + w2 : shard_size]` remain exact `0`
+    # permanently from `torch.zeros` initialization (`0` per-step allocs/memsets/cats).
+    return out
+
+
+if torch is not None and hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
+
+    @torch.library.custom_op(
+        "spark_nemochonk::shard_padded_eagle_inputs", mutates_args=()
+    )
+    def _shard_padded_eagle_inputs_op(
+        flat_e: torch.Tensor,
+        flat_h: torch.Tensor,
+        tp_rank: int,
+        shard_size: int,
+        raw_total: int,
+    ) -> torch.Tensor:
+        return _shard_padded_eagle_inputs_2d_torch(
+            flat_e, flat_h, tp_rank, shard_size, raw_total
+        )
+
+    @_shard_padded_eagle_inputs_op.register_fake
+    def _shard_padded_eagle_inputs_fake(
+        flat_e: torch.Tensor,
+        flat_h: torch.Tensor,
+        tp_rank: int,
+        shard_size: int,
+        raw_total: int,
+    ) -> torch.Tensor:
+        del flat_h, tp_rank, raw_total
+        return flat_e.new_empty((flat_e.shape[0], shard_size))
+
+else:
+    _shard_padded_eagle_inputs_op = None
+
+
 def shard_padded_eagle_inputs(
     inputs_embeds: Any,
     hidden_states: Any,
@@ -1373,7 +1469,7 @@ def shard_padded_eagle_inputs(
     tp_size: int,
     padded_total_size: int | None = None,
 ) -> Any:
-    """Slice ``[inputs_embeds, hidden_states]`` for ``tp_rank`` with trailing zero-pad on uneven TP."""
+    """Slice ``[inputs_embeds, hidden_states]`` for ``tp_rank`` into a contiguous cached static shard."""
     hidden_size = int(inputs_embeds.shape[-1])
     raw_total = 2 * hidden_size
     total_size = (
@@ -1387,11 +1483,39 @@ def shard_padded_eagle_inputs(
     )
     if total_size % tp_size != 0:
         raise ValueError(f"total_size={total_size} not divisible by tp_size={tp_size}")
+    if not (0 <= int(tp_rank) < int(tp_size)):
+        raise ValueError(f"tp_rank={tp_rank} out of range for tp_size={tp_size}")
     shard_size = total_size // tp_size
+
+    is_torch = (
+        torch is not None
+        and isinstance(inputs_embeds, torch.Tensor)
+        and isinstance(hidden_states, torch.Tensor)
+    )
+    if is_torch:
+        if inputs_embeds.shape != hidden_states.shape:
+            raise ValueError(
+                f"inputs_embeds shape {tuple(inputs_embeds.shape)} != "
+                f"hidden_states shape {tuple(hidden_states.shape)}"
+            )
+        if hidden_states.dtype != inputs_embeds.dtype:
+            hidden_states = hidden_states.to(dtype=inputs_embeds.dtype)
+        orig_prefix = inputs_embeds.shape[:-1]
+        is_2d = inputs_embeds.ndim == 2
+        flat_e = inputs_embeds if is_2d else inputs_embeds.reshape(-1, hidden_size)
+        flat_h = hidden_states if is_2d else hidden_states.reshape(-1, hidden_size)
+        if _shard_padded_eagle_inputs_op is not None:
+            out_2d = _shard_padded_eagle_inputs_op(
+                flat_e, flat_h, int(tp_rank), int(shard_size), int(raw_total)
+            )
+        else:
+            out_2d = _shard_padded_eagle_inputs_2d_torch(
+                flat_e, flat_h, int(tp_rank), int(shard_size), int(raw_total)
+            )
+        return out_2d if is_2d else out_2d.reshape(*orig_prefix, shard_size)
+
     start = tp_rank * shard_size
     end = start + shard_size
-
-    is_torch = torch is not None and isinstance(inputs_embeds, torch.Tensor)
     parts: list[Any] = []
     if start < hidden_size:
         e_end = min(end, hidden_size)
@@ -1404,20 +1528,13 @@ def shard_padded_eagle_inputs(
     if end > raw_total:
         pad_width = end - max(start, raw_total)
         pad_shape = (*inputs_embeds.shape[:-1], pad_width)
-        if is_torch:
-            parts.append(
-                torch.zeros(
-                    pad_shape, dtype=inputs_embeds.dtype, device=inputs_embeds.device
-                )
-            )
-        else:
-            import numpy as np
+        import numpy as np
 
-            parts.append(np.zeros(pad_shape, dtype=inputs_embeds.dtype))
+        parts.append(np.zeros(pad_shape, dtype=inputs_embeds.dtype))
     if len(parts) == 1:
-        return parts[0]
-    if is_torch:
-        return torch.cat(parts, dim=-1)
+        import numpy as np
+
+        return np.ascontiguousarray(parts[0])
     import numpy as np
 
     return np.concatenate(parts, axis=-1)
@@ -1591,6 +1708,7 @@ __all__ = [
     "apply_tp_padding_to_text_config",
     "apply_tp_padding_to_vision_config",
     "apply_tp_padding_to_vllm_config",
+    "clear_eagle_shard_buffers",
     "compute_tp_geometry",
     "compute_vit_tp_geometry",
     "install_pretrim_moe_hook",

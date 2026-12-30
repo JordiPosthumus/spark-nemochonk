@@ -1275,6 +1275,7 @@ __global__ void cert2_scatter_survivors_kernel(
     const size_t pkt_stride = static_cast<size_t>(1 + M + M * s_cap);
     const int64_t* pkt = gathered_packets + static_cast<size_t>(r) * pkt_stride;
     int count = *reinterpret_cast<const int*>(pkt + 1 + m);
+    if (count < 0) count = 0;
     if (count > s_cap) count = s_cap;
 
     const int64_t* payload = pkt + 1 + M + static_cast<size_t>(m) * s_cap;
@@ -1360,6 +1361,39 @@ __global__ void cert2_scatter_survivors_checked_kernel(
         const uint32_t val_bits = static_cast<uint32_t>(entry >> 32);
         if (gid < static_cast<uint32_t>(org_vocab_size)) {
             row_out[gid] = __uint_as_float(val_bits);
+        }
+    }
+}
+
+// Sparse survivor reset (`<= 3,072` floats = `12 KiB` instead of `67.1 MiB` `torch.full(-inf)`):
+// resets ONLY the previously scattered survivor `gid`s back to `-INFINITY` in a persistent
+// per-device `[max_m, org_vocab_size]` FP32 logits buffer prior to scattering the next step.
+__global__ __launch_bounds__(256, 2) void cert2_reset_survivors_kernel(
+    const int64_t* __restrict__ prev_gathered_packets,
+    float* __restrict__ logits_buf,
+    int tp_size,
+    int prev_m,
+    int org_vocab_size,
+    int s_cap
+) {
+    const int m = blockIdx.x;
+    const int r = blockIdx.y;
+    if (m >= prev_m || r >= tp_size) return;
+
+    const size_t pkt_stride = static_cast<size_t>(1 + prev_m + prev_m * s_cap);
+    const int64_t* pkt = prev_gathered_packets + static_cast<size_t>(r) * pkt_stride;
+    int count = *reinterpret_cast<const int*>(pkt + 1 + m);
+    if (count < 0) count = 0;
+    if (count > s_cap) count = s_cap;
+
+    const int64_t* payload = pkt + 1 + prev_m + static_cast<size_t>(m) * s_cap;
+    float* row_out = logits_buf + static_cast<size_t>(m) * org_vocab_size;
+
+    for (int s = threadIdx.x; s < count; s += blockDim.x) {
+        const uint64_t entry = static_cast<uint64_t>(payload[s]);
+        const uint32_t gid = static_cast<uint32_t>(entry & 0xFFFFFFFFull);
+        if (gid < static_cast<uint32_t>(org_vocab_size)) {
+            row_out[gid] = -INFINITY;
         }
     }
 }
@@ -2113,6 +2147,33 @@ extern "C" int cert2_packet_argmax(
         any_overflow_out,
         tp_size,
         M,
+        org_vocab_size,
+        s_cap
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int cert2_reset_survivors(
+    const int64_t* prev_gathered_packets,
+    float* logits_buf,
+    int tp_size,
+    int prev_m,
+    int org_vocab_size,
+    int s_cap,
+    void* stream
+) {
+    if (prev_m <= 0 || tp_size <= 0 || org_vocab_size <= 0 || s_cap <= 0) {
+        return -2;
+    }
+    const dim3 grid(
+        static_cast<unsigned>(prev_m),
+        static_cast<unsigned>(tp_size)
+    );
+    cert2_reset_survivors_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        prev_gathered_packets,
+        logits_buf,
+        tp_size,
+        prev_m,
         org_vocab_size,
         s_cap
     );

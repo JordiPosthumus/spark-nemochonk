@@ -124,7 +124,7 @@ ARG TILELANG_REVISION=640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1
 ARG SPARKNET_REVISION=6838c9b796f3ad38044fdf71eb7baf6b8021b04f
 ARG SPARKNET_TREE=b0b7e7af830412b30c07bb52340aed065f59792f
 ARG B12X_REVISION=84fa0d61
-ARG SPARK_NEMOCHONK_VERSION=0.2.5
+ARG SPARK_NEMOCHONK_VERSION=0.2.6
 
 LABEL org.opencontainers.image.source="https://github.com/JordiPosthumus/spark-nemochonk" \
       org.opencontainers.image.revision="${DEPLOYMENT_COMMIT}" \
@@ -203,6 +203,8 @@ COPY scripts/probe_sm121_wave5.py /workspace/probe_sm121_wave5.py
 COPY scripts/probe_sm121_wave5.py /opt/spark-nemochonk/probe_sm121_wave5.py
 COPY scripts/probe_sm121_wave6.py /workspace/probe_sm121_wave6.py
 COPY scripts/probe_sm121_wave6.py /opt/spark-nemochonk/probe_sm121_wave6.py
+COPY scripts/probe_sm121_wave7.py /workspace/probe_sm121_wave7.py
+COPY scripts/probe_sm121_wave7.py /opt/spark-nemochonk/probe_sm121_wave7.py
 RUN chmod 0755 \
       /workspace/probe_sm121_wave1.py \
       /opt/spark-nemochonk/probe_sm121_wave1.py \
@@ -215,7 +217,9 @@ RUN chmod 0755 \
       /workspace/probe_sm121_wave5.py \
       /opt/spark-nemochonk/probe_sm121_wave5.py \
       /workspace/probe_sm121_wave6.py \
-      /opt/spark-nemochonk/probe_sm121_wave6.py
+      /opt/spark-nemochonk/probe_sm121_wave6.py \
+      /workspace/probe_sm121_wave7.py \
+      /opt/spark-nemochonk/probe_sm121_wave7.py
 RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/tilelang-wheels \
     --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/sparknet-wheels \
     --mount=type=bind,from=spark-nemochonk-builder,source=/opt/spark-nemochonk-wheels,target=/tmp/nemochonk-wheels \
@@ -276,6 +280,7 @@ from spark_nemochonk.bf12_lossless import is_eligible_bf12_shape
 
 zskip = ctypes.CDLL("/opt/spark-nemochonk/libzskip.so")
 assert zskip.zs_abi_version() == 3, "libzskip ABI mismatch"
+assert hasattr(zskip, "zs_moe_tc"), "libzskip missing Wave-7 zs_moe_tc"
 for shard_n in (7168, 3584, 2560, 2048, 1792, 1536, 1280, 1024, 768):
     assert zskip.zs_supported_n(shard_n) == 1, f"libzskip missing shard N={shard_n}"
 
@@ -284,6 +289,7 @@ assert bf12ug.bf12ug_abi_version() == 4, "libbf12_unpack_gemm ABI mismatch"
 
 cert2 = ctypes.CDLL("/opt/spark-nemochonk/libcert2_lmhead.so")
 assert cert2.cert2_abi_version() == 2, "libcert2_lmhead ABI mismatch"
+assert hasattr(cert2, "cert2_reset_survivors"), "libcert2_lmhead missing Wave-7 cert2_reset_survivors"
 
 l2pf = ctypes.CDLL("/opt/spark-nemochonk/libl2_prefetch.so")
 assert l2pf.l2pf_abi_version() == 2, "libl2_prefetch ABI mismatch"
@@ -305,5 +311,5 @@ from sparknet.oneshot._proxy import load as load_sparknet_proxy
 abi = load_sparknet_proxy().roce_abi_version()
 assert abi >= 10, f"expected sparknet v0.9.4+ proxy ABI >= 10, got {abi}"
 print("sparknet RoCE proxy ABI:", abi)
-print("spark-nemochonk 0.2.5 runtime image verification passed")
+print("spark-nemochonk 0.2.6 runtime image verification passed")
 PY

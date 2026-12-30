@@ -10,7 +10,7 @@ index 39487ae..095ea10 100644
  from collections.abc import Callable
  from functools import cache
  
-@@ -137,6 +138,140 @@ class LogitsProcessor(PluggableLayer):
+@@ -137,6 +138,170 @@ class LogitsProcessor(PluggableLayer):
              logits = tensor_model_parallel_gather(logits)
          return logits
  
@@ -47,6 +47,8 @@ index 39487ae..095ea10 100644
 +            lm_head._bf12_csr_weight = None
 +            lm_head._cert2_packed_head = None
 +            lm_head._bf12_weight_freed = False
++            lm_head._bf12_lut_u32 = None
++            lm_head._bf12_aot_gemv_cache = None
 +
 +        if bf12_w is None:
 +            if (
@@ -77,6 +79,19 @@ index 39487ae..095ea10 100644
 +            lm_head._bf12_csr_weight = bf12_w
 +            lm_head._bf12_orig_shape = (n, k)
 +            lm_head._bf12_compiled_dtypes = set()
++            try:
++                from spark_nemochonk.bf12_lossless import (
++                    ensure_bf12_aot_gemv_cache,
++                    pack_exp_lut_u32,
++                )
++
++                lut_u32 = pack_exp_lut_u32(bf12_w.exp_lut)
++                lm_head._bf12_lut_u32 = lut_u32
++                lm_head._bf12_aot_gemv_cache = ensure_bf12_aot_gemv_cache(
++                    bf12_w, lut_u32=lut_u32
++                )
++            except ImportError:
++                pass
 +
 +            cert2_w = None
 +            try:
@@ -111,6 +126,21 @@ index 39487ae..095ea10 100644
 +                dtype=out_dtype,
 +                device=hidden_states.device,
 +            )
++
++        try:
++            from spark_nemochonk.bf12_lossless import apply_bf12_lm_head_logits
++
++            aot_logits = apply_bf12_lm_head_logits(
++                bf12_w,
++                hidden_states,
++                embedding_bias=embedding_bias,
++                out_dtype=out_dtype,
++                lut_u32=getattr(lm_head, "_bf12_lut_u32", None),
++            )
++            if aot_logits is not None:
++                return aot_logits
++        except ImportError:
++            pass
 +
 +        from b12x.gemm import bf12_csr_gemv as bf12
 +
@@ -151,7 +181,7 @@ index 39487ae..095ea10 100644
      def _apply_head(
          self,
          lm_head: VocabParallelEmbedding,
-@@ -144,6 +279,14 @@ class LogitsProcessor(PluggableLayer):
+@@ -144,6 +309,14 @@ class LogitsProcessor(PluggableLayer):
          embedding_bias: torch.Tensor | None,
      ) -> torch.Tensor:
          """Project hidden states through the lm_head, honoring head_dtype."""
@@ -166,7 +196,7 @@ index 39487ae..095ea10 100644
          if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
              return lm_head.quant_method.apply(
                  lm_head, hidden_states, bias=embedding_bias
-@@ -188,6 +331,18 @@ class LogitsProcessor(PluggableLayer):
+@@ -188,6 +361,18 @@ class LogitsProcessor(PluggableLayer):
          embedding_bias: torch.Tensor | None,
          skip_gather: bool = False,
      ) -> torch.Tensor | None:
