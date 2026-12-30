@@ -6,7 +6,24 @@ diff --git a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mi
 index 8ff2b54..9ac1076 100644
 --- a/vllm/models/mistral/mistral_large5/nvidia/model.py
 +++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
-@@ -576,6 +576,7 @@ class MistralLarge5Model(nn.Module):
+@@ -531,6 +531,16 @@ class MistralLarge5DecoderLayer(nn.Module):
+         )
+ 
+ 
++try:
++    from spark_nemochonk.fused_roce_wideresidual import (
++        can_use_fused_trunk_prologue as _can_use_fused_trunk_prologue,
++        trunk_fused_prologue_op as _trunk_fused_prologue_op,
++    )
++except ImportError:
++    _can_use_fused_trunk_prologue = None
++    _trunk_fused_prologue_op = None
++
++
+ @support_torch_compile
+ class MistralLarge5Model(nn.Module):
+     """ML5 decoder trunk with wide-residual streams and hybrid GDP/DSA blocks."""
+@@ -576,6 +586,7 @@ class MistralLarge5Model(nn.Module):
                  num_streams=self.num_residual_streams,
                  has_mxfp8=vllm_config.quant_config is not None,
              )
@@ -14,7 +31,7 @@ index 8ff2b54..9ac1076 100644
  
          self.start_layer, self.end_layer, self.layers = make_layers(
              len(self.layer_specs),
-@@ -624,6 +625,23 @@ class MistralLarge5Model(nn.Module):
+@@ -624,22 +635,52 @@ class MistralLarge5Model(nn.Module):
      def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
          return self.embed_tokens(input_ids)
  
@@ -38,7 +55,52 @@ index 8ff2b54..9ac1076 100644
      def forward(
          self,
          input_ids: torch.Tensor | None,
-@@ -891,7 +909,18 @@ class MistralLarge5ForCausalLM(
+         positions: torch.Tensor,
+         intermediate_tensors: IntermediateTensors | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+     ) -> torch.Tensor | IntermediateTensors:
++        block_input: tuple[WideReadResult, ...] | None = None
+         if get_pp_group().is_first_rank:
+-            if inputs_embeds is not None:
+-                hidden_states = inputs_embeds
+-            else:
+-                assert input_ids is not None
+-                hidden_states = self.embed_input_ids(input_ids)
+-            if self.residual_in_fp32:
+-                hidden_states = hidden_states.float()
+-            residual_streams = hidden_states.repeat(1, self.num_residual_streams)
++            if inputs_embeds is not None:
++                hidden_states = inputs_embeds
++                if self.residual_in_fp32:
++                    hidden_states = hidden_states.float()
++                residual_streams = hidden_states.repeat(1, self.num_residual_streams)
++            elif (
++                input_ids is not None
++                and _can_use_fused_trunk_prologue is not None
++                and _trunk_fused_prologue_op is not None
++                and _can_use_fused_trunk_prologue(self, input_ids)
++            ):
++                residual_streams, block_input = _trunk_fused_prologue_op(
++                    self, input_ids
++                )
++            else:
++                assert input_ids is not None
++                hidden_states = self.embed_input_ids(input_ids)
++                if self.residual_in_fp32:
++                    hidden_states = hidden_states.float()
++                residual_streams = hidden_states.repeat(1, self.num_residual_streams)
+         else:
+             assert intermediate_tensors is not None
+             residual_streams = intermediate_tensors["hidden_states"]
+@@ -658,7 +699,6 @@ class MistralLarge5Model(nn.Module):
+             gather, _ = sp_residual_ops(num_tokens)
+             return gather(block_input[0][0])
+ 
+-        block_input = None
+         for idx in range(self.start_layer, self.end_layer):
+             layer = self.layers[idx]
+             residual_streams, block_input = layer(
+@@ -891,7 +931,18 @@ class MistralLarge5ForCausalLM(
          intermediate_tensors: IntermediateTensors | None = None,
          inputs_embeds: torch.Tensor | None = None,
      ) -> torch.Tensor | IntermediateTensors:
@@ -58,7 +120,7 @@ index 8ff2b54..9ac1076 100644
  
      def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
          return self.logits_processor(self.lm_head, hidden_states)
-@@ -988,6 +1017,9 @@ class MistralLarge5ForConditionalGeneration(
+@@ -988,6 +1039,9 @@ class MistralLarge5ForConditionalGeneration(
                  vllm_config.model_config.hf_text_config.rms_norm_eps
              )
          self._sync_moe_metadata_from_language_model()
@@ -68,7 +130,7 @@ index 8ff2b54..9ac1076 100644
  
      def _sync_moe_metadata_from_language_model(self) -> None:
          lm = self.language_model
-@@ -1023,6 +1055,31 @@ class MistralLarge5ForConditionalGeneration(
+@@ -1023,6 +1077,31 @@ class MistralLarge5ForConditionalGeneration(
          )
          self._sync_moe_metadata_from_language_model()
  
@@ -100,7 +162,7 @@ index 8ff2b54..9ac1076 100644
      def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
          return self.language_model.get_top_tokens(hidden_states)
  
-@@ -1045,7 +1102,11 @@ class MistralLarge5ForConditionalGeneration(
+@@ -1045,7 +1124,11 @@ class MistralLarge5ForConditionalGeneration(
              hybrid_layer_pattern=pattern,
          )
          loaded = super().load_weights(mapped)
