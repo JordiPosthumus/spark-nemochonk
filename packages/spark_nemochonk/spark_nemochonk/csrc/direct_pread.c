@@ -64,9 +64,19 @@
 
 #define DP_IO_ALIGN 4096ULL
 #define DP_PAGE_ALIGN 65536ULL
+#define DP_THP_ALIGN (2ULL << 20)
 #define DP_HDR_SCRATCH_BYTES (256ULL << 10)
 #define DP_CHUNK_BYTES (4ULL << 20)
 #define DP_MAX_THREADS 16
+
+#if defined(__linux__) || defined(DP_FORCE_MADV_HUGEPAGE)
+#ifndef MADV_HUGEPAGE
+#define MADV_HUGEPAGE 14
+#endif
+#define DP_USE_MADV_HUGEPAGE 1
+#else
+#define DP_USE_MADV_HUGEPAGE 0
+#endif
 
 #define DP_BOUNCE_SLOTS 16U
 #define DP_BOUNCE_SLOT_BYTES (1ULL << 20)
@@ -174,6 +184,65 @@ static size_t round_up_sz(size_t v, size_t a) {
 static void* alloc_anon_slab(size_t bytes) {
     void* p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return (p == MAP_FAILED) ? NULL : p;
+}
+
+static int dp_direct_io_thp_enabled(void) {
+    const char* raw = getenv("VLLM_NEMOCHONK_DIRECT_IO_THP");
+    if (!raw || raw[0] == '\0') return 1;
+    if (strcmp(raw, "0") == 0 ||
+        strcmp(raw, "false") == 0 || strcmp(raw, "FALSE") == 0 ||
+        strcmp(raw, "off") == 0 || strcmp(raw, "OFF") == 0 ||
+        strcmp(raw, "no") == 0 || strcmp(raw, "NO") == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static void* alloc_anon_slab_thp(size_t bytes, size_t* out_map_bytes, int enable_thp) {
+    if (out_map_bytes) *out_map_bytes = 0;
+    if (bytes == 0) return NULL;
+
+    if (enable_thp && bytes >= (size_t)DP_THP_ALIGN) {
+        const size_t align = (size_t)DP_THP_ALIGN;
+        if (bytes <= SIZE_MAX - (2U * align)) {
+            const size_t map_bytes = round_up_sz(bytes, align);
+            const size_t over_bytes = map_bytes + align;
+            void* raw = mmap(
+                NULL,
+                over_bytes,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0
+            );
+            if (raw != MAP_FAILED) {
+                const uintptr_t raw_addr = (uintptr_t)raw;
+                const uintptr_t aligned_addr =
+                    (raw_addr + (uintptr_t)(align - 1U)) & ~(uintptr_t)(align - 1U);
+                const size_t head_trim = (size_t)(aligned_addr - raw_addr);
+                const size_t tail_trim = over_bytes - map_bytes - head_trim;
+                if (head_trim > 0) {
+                    (void)munmap((void*)raw_addr, head_trim);
+                }
+                if (tail_trim > 0) {
+                    (void)munmap((void*)(aligned_addr + (uintptr_t)map_bytes), tail_trim);
+                }
+                void* ptr = (void*)aligned_addr;
+#if DP_USE_MADV_HUGEPAGE
+                /* Strictly BEFORE memset (first-touch page fault) and BEFORE mlock! */
+                (void)madvise(ptr, map_bytes, MADV_HUGEPAGE);
+#endif
+                if (out_map_bytes) *out_map_bytes = map_bytes;
+                return ptr;
+            }
+        }
+    }
+
+    void* fallback = alloc_anon_slab(bytes);
+    if (fallback && out_map_bytes) {
+        *out_map_bytes = bytes;
+    }
+    return fallback;
 }
 
 static void drop_fadvise_range(int fd, int64_t offset, int64_t len) {
@@ -865,11 +934,13 @@ static bool dp_uring_init(dp_uring_t* u, uint8_t* ring_buffers) {
 
 typedef struct {
     uint8_t* buffers;
+    size_t buffers_map_bytes;
     uint8_t* hdr_scratch;
     int device;
     int num_threads;
     unsigned depth;
 
+    bool thp_enabled;
     bool mem_locked;
     bool cuda_registered;
     bool using_io_uring;
@@ -1396,19 +1467,23 @@ void dp_bounce_destroy(void* ring_ptr) {
         ring->cuda_stream = NULL;
     }
     /* Always cudaHostUnregister BEFORE munlock (spark-ds41f 29250b971). */
+    const size_t buf_map_bytes =
+        ring->buffers_map_bytes ? ring->buffers_map_bytes : DP_BOUNCE_RING_BYTES;
     if (ring->cuda_registered && ring->cudart.fn_unregister) {
         (void)ring->cudart.fn_unregister(ring->buffers);
         ring->cuda_registered = false;
     }
     if (ring->mem_locked && ring->buffers) {
-        (void)munlock(ring->buffers, DP_BOUNCE_RING_BYTES);
+        (void)munlock(ring->buffers, buf_map_bytes);
         ring->mem_locked = false;
     }
     if (prev_dev >= 0 && ring->cudart.fn_set_device) {
         (void)ring->cudart.fn_set_device(prev_dev);
     }
     if (ring->buffers) {
-        munmap(ring->buffers, DP_BOUNCE_RING_BYTES);
+        munmap(ring->buffers, buf_map_bytes);
+        ring->buffers = NULL;
+        ring->buffers_map_bytes = 0;
     }
     if (ring->hdr_scratch) {
         munmap(ring->hdr_scratch, DP_HDR_SCRATCH_BYTES);
@@ -1445,19 +1520,23 @@ void* dp_bounce_create(int device, int io_threads, int prefer_uring) {
     pthread_cond_init(&ring->cv_avail, NULL);
     pthread_cond_init(&ring->cv_drained, NULL);
 
-    ring->buffers = (uint8_t*)alloc_anon_slab(DP_BOUNCE_RING_BYTES);
+    const int enable_thp = dp_direct_io_thp_enabled();
+    ring->thp_enabled = (enable_thp != 0);
+    ring->buffers = (uint8_t*)alloc_anon_slab_thp(
+        DP_BOUNCE_RING_BYTES, &ring->buffers_map_bytes, enable_thp
+    );
     ring->hdr_scratch = (uint8_t*)alloc_anon_slab(DP_HDR_SCRATCH_BYTES);
     if (!ring->buffers || !ring->hdr_scratch) {
         dp_bounce_destroy(ring);
         return NULL;
     }
-    memset(ring->buffers, 0, DP_BOUNCE_RING_BYTES);
+    memset(ring->buffers, 0, ring->buffers_map_bytes);
 
     /* Lock host bounce ring in physical RAM BEFORE cudaHostRegister (29250b971). */
-    if (mlock(ring->buffers, DP_BOUNCE_RING_BYTES) == 0) {
+    if (mlock(ring->buffers, ring->buffers_map_bytes) == 0) {
         ring->mem_locked = true;
     } else if (device >= 0) {
-        dp_warn_mlock_once(DP_BOUNCE_RING_BYTES, errno);
+        dp_warn_mlock_once(ring->buffers_map_bytes, errno);
     }
 
     if (device >= 0) {
@@ -1467,10 +1546,10 @@ void* dp_bounce_create(int device, int io_threads, int prefer_uring) {
             if (ring->mem_locked && ring->cudart.fn_register &&
                 ring->cudart.fn_unregister) {
                 if (ring->cudart.fn_unregister != NULL &&
-                    ring->cudart.fn_register(ring->buffers, DP_BOUNCE_RING_BYTES, 0u) == 0) {
+                    ring->cudart.fn_register(ring->buffers, ring->buffers_map_bytes, 0u) == 0) {
                     ring->cuda_registered = true;
                 } else {
-                    (void)munlock(ring->buffers, DP_BOUNCE_RING_BYTES);
+                    (void)munlock(ring->buffers, ring->buffers_map_bytes);
                     ring->mem_locked = false;
                 }
             }
@@ -2274,4 +2353,23 @@ uint64_t dp_bounce_get_stream_syncs(void* ring_ptr) {
     uint64_t v = ring->stream_syncs;
     pthread_mutex_unlock(&ring->mtx);
     return v;
+}
+
+void* dp_bounce_buffers_ptr(void* ring_ptr) {
+    if (!ring_ptr) return NULL;
+    return ((dp_bounce_t*)ring_ptr)->buffers;
+}
+
+size_t dp_bounce_buffers_map_bytes(void* ring_ptr) {
+    if (!ring_ptr) return 0;
+    return ((dp_bounce_t*)ring_ptr)->buffers_map_bytes;
+}
+
+int dp_bounce_thp_enabled(void* ring_ptr) {
+    if (!ring_ptr) return 0;
+    return ((dp_bounce_t*)ring_ptr)->thp_enabled ? 1 : 0;
+}
+
+void* dp_test_alloc_anon_slab_thp(size_t bytes, size_t* out_map_bytes, int enable_thp) {
+    return alloc_anon_slab_thp(bytes, out_map_bytes, enable_thp);
 }
