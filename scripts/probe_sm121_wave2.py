@@ -443,7 +443,14 @@ def probe_bf12_unpack_and_colskip(
             "zero_ulp": True,
         }
 
-    if colskip_rows["1"]["speedup_x"] <= 1.05:
+    # Dead-End #12: 1-warp scattered BF12ColSkipWeight is disabled by default
+    # (`VLLM_NEMOCHONK_BF12_W2_ZEROSKIP="0"`) because coalesced 16-row `bf12_csr_gemv`
+    # hits 96% of GB10's 273 GB/s bandwidth (59.5 us vs 238.7 us); keep 0-ULP proof &
+    # telemetry unconditional, and enforce the speedup gate only if opted in.
+    if (
+        os.environ.get("VLLM_NEMOCHONK_BF12_W2_ZEROSKIP", "0") == "1"
+        and colskip_rows["1"]["speedup_x"] <= 1.05
+    ):
         raise RuntimeError(
             f"BF12ColSkipWeight M=1 did not beat unfused relu2+bf12_csr_gemv: {colskip_rows['1']}"
         )
