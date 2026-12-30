@@ -1221,16 +1221,16 @@ class Wave7Candidate8Tests(unittest.TestCase):
     def test_wave7_standing_invariants_22_patches_fuzz0_cudacc_ast_and_probe_selftest(
         self,
     ) -> None:
-        # 1. Version `0.2.6` & `config/cluster.json` environment keys sorted & Wave-7 defaults enabled:
+        # 1. Version `0.2.7` & `config/cluster.json` environment keys sorted & Wave-7 defaults enabled:
         import py_compile
         import spark_nemochonk
 
-        self.assertEqual(spark_nemochonk.__version__, "0.2.6")
+        self.assertEqual(spark_nemochonk.__version__, "0.2.7")
         cluster = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
-        self.assertEqual(cluster["container"]["image"], "spark-nemochonk:0.2.6")
+        self.assertEqual(cluster["container"]["image"], "spark-nemochonk:0.2.7")
         self.assertEqual(
             cluster["container"]["expected_labels"]["local.spark-nemochonk.spark_nemochonk.version"],
-            "0.2.6",
+            "0.2.7",
         )
         env = cluster["environment"]
         self.assertEqual(list(env.keys()), sorted(env.keys()))
@@ -1242,7 +1242,7 @@ class Wave7Candidate8Tests(unittest.TestCase):
 
         # 2. `docker/Dockerfile` installs `probe_sm121_wave1..wave7.py` and checks ABI v4/v2 + Wave-7 symbols:
         dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
-        self.assertIn("ARG SPARK_NEMOCHONK_VERSION=0.2.6", dockerfile)
+        self.assertIn("ARG SPARK_NEMOCHONK_VERSION=0.2.7", dockerfile)
         self.assertIn("bf12ug.bf12ug_abi_version() == 4", dockerfile)
         self.assertIn("dsa.sm121_dsa_abi_version() == 2", dockerfile)
         self.assertIn('hasattr(zskip, "zs_moe_tc")', dockerfile)
@@ -1334,7 +1334,7 @@ class Wave7Candidate8Tests(unittest.TestCase):
 
         rep = wave7.run_offline_self_test()
         self.assertTrue(rep["ok"])
-        self.assertEqual(rep["version"], "0.2.6")
+        self.assertEqual(rep["version"], "0.2.7")
         self.assertTrue(rep["target1_zero_skip_tc_moe_0ulp_and_zero_retile"])
         self.assertTrue(rep["target2_cert2_sparse_survivor_reset_0ulp"])
         self.assertTrue(rep["target3_bf12_lm_head_aot_zero_jit_0ulp"])

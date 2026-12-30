@@ -124,7 +124,7 @@ ARG TILELANG_REVISION=640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1
 ARG SPARKNET_REVISION=6838c9b796f3ad38044fdf71eb7baf6b8021b04f
 ARG SPARKNET_TREE=b0b7e7af830412b30c07bb52340aed065f59792f
 ARG B12X_REVISION=84fa0d61
-ARG SPARK_NEMOCHONK_VERSION=0.2.6
+ARG SPARK_NEMOCHONK_VERSION=0.2.7
 
 LABEL org.opencontainers.image.source="https://github.com/JordiPosthumus/spark-nemochonk" \
       org.opencontainers.image.revision="${DEPLOYMENT_COMMIT}" \
@@ -205,6 +205,8 @@ COPY scripts/probe_sm121_wave6.py /workspace/probe_sm121_wave6.py
 COPY scripts/probe_sm121_wave6.py /opt/spark-nemochonk/probe_sm121_wave6.py
 COPY scripts/probe_sm121_wave7.py /workspace/probe_sm121_wave7.py
 COPY scripts/probe_sm121_wave7.py /opt/spark-nemochonk/probe_sm121_wave7.py
+COPY scripts/probe_sm121_wave8.py /workspace/probe_sm121_wave8.py
+COPY scripts/probe_sm121_wave8.py /opt/spark-nemochonk/probe_sm121_wave8.py
 RUN chmod 0755 \
       /workspace/probe_sm121_wave1.py \
       /opt/spark-nemochonk/probe_sm121_wave1.py \
@@ -219,7 +221,9 @@ RUN chmod 0755 \
       /workspace/probe_sm121_wave6.py \
       /opt/spark-nemochonk/probe_sm121_wave6.py \
       /workspace/probe_sm121_wave7.py \
-      /opt/spark-nemochonk/probe_sm121_wave7.py
+      /opt/spark-nemochonk/probe_sm121_wave7.py \
+      /workspace/probe_sm121_wave8.py \
+      /opt/spark-nemochonk/probe_sm121_wave8.py
 RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/tilelang-wheels \
     --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/sparknet-wheels \
     --mount=type=bind,from=spark-nemochonk-builder,source=/opt/spark-nemochonk-wheels,target=/tmp/nemochonk-wheels \
@@ -302,14 +306,16 @@ assert dsa.sm121_dsa_abi_version() == 2, "libsm121_dsa_indexer ABI mismatch"
 
 sgdp = ctypes.CDLL("/opt/spark-nemochonk/libsm121_gdp.so")
 assert sgdp.sm121_gdp_abi_version() == 1, "libsm121_gdp ABI mismatch"
+assert hasattr(sgdp, "sm121_gdp_verify_uniform_sfu_dedup"), "libsm121_gdp missing Wave-8 sm121_gdp_verify_uniform_sfu_dedup"
 
 dpread = ctypes.CDLL("/opt/spark-nemochonk/libdirect_pread.so")
 assert dpread.dp_abi_version() == 1, "libdirect_pread ABI mismatch"
 assert dpread.dp_bounce_abi_version() == 2, "libdirect_pread bounce-ring ABI mismatch"
+assert hasattr(dpread, "dp_bounce_has_slot_events"), "libdirect_pread missing Wave-8 dp_bounce_has_slot_events"
 
 from sparknet.oneshot._proxy import load as load_sparknet_proxy
 abi = load_sparknet_proxy().roce_abi_version()
 assert abi >= 10, f"expected sparknet v0.9.4+ proxy ABI >= 10, got {abi}"
 print("sparknet RoCE proxy ABI:", abi)
-print("spark-nemochonk 0.2.6 runtime image verification passed")
+print("spark-nemochonk 0.2.7 runtime image verification passed")
 PY

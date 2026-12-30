@@ -7,7 +7,7 @@ Run inside `spark-nemochonk` on a single idle DGX Spark GPU right after
 
     docker run --rm --gpus all --cap-add=IPC_LOCK --ulimit=memlock=-1:-1 \
       -v /var/tmp:/host_vartmp \
-      --entrypoint python3 spark-nemochonk:0.2.6 \
+      --entrypoint python3 spark-nemochonk:0.2.7 \
       /workspace/probe_sm121_wave6.py --json-out /tmp/probe_sm121_wave6.json
 
 Offline syntax, `cuobjdump` 8-library zero-spill parser (`7` CUDA `.so` + `1` C11 host `.so`),
@@ -848,7 +848,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.2.6",
+        "version": "0.2.7",
         "wave": "0.2.5-wave6",
         "ok": True,
         "wave4_self_test": wave5_self["wave4_self_test"],
@@ -903,7 +903,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave6] offline 0.2.6 Wave-6 (candidate-7) self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave6] offline 0.2.7 Wave-6 (candidate-7) self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(16-row BF12 GEMV ABI v4 + fused LatentMoE 1.50 B/w 0-ULP, TP=3/4 Indexer shard + HW FP8 0-ULP, GDP 0-copy/0-sync, zs_tile_active)"
         )
         return 0
@@ -944,7 +944,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "mode": "sm121_silicon_probe_wave6",
-        "version": "0.2.6",
+        "version": "0.2.7",
         "wave": "0.2.5-wave6",
         "ok": True,
         "device_name": dev_name,

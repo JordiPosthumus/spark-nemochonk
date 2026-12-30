@@ -269,11 +269,11 @@ ZS_HD uint16_t relu2_bf16_u16(float x, float s, float is) {
     return static_cast<uint16_t>(bf2(c * c, 0.f) & 0xFFFFu);
 }
 
-ZS_HD float bf16_u16_to_f32(uint16_t b) {
+[[maybe_unused]] ZS_HD float bf16_u16_to_f32(uint16_t b) {
     return u32_as_f32(static_cast<uint32_t>(b) << 16);
 }
 
-ZS_HD float fadd_fmul_rn_f32(float acc, float a, float b) {
+[[maybe_unused]] ZS_HD float fadd_fmul_rn_f32(float acc, float a, float b) {
 #ifdef __CUDA_ARCH__
     return __fadd_rn(acc, __fmul_rn(a, b));
 #else

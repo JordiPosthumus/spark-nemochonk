@@ -1497,21 +1497,21 @@ class TestSparkNemoChonk013Candidate2Offline(unittest.TestCase):
         import spark_nemochonk.cert2_lmhead as c2
         from scripts import recipe
 
-        # 1. Version `0.2.6` & recipe environment invariants:
-        self.assertEqual(spark_nemochonk.__version__, "0.2.6")
+        # 1. Version `0.2.7` & recipe environment invariants:
+        self.assertEqual(spark_nemochonk.__version__, "0.2.7")
         self.assertTrue(is_fused_roce_wideresidual_enabled())
         self.assertEqual(fused_roce_max_tokens(), 184)
 
         cluster_doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
         upstreams_doc = json.loads((REPO_ROOT / "upstreams.lock.json").read_text(encoding="utf-8"))
-        self.assertEqual(upstreams_doc["generated_from_baseline"], "spark-nemochonk-0.2.6")
-        self.assertEqual(upstreams_doc["sources"]["spark_nemochonk"]["version"], "0.2.6")
+        self.assertEqual(upstreams_doc["generated_from_baseline"], "spark-nemochonk-0.2.7")
+        self.assertEqual(upstreams_doc["sources"]["spark_nemochonk"]["version"], "0.2.7")
 
         resolved = recipe.resolve(cluster_doc, "tp3-triangle")
-        self.assertEqual(resolved["container"]["image"], "spark-nemochonk:0.2.6")
+        self.assertEqual(resolved["container"]["image"], "spark-nemochonk:0.2.7")
         self.assertEqual(
             resolved["container"]["expected_labels"]["local.spark-nemochonk.spark_nemochonk.version"],
-            "0.2.6",
+            "0.2.7",
         )
         env = resolved["environment"]
         self.assertEqual(env["VLLM_NEMOCHONK_FUSED_ROCE_WIDERESIDUAL"], "1")

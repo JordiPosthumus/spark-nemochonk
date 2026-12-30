@@ -29,6 +29,11 @@ Environment controls:
   `-26` launches/step) + AoT SM121 `q_quant_scale_clear` (`1 <= M <= 64`, `-13` Triton
   dispatcher calls/step = `-39` total Indexer launches/step across `13` DSA layers).
 - `VLLM_NEMOCHONK_SM121_SPARSE_MQA` (default `"1"`): enable AoT SM121 Sparse MQA.
+- `VLLM_NEMOCHONK_INPLACE_DRAFT_META` (default `"1"`): enable in-place MTP draft decode
+  attention metadata updates on `SparseMQAMetadataBuilder` (`MISTRAL_SPARSE_MQA`),
+  `DeepseekV32IndexerMetadataBuilder` / `KimiK3IndexerBackend` (SM121 non-DeepGEMM path),
+  and `AutoRegressiveSpeculator._multi_step_decode` (`step >= 2` when
+  `use_fused_multi_step_decode == False` under `VLLM_NEMOCHONK_MTP_SHARED_CERT2="1"`).
 - `VLLM_NEMOCHONK_SM121_DSA_LIB` (default `"/opt/spark-nemochonk/libsm121_dsa_indexer.so"`).
 - `VLLM_NEMOCHONK_SM121_INDEXER_MAX_SCRATCH_MB` (default `"128"`): max per-device scratch MiB.
 - `VLLM_NEMOCHONK_SM121_SPARSE_MQA_DECODE_MAX_M` (default `"7"`): max `M` for split-`I` decode.
@@ -93,6 +98,10 @@ def is_sm121_indexer_prologue_enabled() -> bool:
 
 def is_sm121_sparse_mqa_enabled() -> bool:
     return _env_flag("VLLM_NEMOCHONK_SM121_SPARSE_MQA", "1")
+
+
+def is_inplace_draft_meta_enabled() -> bool:
+    return _env_flag("VLLM_NEMOCHONK_INPLACE_DRAFT_META", "1")
 
 
 def sm121_dsa_lib_path() -> str:
@@ -1153,6 +1162,7 @@ _CUSTOM_OP_REGISTER_HOOKED = False
 _SPARSE_MQA_TRITON_HOOKED = False
 _SPARSE_ATTN_INDEXER_CLS_HOOKED = False
 _ML5_INDEXER_CLS_HOOKED = False
+_INPLACE_DRAFT_META_SPECULATOR_HOOKED = False
 _PROLOGUE_CUSTOM_OP_REGISTERED = False
 _REGISTERED_ML5_INDEXERS: dict[int, weakref.ReferenceType[Any]] = {}
 
@@ -1749,13 +1759,543 @@ def _install_sparse_mqa_module_hooks(root: Any = None) -> bool:
     return hooked_any or _SPARSE_MQA_TRITON_HOOKED
 
 
+class _SparseMQADraftMetaSupportDescriptor:
+    """Non-data descriptor advertising `supports_draft_decode_metadata_update` when `dcp_size == 1`."""
+
+    def __get__(self, obj: Any, objtype: Any = None) -> bool:
+        del objtype
+        if not is_inplace_draft_meta_enabled():
+            return False
+        if obj is None:
+            return True
+        return int(getattr(obj, "dcp_size", 1) or 1) == 1
+
+
+def _extract_optional_slot_mapping_and_seq_lens(
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> tuple[Any | None, Any | None]:
+    """Extract optional `(slot_mapping, seq_lens)` if a vLLM fork passes extra args to `update_draft_decode_metadata`."""
+    slot_mapping = kwargs.get("slot_mapping")
+    seq_lens = kwargs.get("seq_lens")
+    common = kwargs.get("common_attn_metadata")
+    if common is not None:
+        if slot_mapping is None:
+            slot_mapping = getattr(common, "slot_mapping", None)
+        if seq_lens is None:
+            seq_lens = getattr(common, "seq_lens", None)
+    for arg in args:
+        if arg is None:
+            continue
+        if hasattr(arg, "slot_mapping") or hasattr(arg, "seq_lens"):
+            if slot_mapping is None:
+                slot_mapping = getattr(arg, "slot_mapping", None)
+            if seq_lens is None:
+                seq_lens = getattr(arg, "seq_lens", None)
+        elif (
+            slot_mapping is None
+            and torch is not None
+            and isinstance(arg, torch.Tensor)
+            and arg.ndim == 1
+            and arg.dtype == torch.int64
+        ):
+            slot_mapping = arg
+    return slot_mapping, seq_lens
+
+
+def _sync_slot_mapping_inplace(dst_slot_mapping: Any, src_slot_mapping: Any) -> None:
+    if (
+        torch is None
+        or not isinstance(dst_slot_mapping, torch.Tensor)
+        or not isinstance(src_slot_mapping, torch.Tensor)
+    ):
+        return
+    n_tok = min(int(dst_slot_mapping.shape[0]), int(src_slot_mapping.shape[0]))
+    if n_tok > 0 and int(dst_slot_mapping.data_ptr()) != int(src_slot_mapping.data_ptr()):
+        dst_slot_mapping[:n_tok].copy_(src_slot_mapping[:n_tok])
+
+
+def update_sparse_mqa_draft_decode_metadata(
+    builder: Any,
+    metadata: Any,
+    *args: Any,
+    **kwargs: Any,
+) -> None:
+    """In-place `SparseMQAMetadataBuilder.update_draft_decode_metadata` (`0` rebuilds, capture-safe).
+
+    In uniform 1-token/req draft decode (`prefill is None`, `dcp_size == 1`):
+    - `num_actual_tokens`, `num_fp8_tokens`, `block_table`, and `token_to_req` are invariant
+      across draft decode steps `1 .. K-1` and reside in persistent GPU buffers.
+    - `metadata.slot_mapping` is a persistent view into `BlockTables.slot_mappings[group_id, :M]`,
+      which `BlockTables.compute_slot_mappings(...)` updates in place before this call (or is
+      copied in place if an explicit `slot_mapping` tensor with a distinct address is supplied).
+    """
+    if not is_inplace_draft_meta_enabled() or int(getattr(builder, "dcp_size", 1) or 1) > 1:
+        raise NotImplementedError("SparseMQA in-place draft decode metadata update is disabled")
+    if metadata is None or int(getattr(metadata, "num_actual_tokens", 0) or 0) <= 0:
+        return None
+    if getattr(metadata, "prefill", None) is not None:
+        raise NotImplementedError(
+            "SparseMQAMetadata with active prefill workspace cannot be updated as draft decode"
+        )
+    opt_sm, _ = _extract_optional_slot_mapping_and_seq_lens(args, kwargs)
+    if opt_sm is not None:
+        _sync_slot_mapping_inplace(getattr(metadata, "slot_mapping", None), opt_sm)
+    return None
+
+
+def _patch_sparse_mqa_metadata_builder_cls(builder_cls: Any) -> bool:
+    if builder_cls is None or not isinstance(builder_cls, type):
+        return False
+    if getattr(builder_cls, "_spark_nemochonk_inplace_draft_meta_hooked", False):
+        return True
+
+    builder_cls.supports_draft_decode_metadata_update = _SparseMQADraftMetaSupportDescriptor()
+    orig_init = getattr(builder_cls, "__init__", None)
+    if callable(orig_init) and not getattr(orig_init, "_spark_nemochonk_inplace_draft_init", False):
+
+        def wrapped_sparse_mqa_builder_init(self: Any, *args: Any, **kwargs: Any) -> None:
+            orig_init(self, *args, **kwargs)
+            # Clear any eager bool override so dynamic env gating via descriptor applies cleanly:
+            self.__dict__.pop("supports_draft_decode_metadata_update", None)
+
+        wrapped_sparse_mqa_builder_init._spark_nemochonk_inplace_draft_init = True  # type: ignore[attr-defined]
+        builder_cls.__init__ = wrapped_sparse_mqa_builder_init
+
+    def _sparse_mqa_update_method(self: Any, metadata: Any, *args: Any, **kwargs: Any) -> None:
+        return update_sparse_mqa_draft_decode_metadata(self, metadata, *args, **kwargs)
+
+    _sparse_mqa_update_method._spark_nemochonk_inplace_draft_update = True  # type: ignore[attr-defined]
+    builder_cls.update_draft_decode_metadata = _sparse_mqa_update_method
+    builder_cls._spark_nemochonk_inplace_draft_meta_hooked = True  # type: ignore[attr-defined]
+    return True
+
+
+def _has_deep_gemm_runtime() -> bool:
+    with contextlib.suppress(Exception):
+        from vllm.utils.deep_gemm import has_deep_gemm
+
+        return bool(has_deep_gemm())
+    return False
+
+
+def _indexer_builder_supports_sm121_inplace(builder: Any) -> bool:
+    if not is_inplace_draft_meta_enabled():
+        return False
+    if builder is None:
+        return True
+    if int(getattr(builder, "dcp_world_size", 1) or 1) != 1:
+        return False
+    if int(getattr(builder, "pcp_world_size", 1) or 1) != 1 or bool(
+        getattr(builder, "use_pcp", False)
+    ):
+        return False
+    if int(getattr(builder, "compress_ratio", 1) or 1) != 1:
+        return False
+    return True
+
+
+class _IndexerDraftMetaSupportDescriptor:
+    """Non-data descriptor advertising SM121 non-DeepGEMM indexer draft metadata updates."""
+
+    def __get__(self, obj: Any, objtype: Any = None) -> bool:
+        del objtype
+        return _indexer_builder_supports_sm121_inplace(obj)
+
+
+def update_indexer_draft_decode_metadata_sm121(
+    builder: Any,
+    metadata: Any,
+    *args: Any,
+    orig_update: Any = None,
+    **kwargs: Any,
+) -> Any:
+    """Capture-safe SM121 in-place `DeepseekV32IndexerMetadata` / `KimiK3Indexer` draft refresh.
+
+    Upstream `DeepseekV32IndexerMetadataBuilder` disables `supports_draft_decode_metadata_update`
+    whenever `has_deep_gemm()` is False (which holds on SM121 GB10) because its
+    `update_draft_decode_metadata` calls `get_paged_mqa_logits_metadata` unguarded.
+    On SM121 (`dcp_world_size == 1`, `compress_ratio == 1`), `metadata.slot_mapping` aliases
+    `BlockTables.slot_mappings` in place and only `metadata.decode.seq_lens` (`[B, 1]` or
+    `[B, width]` persistent buffer view) needs to be refreshed from `metadata.seq_lens[:B]`.
+    """
+    if _has_deep_gemm_runtime() and callable(orig_update):
+        return orig_update(builder, metadata, *args, **kwargs)
+    if not _indexer_builder_supports_sm121_inplace(builder):
+        if callable(orig_update):
+            return orig_update(builder, metadata, *args, **kwargs)
+        raise NotImplementedError("Indexer in-place draft decode metadata update is disabled")
+    if metadata is None:
+        return None
+
+    opt_sm, opt_sl = _extract_optional_slot_mapping_and_seq_lens(args, kwargs)
+    if opt_sm is not None:
+        _sync_slot_mapping_inplace(getattr(metadata, "slot_mapping", None), opt_sm)
+
+    num_decode_tokens = int(getattr(metadata, "num_decode_tokens", 0) or 0)
+    if num_decode_tokens <= 0:
+        return None
+    decode = getattr(metadata, "decode", None)
+    if decode is None or torch is None:
+        return None
+
+    dec_sl = getattr(decode, "seq_lens", None)
+    num_decodes = int(getattr(metadata, "num_decodes", 0) or 0)
+    if not isinstance(dec_sl, torch.Tensor) or num_decodes <= 0:
+        return None
+
+    if dec_sl.ndim == 1:
+        if int(dec_sl.shape[0]) < num_decodes:
+            raise RuntimeError(
+                f"Indexer decode.seq_lens length {int(dec_sl.shape[0])} < num_decodes {num_decodes}"
+            )
+        seq_lens_2d = dec_sl[:num_decodes].view(num_decodes, 1)
+    elif dec_sl.ndim == 2 and int(dec_sl.shape[0]) == num_decodes:
+        seq_lens_2d = dec_sl
+    else:
+        raise RuntimeError(
+            f"Unexpected indexer decode.seq_lens shape {tuple(dec_sl.shape)} for num_decodes={num_decodes}"
+        )
+
+    src_sl = opt_sl
+    if src_sl is None:
+        src_sl = getattr(decode, "global_seq_lens", None)
+    if src_sl is None:
+        src_sl = getattr(metadata, "seq_lens", None)
+    if not isinstance(src_sl, torch.Tensor) or int(src_sl.shape[0]) < num_decodes:
+        raise RuntimeError("Indexer metadata missing valid seq_lens tensor for in-place draft update")
+    global_seq_lens = src_sl[:num_decodes]
+
+    width = int(seq_lens_2d.shape[1])
+    if width == 1:
+        flat_dst = seq_lens_2d.view(-1)
+        if int(flat_dst.data_ptr()) != int(global_seq_lens.data_ptr()):
+            flat_dst.copy_(global_seq_lens)
+    else:
+        num_seq_lens = num_decodes * width
+        global_buf = getattr(builder, "global_decode_seq_lens_buffer", None)
+        offsets_buf = getattr(builder, "offsets_buffer", None)
+        if (
+            isinstance(global_buf, torch.Tensor)
+            and int(global_buf.numel()) >= num_seq_lens
+            and isinstance(offsets_buf, torch.Tensor)
+            and int(offsets_buf.numel()) >= width
+        ):
+            expanded = global_buf[:num_seq_lens].view_as(seq_lens_2d)
+            torch.add(global_seq_lens.unsqueeze(1), offsets_buf[:width], out=expanded)
+            expanded.add_(1 - width).clamp_(min=0)
+            seq_lens_2d.copy_(expanded)
+        else:
+            offs = torch.arange(width, device=seq_lens_2d.device, dtype=seq_lens_2d.dtype)
+            expanded = (global_seq_lens.unsqueeze(1) + offs + (1 - width)).clamp_(min=0)
+            seq_lens_2d.copy_(expanded)
+    return None
+
+
+def _patch_indexer_metadata_builder_cls(builder_cls: Any) -> bool:
+    if builder_cls is None or not isinstance(builder_cls, type):
+        return False
+    if "_spark_nemochonk_inplace_indexer_meta_hooked" in builder_cls.__dict__:
+        return True
+
+    orig_init = builder_cls.__dict__.get("__init__", getattr(builder_cls, "__init__", None))
+    orig_update = getattr(builder_cls, "update_draft_decode_metadata", None)
+    if getattr(orig_update, "_spark_nemochonk_inplace_indexer_update", False):
+        orig_update = getattr(orig_update, "_spark_nemochonk_orig", None)
+
+    builder_cls.supports_draft_decode_metadata_update = _IndexerDraftMetaSupportDescriptor()
+
+    if callable(orig_init) and not getattr(orig_init, "_spark_nemochonk_inplace_indexer_init", False):
+
+        def wrapped_indexer_builder_init(self: Any, *args: Any, **kwargs: Any) -> None:
+            orig_init(self, *args, **kwargs)
+            if not getattr(self, "supports_draft_decode_metadata_update", False):
+                # Upstream `__init__` writes `False` into `self.__dict__` when `has_deep_gemm()` is False;
+                # pop it so `_IndexerDraftMetaSupportDescriptor` governs SM121 dynamically!
+                self.__dict__.pop("supports_draft_decode_metadata_update", None)
+            elif not is_inplace_draft_meta_enabled():
+                self.supports_draft_decode_metadata_update = False
+
+        wrapped_indexer_builder_init._spark_nemochonk_inplace_indexer_init = True  # type: ignore[attr-defined]
+        builder_cls.__init__ = wrapped_indexer_builder_init
+
+    def _indexer_update_method(self: Any, metadata: Any, *args: Any, **kwargs: Any) -> Any:
+        return update_indexer_draft_decode_metadata_sm121(
+            self,
+            metadata,
+            *args,
+            orig_update=orig_update,
+            **kwargs,
+        )
+
+    _indexer_update_method._spark_nemochonk_inplace_indexer_update = True  # type: ignore[attr-defined]
+    _indexer_update_method._spark_nemochonk_orig = orig_update  # type: ignore[attr-defined]
+    builder_cls.update_draft_decode_metadata = _indexer_update_method
+    builder_cls._spark_nemochonk_inplace_indexer_meta_hooked = True  # type: ignore[attr-defined]
+    return True
+
+
+def _set_draft_step_value(step_attr: Any, step_val: int) -> bool:
+    """Update `self.current_draft_step` whether it is a GPU scalar tensor or Python int."""
+    if torch is not None and isinstance(step_attr, torch.Tensor):
+        step_attr.fill_(int(step_val))
+        return True
+    if hasattr(step_attr, "fill_") and callable(step_attr.fill_):
+        step_attr.fill_(int(step_val))
+        return True
+    return False
+
+
+def _make_inplace_multi_step_decode_wrapper(
+    orig_multi_step_decode: Any,
+    build_slot_mappings_fn: Any = None,
+    cg_full_enum: Any = None,
+) -> Any:
+    """Wrap `AutoRegressiveSpeculator._multi_step_decode` to update draft metadata in place on `step >= 2`.
+
+    In `spark-nemochonk`, `cert2_lmhead.py` intentionally sets `self.use_fused_multi_step_decode = False`
+    so `CERT=2` (`sample_draft` -> `cert2_packet_argmax`) and `EOS early draft stop` execute eagerly
+    between 1-step draft backbone FULL CUDA graphs (`decode_cudagraph_manager.run_fullgraph`), and
+    `config/cluster.json` uses dynamic `num_speculative_tokens_per_batch_size` (`MTP-3` for `1..2` reqs).
+    Stock `_multi_step_decode` unconditionally rebuilds `slot_mappings_by_layer` + `CommonAttentionMetadata`
+    + `SparseMQAMetadata` + `IndexerMetadata` from scratch on `step >= 2`. When all draft `attn_groups`
+    support `update_draft_decode_metadata` and `cp_size == 1`, this wrapper builds metadata once on
+    `step == 1` and updates `slot_mappings` + `attn_group.update_draft_decode_metadata(attn_metadata)`
+    in place for `step = 2 .. num_speculative_tokens - 1`, falling back cleanly on any mismatch.
+    """
+    if getattr(orig_multi_step_decode, "_spark_nemochonk_inplace_multi_step_wrapped", False):
+        return orig_multi_step_decode
+
+    try:
+        sig = inspect.signature(orig_multi_step_decode)
+    except (TypeError, ValueError):
+        return orig_multi_step_decode
+
+    def wrapped_multi_step_decode(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if not is_inplace_draft_meta_enabled():
+            return orig_multi_step_decode(self, *args, **kwargs)
+
+        try:
+            bound = sig.bind(self, *args, **kwargs)
+            bound.apply_defaults()
+            bargs = bound.arguments
+            num_reqs = int(bargs["num_reqs"])
+            skip_attn = bool(bargs["skip_attn"])
+            batch_desc = bargs["batch_desc"]
+            num_tokens_across_dp = bargs["num_tokens_across_dp"]
+            seq_lens_cpu_upper_bound = bargs["seq_lens_cpu_upper_bound"]
+            n_spec_raw = bargs.get("num_speculative_tokens")
+            n_spec = int(
+                n_spec_raw
+                if n_spec_raw is not None
+                else getattr(self, "num_speculative_steps", 0)
+            )
+        except Exception:
+            return orig_multi_step_decode(self, *args, **kwargs)
+
+        # For `n_spec <= 2` (`MTP-1` / `MTP-2`), `range(1, n_spec)` has at most 1 iteration (`step = 1`),
+        # or if `skip_attn` / constant positions / `cp_size > 1`, defer directly to `orig_multi_step_decode`:
+        if (
+            skip_attn
+            or n_spec <= 2
+            or not bool(getattr(self, "advance_draft_positions", True))
+            or int(getattr(getattr(self, "block_tables", None), "cp_size", 1) or 1) != 1
+        ):
+            return orig_multi_step_decode(self, *args, **kwargs)
+
+        attn_groups_2d = getattr(self, "attn_groups", None)
+        if not attn_groups_2d:
+            return orig_multi_step_decode(self, *args, **kwargs)
+        flat_groups = [grp for groups in attn_groups_2d for grp in groups]
+        if not flat_groups or not all(
+            bool(getattr(grp, "supports_draft_decode_metadata_update", False))
+            for grp in flat_groups
+        ):
+            return orig_multi_step_decode(self, *args, **kwargs)
+
+        try:
+            positions = self.input_buffers.positions[:num_reqs]
+            query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+            idx_mapping = self.idx_mapping[:num_reqs]
+            num_tokens_desc = int(batch_desc.num_tokens)
+            cg_mode = getattr(batch_desc, "cg_mode", None)
+            is_full_cg = (
+                (cg_full_enum is not None and cg_mode == cg_full_enum)
+                or getattr(cg_mode, "name", None) == "FULL"
+            )
+
+            # Resolve `build_slot_mappings_by_layer` lazily if needed for non-FULL eager execution:
+            slot_map_builder = build_slot_mappings_fn
+            if not is_full_cg and slot_map_builder is None:
+                from vllm.v1.worker.gpu.attn_utils import (
+                    build_slot_mappings_by_layer as _bsm,
+                )
+
+                slot_map_builder = _bsm
+
+            # Step 1: standard initial 1-token/req uniform decode metadata build:
+            slot_mappings = self.block_tables.compute_slot_mappings(
+                idx_mapping,
+                query_start_loc,
+                positions,
+                num_tokens_desc,
+            )
+            slot_mappings_by_layer = (
+                None
+                if is_full_cg
+                else slot_map_builder(slot_mappings, self.kv_cache_config)
+            )
+            attn_metadata = self._build_uniform_attn_metadata(
+                num_reqs=num_reqs,
+                batch_desc=batch_desc,
+                num_query_per_req=1,
+                seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+                step=1,
+            )
+        except Exception as exc:
+            logger.debug(
+                "[sm121_dsa] _multi_step_decode step-1 setup differed (%s); falling back.",
+                exc,
+            )
+            return orig_multi_step_decode(self, *args, **kwargs)
+
+        for step in range(1, n_spec):
+            if step >= 2:
+                slot_mappings = self.block_tables.compute_slot_mappings(
+                    idx_mapping,
+                    query_start_loc,
+                    positions,
+                    num_tokens_desc,
+                )
+                updated_ok = attn_metadata is not None
+                if updated_ok:
+                    try:
+                        for grp in flat_groups:
+                            grp.update_draft_decode_metadata(attn_metadata)
+                    except Exception as exc:
+                        logger.debug(
+                            "[sm121_dsa] in-place update_draft_decode_metadata failed on step %d (%s); rebuilding.",
+                            step,
+                            exc,
+                        )
+                        updated_ok = False
+                if not updated_ok:
+                    if not is_full_cg and slot_map_builder is not None:
+                        slot_mappings_by_layer = slot_map_builder(
+                            slot_mappings, self.kv_cache_config
+                        )
+                    attn_metadata = self._build_uniform_attn_metadata(
+                        num_reqs=num_reqs,
+                        batch_desc=batch_desc,
+                        num_query_per_req=1,
+                        seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+                        step=step,
+                    )
+
+            if not _set_draft_step_value(getattr(self, "current_draft_step", None), step):
+                self.current_draft_step = step
+
+            if is_full_cg:
+                self.decode_cudagraph_manager.run_fullgraph(batch_desc)
+            else:
+                self._generate_draft(
+                    num_reqs,
+                    num_tokens_desc,
+                    attn_metadata,
+                    slot_mappings_by_layer,
+                    num_tokens_across_dp=num_tokens_across_dp,
+                    cudagraph_runtime_mode=cg_mode,
+                )
+        return None
+
+    wrapped_multi_step_decode._spark_nemochonk_inplace_multi_step_wrapped = True  # type: ignore[attr-defined]
+    wrapped_multi_step_decode._spark_nemochonk_orig = orig_multi_step_decode  # type: ignore[attr-defined]
+    return wrapped_multi_step_decode
+
+
+def install_inplace_draft_metadata_hooks(root: Any = None) -> bool:
+    """Idempotently install in-place MTP draft decode metadata hooks across builders & speculator."""
+    global _INPLACE_DRAFT_META_SPECULATOR_HOOKED
+    hooked_any = False
+
+    # 1. `SparseMQAMetadataBuilder` (`MISTRAL_SPARSE_MQA`):
+    with contextlib.suppress(ImportError):
+        from vllm.models.mistral.mistral_large5.nvidia import sparse_mqa as smqa_mod
+
+        smqa_builder_cls = getattr(smqa_mod, "SparseMQAMetadataBuilder", None)
+        if _patch_sparse_mqa_metadata_builder_cls(smqa_builder_cls):
+            hooked_any = True
+
+    # 2. `DeepseekV32IndexerMetadataBuilder` & `KimiK3IndexerBackend` builder:
+    with contextlib.suppress(ImportError):
+        from vllm.v1.attention.backends.mla import indexer as mla_idx_mod
+
+        ds_builder_cls = getattr(mla_idx_mod, "DeepseekV32IndexerMetadataBuilder", None)
+        if _patch_indexer_metadata_builder_cls(ds_builder_cls):
+            hooked_any = True
+
+    with contextlib.suppress(ImportError):
+        from vllm.models.kimi_k3.common import dsa_cache as kimi_dsa_mod
+
+        kimi_backend_cls = getattr(kimi_dsa_mod, "KimiK3IndexerBackend", None)
+        if kimi_backend_cls is not None and hasattr(kimi_backend_cls, "get_builder_cls"):
+            with contextlib.suppress(Exception):
+                if _patch_indexer_metadata_builder_cls(kimi_backend_cls.get_builder_cls()):
+                    hooked_any = True
+
+    # Also discover any already-instantiated `Attention` / `MistralIndexerCache` backends under `root`:
+    if root is not None and hasattr(root, "modules"):
+        for mod in root.modules():
+            get_backend = getattr(mod, "get_attn_backend", None)
+            if not callable(get_backend):
+                continue
+            with contextlib.suppress(Exception):
+                backend_cls = get_backend()
+                if backend_cls is None or not hasattr(backend_cls, "get_builder_cls"):
+                    continue
+                b_cls = backend_cls.get_builder_cls()
+                b_name = getattr(b_cls, "__name__", "")
+                if "SparseMQAMetadataBuilder" in b_name:
+                    if _patch_sparse_mqa_metadata_builder_cls(b_cls):
+                        hooked_any = True
+                elif "IndexerMetadataBuilder" in b_name:
+                    if _patch_indexer_metadata_builder_cls(b_cls):
+                        hooked_any = True
+
+    # 3. `AutoRegressiveSpeculator._multi_step_decode` (`step >= 2` in-place metadata reuse):
+    with contextlib.suppress(ImportError):
+        from vllm.v1.worker.gpu.spec_decode.autoregressive import speculator as ar_mod
+
+        ar_cls = getattr(ar_mod, "AutoRegressiveSpeculator", None)
+        orig_msd = getattr(ar_cls, "_multi_step_decode", None) if ar_cls is not None else None
+        if ar_cls is not None and callable(orig_msd):
+            if not getattr(orig_msd, "_spark_nemochonk_inplace_multi_step_wrapped", False):
+                cg_full = None
+                with contextlib.suppress(Exception):
+                    cg_mode_cls = getattr(ar_mod, "CUDAGraphMode", None)
+                    if cg_mode_cls is None:
+                        from vllm.config.compilation import CUDAGraphMode as cg_mode_cls
+
+                    cg_full = getattr(cg_mode_cls, "FULL", None)
+                ar_cls._multi_step_decode = _make_inplace_multi_step_decode_wrapper(
+                    orig_msd,
+                    build_slot_mappings_fn=getattr(ar_mod, "build_slot_mappings_by_layer", None),
+                    cg_full_enum=cg_full,
+                )
+            _INPLACE_DRAFT_META_SPECULATOR_HOOKED = True
+            hooked_any = True
+
+    return hooked_any or _INPLACE_DRAFT_META_SPECULATOR_HOOKED
+
+
 def install_sm121_dsa_hooks(root: Any = None) -> bool:
-    """Idempotently install SM121 Lightning Indexer, Fused Indexer Prologue, & `0-ULP` Sparse MQA hooks."""
+    """Idempotently install SM121 Lightning Indexer, Fused Indexer Prologue, In-Place Draft Metadata, & `0-ULP` Sparse MQA hooks."""
     ok_reg = _install_custom_op_registration_hook()
     ok_cls = _install_post_import_sparse_attn_indexer_cls_hook()
     ok_pro = _install_ml5_indexer_prologue_hooks(root=root)
     ok_mqa = _install_sparse_mqa_module_hooks(root=root)
-    return bool(ok_reg or ok_cls or ok_pro or ok_mqa)
+    ok_idm = install_inplace_draft_metadata_hooks(root=root)
+    return bool(ok_reg or ok_cls or ok_pro or ok_mqa or ok_idm)
 
 
 # ---------------------------------------------------------------------------
@@ -2032,7 +2572,9 @@ __all__ = [
     "INDEXER_TP_SHARD_MIN_TOKENS",
     "MQA_HEAD_DIM",
     "apply_registered_ml5_indexer_prologue",
+    "install_inplace_draft_metadata_hooks",
     "install_sm121_dsa_hooks",
+    "is_inplace_draft_meta_enabled",
     "is_sm121_indexer_enabled",
     "is_sm121_indexer_prologue_enabled",
     "is_sm121_indexer_tp_shard_enabled",
@@ -2054,4 +2596,6 @@ __all__ = [
     "try_sm121_indexer_prologue",
     "try_sm121_indexer_q_quant_scale_clear",
     "try_sm121_sparse_mqa_fwd",
+    "update_indexer_draft_decode_metadata_sm121",
+    "update_sparse_mqa_draft_decode_metadata",
 ]
