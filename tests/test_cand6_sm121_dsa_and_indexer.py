@@ -1901,7 +1901,10 @@ class TestCand6SM121DsaAndIndexer(unittest.TestCase):
         cuh_src = (CSRC_DIR / "sm121_dsa_common.cuh").read_text(encoding="utf-8")
         self.assertIn("christopherowen/spark-ds41f", cu_src)
         self.assertIn("christopherowen/spark-ds41f", cuh_src)
-        self.assertIn("redux.sync.max.u32", cu_src)
+        # SM121 score kernel uses a warp-converged shuffle max (hardware `redux.sync`
+        # stalled on GB10 in the per-row BlockMax-32 branch); retain the documented lineage.
+        self.assertIn("SM121/GB10 hardware stalls in `redux.sync.max.u32`", cu_src)
+        self.assertIn("__shfl_xor_sync", cu_src)
         self.assertIn("cp.async.cg.shared.global", cu_src)
         self.assertIn("__launch_bounds__(kIndexerScoreThreads, 3)", cu_src)
         self.assertIn("sm121_dsa_abi_version", cu_src)
@@ -1916,7 +1919,9 @@ class TestCand6SM121DsaAndIndexer(unittest.TestCase):
         self.assertIn("install_sm121_dsa_hooks", plugin_txt)
 
         cluster_doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
-        self.assertEqual(cluster_doc["environment"]["VLLM_NEMOCHONK_SM121_INDEXER"], "1")
+        # Canonical default disabled the custom scalar-FP32 score kernel after
+        # the 2026-12-31 Ring 1 arms isolated its depth-scaling prefill cost.
+        self.assertEqual(cluster_doc["environment"]["VLLM_NEMOCHONK_SM121_INDEXER"], "0")
         self.assertEqual(cluster_doc["environment"]["VLLM_NEMOCHONK_SM121_SPARSE_MQA"], "1")
 
         # 2) Env gate toggles (`VLLM_NEMOCHONK_SM121_INDEXER` and `VLLM_NEMOCHONK_SM121_SPARSE_MQA`):

@@ -52,7 +52,10 @@ WAVE13_ENV = {
     "VLLM_NEMOCHONK_AOT_LOCAL_WIDERESIDUAL": "1",
     "VLLM_NEMOCHONK_FUSED_TRUNK_PROLOGUE": "1",
     "VLLM_NEMOCHONK_FUSED_ROCE_WIDERESIDUAL": "1",
-    "VLLM_NEMOCHONK_L2_PIN_STREAMS": "1",
+    # Repaired Ring 1 default: the 18 MiB persisting-L2 reservation/pinning
+    # caused the 20-35% slowdown; 13A's local WideResidual does not require it.
+    "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
+    "VLLM_NEMOCHONK_L2_PIN_STREAMS": "0",
     "VLLM_NEMOCHONK_L2_PIN_STREAMS_MAX_M": "48",
     # 13B (zs_p1 feature v5) active flags:
     "VLLM_NEMOCHONK_ZERO_SKIP_ROWS": "16",
@@ -60,7 +63,9 @@ WAVE13_ENV = {
     "VLLM_NEMOCHONK_ZERO_SKIP_ACTIVE_TILE_MAX_ROWS": "256",
     "VLLM_NEMOCHONK_ZERO_SKIP_SHARED_W2_MIN_M": "2",
     "VLLM_NEMOCHONK_SM121_TMA": "1",
-    "VLLM_NEMOCHONK_SM121_TMA_MOE_TC": "1",
+    # Safety invariant: TMA MoE stays off (unresolved M=2048 hang); the 13B
+    # TMA TC crossover is exercised explicitly in its lane suite, not shipped.
+    "VLLM_NEMOCHONK_SM121_TMA_MOE_TC": "0",
     # 13D (cert2 ABI v4) active flags:
     "VLLM_NEMOCHONK_CERT2_LOCAL_ARGMAX": "1",
     "VLLM_NEMOCHONK_CERT2_FUSED_PIPELINE": "1",
@@ -68,7 +73,8 @@ WAVE13_ENV = {
     "VLLM_NEMOCHONK_CERT2_MAX_M": "64",
     "VLLM_NEMOCHONK_SM121_TMA_CERT2": "1",
     "VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH": "1",
-    "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "1",
+    # Repaired Ring 1 default: shared CERT=2 MTP is slower than shared-off.
+    "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
 }
 
 
@@ -209,7 +215,7 @@ def test_032_real_cluster_env_drives_wave13_flags_and_matches_code_defaults() ->
             mp.setenv(key, value)
         assert zs_mod.zero_skip_max_rows() == 16
         assert zs_mod.is_zero_skip_tc_fc2_enabled() is True
-        assert zs_mod.is_sm121_tma_moe_tc_enabled() is True
+        assert zs_mod.is_sm121_tma_moe_tc_enabled() is False
         assert frwr_mod.is_aot_local_wideresidual_enabled() is True
         assert frwr_mod.is_fused_trunk_prologue_enabled() is True
         assert cert2_mod.is_cert2_local_argmax_enabled() is True
@@ -232,6 +238,8 @@ def test_032_real_cluster_env_drives_wave13_flags_and_matches_code_defaults() ->
             mp.delenv(key, raising=False)
         assert zs_mod.zero_skip_max_rows() == 16
         assert zs_mod.is_zero_skip_tc_fc2_enabled() is True
+        # In-code default falls back to `SM121_TMA=1`; canonical config pins
+        # the unresolved TMA MoE safety gate off explicitly.
         assert zs_mod.is_sm121_tma_moe_tc_enabled() is True
         assert frwr_mod.is_aot_local_wideresidual_enabled() is True
         assert frwr_mod.is_fused_trunk_prologue_enabled() is True

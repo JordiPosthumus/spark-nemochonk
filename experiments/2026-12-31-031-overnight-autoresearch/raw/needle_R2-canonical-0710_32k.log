@@ -1,0 +1,1 @@
+{"target": 32768, "prompt_tokens": 32790, "records": 1186, "first_token_s": 26.4, "prefill_tok_s": 1243, "completion_tokens": 165, "decode_tok_s": 48.9, "found": 5, "missed": []}

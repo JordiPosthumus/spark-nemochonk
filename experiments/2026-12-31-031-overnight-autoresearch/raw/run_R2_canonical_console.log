@@ -1,0 +1,37 @@
+started_utc=2026-12-31T07:09:48Z
+config=config/cluster.json sha256=19be34c2e27bfbcce47c93dcf8b151635fb7a705cfb0593851d18dda95286726
+suite=config/suites/tp3-triangle.json sha256=f383b92ecc56e9d3115a58d1342e07f60d6cd7984c0e25c23e6cab1cac66028a
+git_head=5427a3085be7d875f9956a02d5e7b41f39410f02
+gateway_status:
+[{'id': 'ds41f-ring2', 'drained': False, 'gateway_drained': False, 'queued': 0, 'load': 1, 'is_healthy': True}, {'id': 'ds41f-ring', 'drained': True, 'gateway_drained': True, 'queued': 0, 'load': 0, 'is_healthy': True}]
+external_tcp_8000=0
+pre_boot_thermals_mC:
+Spark6-lan=44800
+Spark4=43400
+Spark5=43700
+loaded_images_before:
+Spark6-lan=sha256:5f03ef09ddb9361f50cb30d1bbee24df313c187b341533b40b6128f4afe9a964 0.3.1
+Spark4=sha256:5f03ef09ddb9361f50cb30d1bbee24df313c187b341533b40b6128f4afe9a964 0.3.1
+Spark5=sha256:d6b7c0db5f5bb2a9d2c14f8027c4ebc5126c9a21bc8c65ce6e436fb35d4f8718 0.3.1
+ensuring ds41f-ring drained before replacing the production container
+starting R2-canonical-0710 with config/cluster.json
+capturing startup log
+startup_health=200
+loaded_images_after:
+Spark6-lan=sha256:5f03ef09ddb9361f50cb30d1bbee24df313c187b341533b40b6128f4afe9a964 0.3.1
+Spark4=sha256:5f03ef09ddb9361f50cb30d1bbee24df313c187b341533b40b6128f4afe9a964 0.3.1
+Spark5=sha256:d6b7c0db5f5bb2a9d2c14f8027c4ebc5126c9a21bc8c65ce6e436fb35d4f8718 0.3.1
+bench R2-canonical-0710 suite=config/suites/tp3-triangle.json
+bench_exit=0
+finished_utc=2026-12-31T07:16:40Z
+running suite config/suites/tp3-triangle.json (sha256=f383b92ecc56, label=R2-canonical-0710) against http://192.168.100.215:8000 (model=NemoChonkFlash, shape=tp3-triangle)
+  decode_short: c=1 temp=0.0 ttft=480.54ms out=512 tok (reas=511) in 16.283s -> 31.44 tok/s agg (32.34 tok/s/stream decode)
+  prefill_8k: c=1 temp=0.0 ttft=4877.27ms out=256 tok (reas=255) in 13.314s -> 19.23 tok/s agg (30.23 tok/s/stream decode)
+  ctx_32k: c=1 temp=0.0 ttft=18216.63ms out=256 tok (reas=255) in 26.114s -> 9.8 tok/s agg (32.29 tok/s/stream decode)
+  ctx_128k: c=1 temp=0.0 ttft=74989.27ms out=256 tok (reas=255) in 82.531s -> 3.1 tok/s agg (33.82 tok/s/stream decode)
+  sampled_c1: c=1 temp=1.0 ttft=705.78ms out=512 tok (reas=511) in 16.797s -> 30.48 tok/s agg (31.76 tok/s/stream decode)
+  sampled_c4: c=4 temp=1.0 ttft=3581.13ms out=2048 tok (reas=1933) in 26.755s -> 76.55 tok/s agg (22.42 tok/s/stream decode)
+  sampled_c8: c=8 temp=1.0 ttft=5479.09ms out=4096 tok (reas=3909) in 38.385s -> 106.71 tok/s agg (16.09 tok/s/stream decode)
+  sampled_c16: c=16 temp=1.0 ttft=9101.87ms out=8192 tok (reas=8176) in 56.756s -> 144.34 tok/s agg (11.03 tok/s/stream decode)
+wrote benchmark manifest: experiments/2026-12-31-031-overnight-autoresearch/raw/manifests/2026-12-31T071202Z-R2-canonical-0710-tp3-triangle.json
+exit=0

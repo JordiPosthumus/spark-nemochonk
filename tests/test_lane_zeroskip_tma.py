@@ -499,8 +499,14 @@ class LaneZeroSkipSm121TmaTests(unittest.TestCase):
             "bar.sync 1, 128;",
             "fence.acq_rel.cta;",
             "fence.proxy.async.shared::cta;",
+            # mbarrier.init is generic-proxy; TMA (async proxy) must not observe
+            # an uninitialized barrier (M=2048/BM=64 warmup hang on SM121).
+            "fence.mbarrier_init.release.cluster;",
         ):
             self.assertIn(ptx_token, cu_src)
+
+        tma_common_src = (CSRC_DIR / "sm121_tma_common.cuh").read_text(encoding="utf-8")
+        self.assertIn("fence.mbarrier_init.release.cluster;", tma_common_src)
 
         # CRITICAL PITFALL RULE: `second_shared` and `fc2_shared` must remain 100% on SIMT
         # `ld_stream_u2` (`ld.global.cs.v2.u32`) with ZERO `cp.async.bulk` or `zs_tma_` calls!

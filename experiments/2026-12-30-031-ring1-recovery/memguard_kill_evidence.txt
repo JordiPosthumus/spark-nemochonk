@@ -1,0 +1,64 @@
+2026-12-30T18:39:33.388921-04:00 gx10-4417 spark-memguard: low headroom on spark-nemochonk during steady: MemAvailable 2936000 KiB below the 3145728 KiB warn line (kill line 2097152 KiB)
+2026-12-30T18:39:35.392441-04:00 gx10-4417 spark-memguard: killing spark-nemochonk during steady: MemAvailable 1880320 KiB below 2097152 KiB (short by 216832 KiB); warn line 3145728 KiB; previous sample 2936000 KiB 2s earlier (down 1055680 KiB)
+2026-12-30T18:39:36.768008-04:00 gx10-4417 systemd[1]: docker-1a51935a4fd74ed21bcc3cd88f99423e823f53dd6243b8fa7243f832ab9952e9.scope: Deactivated successfully.
+2026-12-30T18:39:36.768143-04:00 gx10-4417 systemd[1]: docker-1a51935a4fd74ed21bcc3cd88f99423e823f53dd6243b8fa7243f832ab9952e9.scope: Consumed 7h 1min 18.228s CPU time.
+2026-12-30T18:39:36.779138-04:00 gx10-4417 dockerd[2296]: time="2026-12-30T18:39:36.778702802-04:00" level=info msg="received task-delete event from containerd" container=1a51935a4fd74ed21bcc3cd88f99423e823f53dd6243b8fa7243f832ab9952e9 module=libcontainerd namespace=moby topic=/tasks/delete type="*e
+2026-12-30T18:39:36.837658-04:00 gx10-4417 spark-memguard: evidence for the kill of spark-nemochonk: /var/log/spark-memguard/spark-nemochonk-20261230T223936Z
+--- meminfo at kill ---
+MemTotal:       129733248 kB
+MemFree:         1395392 kB
+MemAvailable:    1880320 kB
+Buffers:          141824 kB
+Cached:          2870464 kB
+SwapCached:       196800 kB
+Active:          1672384 kB
+Inactive:       10568896 kB
+Active(anon):     844736 kB
+Inactive(anon):  9697920 kB
+Active(file):     827648 kB
+Inactive(file):   870976 kB
+Unevictable:       30144 kB
+Mlocked:           30144 kB
+SwapTotal:      16777152 kB
+SwapFree:       16413824 kB
+Zswap:                 0 kB
+Zswapped:              0 kB
+Dirty:              5440 kB
+Writeback:             0 kB
+AnonPages:       9263488 kB
+Mapped:          2106176 kB
+Shmem:           1304320 kB
+KReclaimable:     591936 kB
+Slab:            2359616 kB
+SReclaimable:     591936 kB
+SUnreclaim:      1767680 kB
+KernelStack:       46976 kB
+ShadowCallStack:   48256 kB
+PageTables:        32384 kB
+SecPageTables:     36224 kB
+NFS_Unstable:          0 kB
+Bounce:                0 kB
+WritebackTmp:          0 kB
+CommitLimit:    81643776 kB
+Committed_AS:   24039424 kB
+VmallocTotal:   137301581824 kB
+VmallocUsed:      225728 kB
+VmallocChunk:          0 kB
+Percpu:            28160 kB
+HardwareCorrupted:     0 kB
+AnonHugePages:         0 kB
+ShmemHugePages:        0 kB
+ShmemPmdMapped:        0 kB
+FileHugePages:         0 kB
+FilePmdMapped:         0 kB
+CmaTotal:              0 kB
+CmaFree:               0 kB
+Balloon:               0 kB
+HugePages_Total:       0
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugepagesize:     524288 kB
+Hugetlb:               0 kB
+--- inspect at kill ---
+{"Status":"exited","Running":false,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,"Pid":0,"ExitCode":137,"Error":"","StartedAt":"2026-12-30T17:55:30.827556762Z","FinishedAt":"2026-12-30T22:39:36.768875581Z"}

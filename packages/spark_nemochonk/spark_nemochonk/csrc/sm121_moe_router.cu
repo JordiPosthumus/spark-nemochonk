@@ -268,9 +268,13 @@ RTR_HD float rtr_fdiv_rn(float a, float b) {
 
 RTR_HD float rtr_exp_f32(float x) {
 #if defined(__CUDA_ARCH__) && (defined(__NVCC__) || defined(__CUDA__))
-    return ::expf(x);
+    // `expf` on CUDA is fast but not correctly rounded (up to ~2 ULP), which
+    // can flip a 1-ULP sigmoid weight at a BF16/FP32 rounding boundary (seen
+    // at M=65, score-space routing on GB10).  The 0-ULP reference defines
+    // `expf` as binary64 exp rounded to binary32, so match that on device too.
+    return static_cast<float>(::exp(static_cast<double>(x)));
 #else
-    // IEEE-754 binary64 exp -> binary32 round matches CUDA libdevice `__nv_expf` to 0.5-ULP.
+    // Host simulation of the device path: binary64 exp rounded to binary32.
     return static_cast<float>(std::exp(static_cast<double>(x)));
 #endif
 }
@@ -881,26 +885,35 @@ void sm121_bf16_gate_sigmoid_bias_topk_kernel(
             float w_f[8];
             rtr_unpack_bf16x8_f32(w_pack, w_f);
 
-            for (int m = 0; m < num_tokens; ++m) {
-                const uint32_t* xp = &smem.x_tile[m][lane * 4];
-                float x_f[8];
-                rtr_unpack_bf16x8_f32(xp, x_f);
-                float acc = lane_acc[m];
-                RTR_UNROLL
-                for (int j = 0; j < 8; ++j) {
-                    acc = rtr_fadd_rn(acc, rtr_fmul_rn(x_f[j], w_f[j]));
+            // Unroll over the compile-time `MAX_M` and predicate on `num_tokens`
+            // so `lane_acc` stays in registers; a runtime-bounded loop makes
+            // `lane_acc[m]` dynamically indexed and spills to local stack.
+            RTR_UNROLL
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < num_tokens) {
+                    const uint32_t* xp = &smem.x_tile[m][lane * 4];
+                    float x_f[8];
+                    rtr_unpack_bf16x8_f32(xp, x_f);
+                    float acc = lane_acc[m];
+                    RTR_UNROLL
+                    for (int j = 0; j < 8; ++j) {
+                        acc = rtr_fadd_rn(acc, rtr_fmul_rn(x_f[j], w_f[j]));
+                    }
+                    lane_acc[m] = acc;
                 }
-                lane_acc[m] = acc;
             }
         }
         __syncthreads();
     }
 
     if (expert < num_experts) {
-        for (int m = 0; m < num_tokens; ++m) {
-            const float sum_f = rtr_warp_reduce_sum_32(lane_acc[m]);
-            if (lane == 0) {
-                logits_scratch[static_cast<int64_t>(m) * num_experts + expert] = sum_f;
+        RTR_UNROLL
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < num_tokens) {
+                const float sum_f = rtr_warp_reduce_sum_32(lane_acc[m]);
+                if (lane == 0) {
+                    logits_scratch[static_cast<int64_t>(m) * num_experts + expert] = sum_f;
+                }
             }
         }
     }

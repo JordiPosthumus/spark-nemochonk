@@ -2793,6 +2793,26 @@ def update_sparse_mqa_draft_decode_metadata(
     opt_sm, _ = _extract_optional_slot_mapping_and_seq_lens(args, kwargs)
     if opt_sm is not None:
         _sync_slot_mapping_inplace(getattr(metadata, "slot_mapping", None), opt_sm)
+    # Pinned upstream PR #77292: `token_to_req` views a builder scratch buffer that
+    # eager `build()` calls overwrite.  Restore the uniform draft mapping
+    # `[0, 1, ..., B-1]` in place inside every captured draft step.
+    num_tokens = int(getattr(metadata, "num_actual_tokens", 0) or 0)
+    token_to_req = getattr(metadata, "token_to_req", None)
+    if torch is not None and isinstance(token_to_req, torch.Tensor) and num_tokens > 0:
+        if int(token_to_req.numel()) < num_tokens:
+            raise RuntimeError(
+                f"SparseMQA token_to_req numel {int(token_to_req.numel())} < num_actual_tokens {num_tokens}"
+            )
+        arange = getattr(builder, "arange_buffer", None)
+        if not isinstance(arange, torch.Tensor) or int(arange.numel()) < num_tokens:
+            arange = torch.arange(
+                num_tokens, dtype=torch.int32, device=token_to_req.device
+            )
+        token_to_req[:num_tokens].copy_(
+            arange[:num_tokens].to(
+                dtype=token_to_req.dtype, device=token_to_req.device
+            )
+        )
     return None
 
 
@@ -2810,6 +2830,21 @@ def _patch_sparse_mqa_metadata_builder_cls(builder_cls: Any) -> bool:
             orig_init(self, *args, **kwargs)
             # Clear any eager bool override so dynamic env gating via descriptor applies cleanly:
             self.__dict__.pop("supports_draft_decode_metadata_update", None)
+            # Pinned builders only allocate `token_to_req_buffer`; mirror the
+            # arange buffer added upstream in PR #77292 so the in-place update can
+            # restore `token_to_req` without a per-step allocation.
+            if torch is not None:
+                token_buf = getattr(self, "token_to_req_buffer", None)
+                arange = getattr(self, "arange_buffer", None)
+                if isinstance(token_buf, torch.Tensor) and (
+                    not isinstance(arange, torch.Tensor)
+                    or int(arange.numel()) < int(token_buf.numel())
+                ):
+                    self.arange_buffer = torch.arange(
+                        int(token_buf.numel()),
+                        dtype=torch.int32,
+                        device=token_buf.device,
+                    )
 
         wrapped_sparse_mqa_builder_init._spark_nemochonk_inplace_draft_init = True  # type: ignore[attr-defined]
         builder_cls.__init__ = wrapped_sparse_mqa_builder_init
@@ -2941,6 +2976,81 @@ def update_indexer_draft_decode_metadata_sm121(
             offs = torch.arange(width, device=seq_lens_2d.device, dtype=seq_lens_2d.dtype)
             expanded = (global_seq_lens.unsqueeze(1) + offs + (1 - width)).clamp_(min=0)
             seq_lens_2d.copy_(expanded)
+
+    # Pinned upstream `update_draft_decode_metadata` also refreshes the per-step
+    # decode block table / gather indices / decode lengths.  These fields may be
+    # builder-owned copies rather than views of the runner buffers, so omitting
+    # them leaves step >= 2 reading the step-1 rows.
+    meta_bt = getattr(metadata, "block_table", None)
+    dec_bt = getattr(decode, "block_table", None)
+    if torch is not None and isinstance(meta_bt, torch.Tensor) and isinstance(dec_bt, torch.Tensor):
+        if int(dec_bt.data_ptr()) != int(meta_bt.data_ptr()):
+            rows_bt = min(
+                num_decode_tokens, int(dec_bt.shape[0]), int(meta_bt.shape[0])
+            )
+            if rows_bt > 0:
+                dec_bt[:rows_bt].copy_(
+                    meta_bt[:rows_bt].to(device=dec_bt.device, dtype=dec_bt.dtype)
+                )
+    dec_indices = getattr(decode, "indices", None)
+    if torch is not None and isinstance(dec_indices, torch.Tensor):
+        arange = getattr(builder, "arange_buffer", None)
+        if not isinstance(arange, torch.Tensor) or int(arange.numel()) < num_decode_tokens:
+            arange = torch.arange(
+                num_decode_tokens,
+                dtype=dec_indices.dtype,
+                device=dec_indices.device,
+            )
+        dec_indices[:num_decode_tokens].copy_(
+            arange[:num_decode_tokens].to(
+                device=dec_indices.device, dtype=dec_indices.dtype
+            )
+        )
+    per_req_decode_lens = getattr(decode, "per_req_decode_lens", None)
+    if torch is not None and isinstance(per_req_decode_lens, torch.Tensor):
+        per_req_decode_lens.fill_(1)
+    decode_lens = getattr(decode, "decode_lens", None)
+    if torch is not None and isinstance(decode_lens, torch.Tensor):
+        decode_lens.fill_(1)
+
+    # Kimi-K3's packed indexer cache derives its write slots from the block table,
+    # not from manager slots: pinned PR #77292 recomputes them from the runner's
+    # refreshed `input_slot_mapping` on every draft step.
+    is_kimi_packed = hasattr(builder, "slot_mapping_buffer")
+    input_sm = getattr(builder, "input_slot_mapping", None)
+    slot_out = getattr(metadata, "slot_mapping", None)
+    meta_seq = getattr(metadata, "seq_lens", None)
+    if (
+        is_kimi_packed
+        and torch is not None
+        and isinstance(input_sm, torch.Tensor)
+        and isinstance(slot_out, torch.Tensor)
+        and isinstance(meta_bt, torch.Tensor)
+        and isinstance(meta_seq, torch.Tensor)
+    ):
+        from vllm.v1.attention.backends.mla.compressor_utils import (
+            get_compressed_slot_mapping,
+        )
+
+        arange = getattr(builder, "arange_buffer", None)
+        if not isinstance(arange, torch.Tensor) or int(arange.numel()) < num_decode_tokens + 1:
+            arange = torch.arange(
+                num_decode_tokens + 1,
+                dtype=torch.int32,
+                device=meta_seq.device,
+            )
+        get_compressed_slot_mapping(
+            num_decode_tokens,
+            input_sm[:num_decode_tokens],
+            arange[: num_decode_tokens + 1],
+            meta_seq[:num_decode_tokens],
+            meta_bt[:num_decode_tokens],
+            builder.kv_cache_spec.block_size,
+            compress_ratio=1,
+            out=slot_out[:num_decode_tokens],
+            dcp_world_size=int(getattr(builder, "dcp_world_size", 1) or 1),
+            cp_interleave=int(getattr(builder, "cp_kv_cache_interleave_size", 1) or 1),
+        )
     return None
 
 
@@ -2956,6 +3066,27 @@ def _patch_indexer_metadata_builder_cls(builder_cls: Any) -> bool:
         orig_update = getattr(orig_update, "_spark_nemochonk_orig", None)
 
     builder_cls.supports_draft_decode_metadata_update = _IndexerDraftMetaSupportDescriptor()
+
+    orig_build = builder_cls.__dict__.get("build", None)
+    if callable(orig_build) and not getattr(
+        orig_build, "_spark_nemochonk_inplace_indexer_build", False
+    ):
+
+        def wrapped_indexer_builder_build(
+            self: Any, *args: Any, **kwargs: Any
+        ) -> Any:
+            cam = kwargs.get("common_attn_metadata")
+            if cam is None and len(args) >= 2:
+                cam = args[1]
+            input_sm = getattr(cam, "slot_mapping", None)
+            res = orig_build(self, *args, **kwargs)
+            if input_sm is not None:
+                # The runner refreshes this buffer in place before each draft step.
+                self.input_slot_mapping = input_sm
+            return res
+
+        wrapped_indexer_builder_build._spark_nemochonk_inplace_indexer_build = True  # type: ignore[attr-defined]
+        builder_cls.build = wrapped_indexer_builder_build
 
     if callable(orig_init) and not getattr(orig_init, "_spark_nemochonk_inplace_indexer_init", False):
 

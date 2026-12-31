@@ -1,0 +1,5 @@
+UTC Wed Dec 30 15:52:57 UTC 2026
+{"active_seconds": 0, "drained": true, "gateway_drained": true, "id": "ds41f-ring", "is_healthy": true, "last_probe": "2026-12-30T15:52:56.086741+00:00", "load": 0, "queued": 0}
+{"active_seconds": 0, "drained": true, "gateway_drained": true, "id": "ds41f-ring", "is_healthy": true, "last_probe": "2026-12-30T15:52:59.087675+00:00", "load": 0, "queued": 0}
+head_ext_conns:
+0      0      127.0.0.1:8000 127.0.0.1:54510

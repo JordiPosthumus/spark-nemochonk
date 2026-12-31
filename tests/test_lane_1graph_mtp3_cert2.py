@@ -1153,8 +1153,12 @@ class Lane1GraphMtp3Cert2Tests(unittest.TestCase):
         )
 
 
+@pytest.mark.parametrize(
+    "idx_dtype", [torch.int32, torch.int64], ids=["idx32", "idx64"]
+)
 def test_05_end_to_end_3step_gmega_and_gdec_capture_and_multireplay(
     monkeypatch: pytest.MonkeyPatch,
+    idx_dtype: torch.dtype,
 ) -> None:
     """End-to-end 3-step `G_mega` & ragged-tail `G_dec` capture + multi-replay `0-ULP` proof."""
     monkeypatch.setenv("VLLM_NEMOCHONK_LM_HEAD_CERT2", "1")
@@ -1191,7 +1195,7 @@ def test_05_end_to_end_3step_gmega_and_gdec_capture_and_multireplay(
         lib = ctypes.CDLL(str(so_path))
         prev_lib = set_cert2_lib_for_testing(lib)
         try:
-            _run_end_to_end_gmega_suite(monkeypatch, lib)
+            _run_end_to_end_gmega_suite(monkeypatch, lib, idx_dtype=idx_dtype)
         finally:
             set_cert2_lib_for_testing(prev_lib)
 
@@ -1199,6 +1203,8 @@ def test_05_end_to_end_3step_gmega_and_gdec_capture_and_multireplay(
 def _run_end_to_end_gmega_suite(
     monkeypatch: pytest.MonkeyPatch,
     lib: ctypes.CDLL,
+    *,
+    idx_dtype: torch.dtype = torch.int32,
 ) -> None:
     g = torch.Generator().manual_seed(20261231)
     max_num_reqs = 4
@@ -1348,7 +1354,7 @@ def _run_end_to_end_gmega_suite(
                 query_start_loc=torch.zeros((max_num_reqs + 1,), dtype=torch.int32),
             )
             self.hidden_states = torch.zeros((self.max_num_tokens, h_dim), dtype=torch.bfloat16)
-            self.idx_mapping = torch.full((max_num_reqs,), -1, dtype=torch.int32)
+            self.idx_mapping = torch.full((max_num_reqs,), -1, dtype=idx_dtype)
             self.last_token_indices = torch.zeros((max_num_reqs,), dtype=torch.int64)
             self.sample_src_positions = torch.zeros((max_num_reqs,), dtype=torch.int64)
             self.temperature = torch.zeros((max_num_reqs,), dtype=torch.float32)
@@ -1727,8 +1733,9 @@ def _run_end_to_end_gmega_suite(
             uniform_decode: bool,
             num_speculative_tokens: int,
             last_sampled: torch.Tensor | None = None,
+            num_rejected: torch.Tensor | None = None,
         ) -> torch.Tensor:
-            _ = last_sampled
+            _ = last_sampled, num_rejected
             self.current_draft_step.zero_()
             n_r = int(input_batch.num_reqs)
             b_pad = max_num_reqs
@@ -1846,7 +1853,7 @@ def _run_end_to_end_gmega_suite(
     ) -> SimpleNamespace:
         n_r = len(idx_map)
         sp.idx_mapping.fill_(-1)
-        sp.idx_mapping[:n_r] = torch.tensor(idx_map, dtype=torch.int32)
+        sp.idx_mapping[:n_r] = torch.tensor(idx_map, dtype=idx_dtype)
         sp.last_token_indices.zero_()
         sp.last_token_indices[:n_r] = torch.tensor(lti_list, dtype=torch.int64)
         sp.temperature.copy_(torch.tensor(temps, dtype=torch.float32))
@@ -1884,9 +1891,13 @@ def _run_end_to_end_gmega_suite(
             is_draft=True,
         )
         sp._nemochonk_draft_all_greedy_pending = all_greedy
+        batch_seq_lens = torch.zeros(max_num_reqs, dtype=torch.int32)
+        batch_seq_lens[:n_r] = torch.tensor(seq_lens_0, dtype=torch.int32)
         return SimpleNamespace(
             num_reqs=n_r,
             idx_mapping=sp.idx_mapping[:n_r].clone(),
+            seq_lens=batch_seq_lens,
+            num_rejected=torch.zeros(max_num_reqs, dtype=torch.int32),
             sampling_metadata=None,
         )
 
@@ -1914,6 +1925,7 @@ def _run_end_to_end_gmega_suite(
     last_sampled_eos = torch.full((max_num_reqs,), eos_token_id, dtype=torch.int64)
     out1_fused = spec_fused.propose(
         b1_fused,
+        num_rejected=b1_fused.num_rejected,
         num_tokens_step0=16,
         uniform_decode=True,
         num_speculative_tokens=3,
@@ -1931,6 +1943,7 @@ def _run_end_to_end_gmega_suite(
         mp_ref.setenv("VLLM_NEMOCHONK_EOS_DRAFT_STOP", "0")
         out1_ref = spec_ref.propose(
             b1_ref,
+            num_rejected=b1_ref.num_rejected,
             num_tokens_step0=16,
             uniform_decode=True,
             num_speculative_tokens=3,
@@ -1970,6 +1983,7 @@ def _run_end_to_end_gmega_suite(
     eager_events.clear()
     out2_fused = spec_fused.propose(
         b2_fused,
+        num_rejected=b2_fused.num_rejected,
         num_tokens_step0=12,
         uniform_decode=True,
         num_speculative_tokens=2,
@@ -1983,6 +1997,7 @@ def _run_end_to_end_gmega_suite(
         mp_ref.setenv("VLLM_NEMOCHONK_EOS_DRAFT_STOP", "0")
         out2_ref = spec_ref.propose(
             b2_ref,
+            num_rejected=b2_ref.num_rejected,
             num_tokens_step0=12,
             uniform_decode=True,
             num_speculative_tokens=2,
@@ -2012,6 +2027,7 @@ def _run_end_to_end_gmega_suite(
     eager_events.clear()
     out3_fused = spec_fused.propose(
         b3_fused,
+        num_rejected=b3_fused.num_rejected,
         num_tokens_step0=16,
         uniform_decode=True,
         num_speculative_tokens=3,
@@ -2025,6 +2041,7 @@ def _run_end_to_end_gmega_suite(
         mp_ref.setenv("VLLM_NEMOCHONK_EOS_DRAFT_STOP", "0")
         out3_ref = spec_ref.propose(
             b3_ref,
+            num_rejected=b3_ref.num_rejected,
             num_tokens_step0=16,
             uniform_decode=True,
             num_speculative_tokens=3,
@@ -2060,6 +2077,7 @@ def _run_end_to_end_gmega_suite(
     eager_events.clear()
     out4_fused = spec_fused.propose(
         b4_fused,
+        num_rejected=b4_fused.num_rejected,
         num_tokens_step0=11,
         uniform_decode=False,
         num_speculative_tokens=3,
@@ -2075,6 +2093,7 @@ def _run_end_to_end_gmega_suite(
         mp_ref.setenv("VLLM_NEMOCHONK_EOS_DRAFT_STOP", "0")
         out4_ref = spec_ref.propose(
             b4_ref,
+            num_rejected=b4_ref.num_rejected,
             num_tokens_step0=11,
             uniform_decode=False,
             num_speculative_tokens=3,
@@ -2097,6 +2116,7 @@ def _run_end_to_end_gmega_suite(
     prev_mega_cnt = spec_fused._nemochonk_mega_graphs[(4, 4, 3, False)].replay_count
     out5 = spec_fused.propose(
         b5,
+        num_rejected=b5.num_rejected,
         num_tokens_step0=16,
         uniform_decode=True,
         num_speculative_tokens=3,
@@ -2269,7 +2289,9 @@ def _run_end_to_end_gmega_suite(
                 return
             peer_state["b_pad"] = max_num_reqs
             peer_state["s_cap"] = cert2_mod.cert2_effective_survivor_cap(max_num_reqs, tp3)
-            peer_state["idx_ptr"] = spec_tp3_r1.idx_mapping.data_ptr()
+            peer_state["idx_ptr"] = cert2_mod._ensure_spec_idx_mapping_i32(
+                spec_tp3_r1, rows=max_num_reqs
+            ).data_ptr()
             peer_state["temp_ptr"] = spec_tp3_r1.temperature.data_ptr()
             peer_state["minp_ptr"] = minp_buf.data_ptr()
             peer_state["last_hs"] = (
@@ -2290,10 +2312,10 @@ def _run_end_to_end_gmega_suite(
     b_tp1 = _seed_batch_state(spec_tp1_oracle, **common_kw_1)
     b_tp3 = _seed_batch_state(spec_tp3_r1, **common_kw_1)
     out_tp1 = spec_tp1_oracle.propose(
-        b_tp1, num_tokens_step0=16, uniform_decode=True, num_speculative_tokens=3
+        b_tp1, num_rejected=b_tp1.num_rejected, num_tokens_step0=16, uniform_decode=True, num_speculative_tokens=3
     )
     out_tp3 = spec_tp3_r1.propose(
-        b_tp3, num_tokens_step0=16, uniform_decode=True, num_speculative_tokens=3
+        b_tp3, num_rejected=b_tp3.num_rejected, num_tokens_step0=16, uniform_decode=True, num_speculative_tokens=3
     )
     assert torch.equal(out_tp3, out_tp1)
     for req_id in (2, 0):

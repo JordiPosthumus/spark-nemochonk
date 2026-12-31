@@ -598,6 +598,11 @@ static inline bool zs_tc_tma_ptrs_aligned_16(
         : "r"(addr), "r"(expected_arrivals)
         : "memory"
     );
+    // The TMA async proxy is a separate client of this mbarrier.  A CTA barrier
+    // alone does not publish mbarrier.init to that proxy; without this fence a
+    // TMA issued immediately afterwards may wait on an uninitialized barrier
+    // forever (the M=2048 / BM=64 warmup hang on SM121).
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
 #elif !defined(__NVCC__)
     ++g_host_mbar_inits;
     const uint32_t c = expected_arrivals & 0x3FFu;

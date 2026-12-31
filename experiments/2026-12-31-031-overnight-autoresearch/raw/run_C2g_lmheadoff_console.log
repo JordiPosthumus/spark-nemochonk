@@ -1,0 +1,28 @@
+started_utc=2026-12-31T05:21:21Z
+config=config/arm-shared_lmheadoff.local.json sha256=5e3574b79afba55772de6887a7465a67462736e09009bc59a42a348d5408596c
+suite=config/suites/tp3-triangle.json sha256=f383b92ecc56e9d3115a58d1342e07f60d6cd7984c0e25c23e6cab1cac66028a
+git_head=9cd811e9a27fc1f2b413c0eadeaf928c53945a70
+gateway_status:
+[{'id': 'ds41f-ring2', 'drained': False, 'gateway_drained': False, 'queued': 0, 'load': 3, 'is_healthy': True}, {'id': 'ds41f-ring', 'drained': False, 'gateway_drained': False, 'queued': 0, 'load': 0, 'is_healthy': True}]
+external_tcp_8000=0
+pre_boot_thermals_mC:
+Spark6-lan=38300
+Spark4=36800
+Spark5=37700
+loaded_images_before:
+Spark6-lan=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark4=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark5=sha256:91bdcb49e8a49ac9b56bf8b075363e904ff7a60078b22d8d5e62d81932b64318 0.3.1
+starting C2g-lmheadoff-0521 with config/arm-shared_lmheadoff.local.json
+capturing startup log
+startup_health=200
+loaded_images_after:
+Spark6-lan=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark4=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark5=sha256:91bdcb49e8a49ac9b56bf8b075363e904ff7a60078b22d8d5e62d81932b64318 0.3.1
+bench C2g-lmheadoff-0521 suite=config/suites/tp3-triangle.json
+bench_exit=1
+finished_utc=2026-12-31T05:24:04Z
+preflight refusal: first snapshot incomplete: gateway ring 'ds41f-ring' gateway_drained=False (must be true)
+preflight refusal: first snapshot incomplete: gateway ring 'ds41f-ring' drained=False (must be true)
+exit=1

@@ -1,0 +1,11 @@
+{
+  "started_utc": "20261230T222140Z",
+  "duration_s": 180.0,
+  "metric_interval_s": 5.0,
+  "ssh_interval_s": 10.0,
+  "base_url": "http://192.168.100.215:8000",
+  "read_only": true,
+  "notes": "Passive GET /health, GET /metrics, and read-only nvidia-smi via SSH only. No inference requests.",
+  "samples": [],
+  "finished_utc": "20261230T222440Z"
+}

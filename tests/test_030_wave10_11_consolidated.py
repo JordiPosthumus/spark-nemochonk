@@ -1039,9 +1039,12 @@ def test_030_plugin_register_idempotency_recipe_dockerfile_and_wave10_11_probes(
         "VLLM_NEMOCHONK_ROCE_ONESHOT_LOCKED_L2": "1",
         "VLLM_NEMOCHONK_SM121_GDP_FUSED_PREP": "1",
         "VLLM_NEMOCHONK_SM121_GDP_INLINE_CONV": "1",
-        "VLLM_NEMOCHONK_SM121_TMA": "1",
-        "VLLM_NEMOCHONK_SM121_TMA_MOE_TC": "1",
-        "VLLM_NEMOCHONK_SM121_TMA_SPARSE_MQA": "1",
+            "VLLM_NEMOCHONK_SM121_TMA": "1",
+            # e7261bf disabled TMA MoE while the SM121 mbarrier-init hang was
+            # investigated.  The csrc fix adds the required proxy-init fence;
+            # keep the config off until a ring boot validates M=2048/BM=64.
+            "VLLM_NEMOCHONK_SM121_TMA_MOE_TC": "0",
+            "VLLM_NEMOCHONK_SM121_TMA_SPARSE_MQA": "1",
     }
     for k, v in required_030_env.items():
         assert env.get(k) == v, f"Missing or wrong cluster.json env[{k!r}] == {env.get(k)!r} (expected {v!r})"

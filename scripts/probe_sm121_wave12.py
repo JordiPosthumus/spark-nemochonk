@@ -137,6 +137,27 @@ def check_cuobjdump_zero_spills_and_wave12_abis(lib_dir: Path, cuobjdump_bin: st
     if frwr_abi != 5:
         raise RuntimeError(f"Expected libfused_roce_wideresidual.so ABI v5, got {frwr_abi}")
 
+    cert2 = ctypes.CDLL(str(lib_dir / "libcert2_lmhead.so"))
+    cert2.cert2_abi_version.argtypes, cert2.cert2_abi_version.restype = [], ctypes.c_int
+    cert2_abi = int(cert2.cert2_abi_version())
+    if cert2_abi != 4:
+        raise RuntimeError(f"Expected libcert2_lmhead.so ABI v4, got {cert2_abi}")
+    for sym in (
+        "cert2_pack_weights_v4",
+        "cert2_pack_wmeta4_from_planar",
+        "cert2_quant_act_and_screen_v4",
+        "cert2_local_argmax_bf12_v4",
+        "cert2_reduce_rank_argmax_v4",
+    ):
+        if not hasattr(cert2, sym):
+            raise RuntimeError(f"libcert2_lmhead.so missing Wave-13 ABI v4 symbol {sym}")
+
+    zskip = ctypes.CDLL(str(lib_dir / "libzskip.so"))
+    zskip.zs_p1_feature_version.argtypes, zskip.zs_p1_feature_version.restype = [], ctypes.c_int
+    zs_p1_feature = int(zskip.zs_p1_feature_version())
+    if zs_p1_feature != 5:
+        raise RuntimeError(f"Expected libzskip.so zs_p1_feature_version() == 5, got {zs_p1_feature}")
+
     router = ctypes.CDLL(str(router_so))
     router.sm121_router_abi_version.argtypes, router.sm121_router_abi_version.restype = [], ctypes.c_int
     router_abi = int(router.sm121_router_abi_version())
@@ -147,6 +168,8 @@ def check_cuobjdump_zero_spills_and_wave12_abis(lib_dir: Path, cuobjdump_bin: st
     summary["abis"]["bf12ug"] = bf12_abi
     summary["abis"]["sdsa"] = sdsa_abi
     summary["abis"]["frwr"] = frwr_abi
+    summary["abis"]["cert2"] = cert2_abi
+    summary["abis"]["zskip_p1_feature"] = zs_p1_feature
     summary["abis"]["sm121_router"] = router_abi
     summary["bf12ug_has_sm121_tma"] = bf12_tma
     summary["sdsa_has_sm121_tma"] = sdsa_tma
@@ -344,12 +367,30 @@ def _verify_wave12a_12c_tma_tc_doorbell_and_relu2_0ulp(
         else:
             y_unfused = bf12_mod.apply_bf12_tc_gemm_m17_128(packed_w1, xm, lut_u32=lut_w1)
         assert y_unfused is not None
-        inv_c = np.float32(np.float32(1.0) / np.float32(clamp_scale))
-        uf_f32 = y_unfused.detach().cpu().to(torch.float32).numpy()
-        clamped_f32 = (np.float32(clamp_scale) * np.tanh((uf_f32 * inv_c).astype(np.float32)).astype(np.float32)).astype(np.float32)
-        relu_f32 = np.where(np.isnan(clamped_f32), clamped_f32, np.maximum(np.float32(0.0), clamped_f32)).astype(np.float32)
-        y_ref = torch.from_numpy((relu_f32 * relu_f32).astype(np.float32)).to(torch.bfloat16)
-        if not torch.equal(y_fused.detach().cpu().view(torch.uint16), y_ref.view(torch.uint16)):
+        if y_unfused.is_cuda:
+            # Compare against the actual production operator being fused, not
+            # a host NumPy tanh.  At BF16 tie boundaries CUDA `tanhf` (used by
+            # the fused kernel) and NumPy's tanh can differ by 1 FP32 ULP,
+            # which flips the BF16 rounding of a value sitting exactly on a
+            # midpoint (observed at x=5.53125, clamp_scale=16 on GB10).  The
+            # Triton kernel is the vLLM semantic reference this fusion must
+            # match bit-for-bit.  The offline CPU self-test has no vLLM and
+            # keeps the NumPy formula below.
+            from vllm.models.mistral.mistral_large5.nvidia.mlp import (
+                _clamped_relu2 as _production_clamped_relu2,
+            )
+
+            y_ref = _production_clamped_relu2(y_unfused, clamp_scale)
+        else:
+            inv_c = np.float32(np.float32(1.0) / np.float32(clamp_scale))
+            uf_f32 = y_unfused.detach().cpu().to(torch.float32).numpy()
+            clamped_f32 = (np.float32(clamp_scale) * np.tanh((uf_f32 * inv_c).astype(np.float32)).astype(np.float32)).astype(np.float32)
+            relu_f32 = np.where(np.isnan(clamped_f32), clamped_f32, np.maximum(np.float32(0.0), clamped_f32)).astype(np.float32)
+            y_ref = torch.from_numpy((relu_f32 * relu_f32).astype(np.float32)).to(torch.bfloat16)
+        if not torch.equal(
+            y_fused.detach().cpu().view(torch.uint16),
+            y_ref.detach().cpu().view(torch.uint16),
+        ):
             raise RuntimeError(f"Fused ClampedReLU2 w1 0-ULP mismatch at M={m_sub}!")
 
     return {
@@ -705,6 +746,637 @@ def _verify_wave12d_moe_router_and_plugin_0ulp(
     }
 
 
+def _verify_wave13a_local_wideresidual_and_trunk_prologue_0ulp(
+    *,
+    device: Any,
+) -> dict[str, Any]:
+    """Verify Wave-13A (`frwr ABI v5`) 5A local WideResidual + 5B trunk prologue on device."""
+    import torch
+
+    from spark_nemochonk import fused_roce_wideresidual as frwr_mod
+
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise RuntimeError("Wave-13A device probe requires CUDA")
+    h = 5632
+    g = torch.Generator(device="cpu").manual_seed(20261301)
+    checked: dict[str, Any] = {"local_m_rows": [], "read2": [], "trunk_m_rows": []}
+
+    def _assert_u32(got: Any, want: Any, label: str) -> None:
+        if not np.array_equal(got.detach().cpu().view(torch.uint32).numpy(), want.view(np.uint32)):
+            raise RuntimeError(f"Wave-13A {label} 0-ULP mismatch")
+
+    def _assert_u16(got: Any, want: Any, label: str) -> None:
+        if not np.array_equal(got.detach().cpu().view(torch.uint16).numpy(), want):
+            raise RuntimeError(f"Wave-13A {label} 0-ULP mismatch")
+
+    # Frontier 13A.1: local 704-thread in-place / read-only WideResidual (HAS_UPDATE true/false).
+    for m_rows in (1, 24, 683):
+        streams = (torch.randn((m_rows, 3 * h), generator=g, dtype=torch.float32) * 0.6).contiguous()
+        streams[0, 0] = 1e-38
+        streams[0, h] = -1e-38
+        streams[0, 2 * h + 7] = -0.0
+        rl1 = torch.randn((3,), generator=g, dtype=torch.float32).contiguous()
+        w1 = (torch.ones((h,)) + torch.randn((h,), generator=g) * 0.08).to(torch.bfloat16).contiguous()
+        rl2 = torch.randn((3,), generator=g, dtype=torch.float32).contiguous()
+        w2 = (torch.ones((h,)) + torch.randn((h,), generator=g) * 0.08).to(torch.bfloat16).contiguous()
+
+        streams_d = streams.to(dev)
+        rl1_d, w1_d = rl1.to(dev), w1.to(dev)
+        rl2_d, w2_d = rl2.to(dev), w2.to(dev)
+
+        ref_s, ref_n1, ref_n2 = frwr_mod.reference_local_wideresidual_h5632(
+            streams.numpy(),
+            rl1.numpy(),
+            w1.view(torch.uint16).numpy(),
+            1e-5,
+            read_logit2_f32=rl2.numpy(),
+            weight2_bf16_u16=w2.view(torch.uint16).numpy(),
+            eps2=1e-6,
+        )
+        # Read-only (HAS_UPDATE=false): streams must remain untouched.
+        ro = frwr_mod.launch_local_wideresidual_h5632(
+            streams_d,
+            read_logit1=rl1_d,
+            weight1=w1_d,
+            eps1=1e-5,
+            store_normed1=True,
+            read_logit2=rl2_d,
+            weight2=w2_d,
+            eps2=1e-6,
+            store_normed2=True,
+            allow_cpu_for_sim=False,
+        )
+        if ro is None:
+            raise RuntimeError(f"Wave-13A local read-only returned None at M={m_rows}")
+        _assert_u32(streams_d, streams.numpy(), f"local read-only streams M={m_rows}")
+        _assert_u16(ro[1], ref_n1, f"local read-only norm1 M={m_rows}")
+        _assert_u16(ro[2], ref_n2, f"local read-only norm2 M={m_rows}")
+
+        # HAS_UPDATE=true, in-place, with both reads and subnormal/edge data.
+        update = (torch.randn((m_rows, h), generator=g, dtype=torch.float32) * 0.4).to(torch.bfloat16)
+        update[0, 0] = torch.tensor(1e-38, dtype=torch.bfloat16)
+        wl = torch.randn((3,), generator=g, dtype=torch.float32).contiguous()
+        ret = torch.randn((3,), generator=g, dtype=torch.float32).contiguous()
+        streams_upd = streams.clone()
+        streams_upd_d = streams_upd.to(dev)
+        upd_d, wl_d, ret_d = update.to(dev), wl.to(dev), ret.to(dev)
+        ref_su, ref_n1u, ref_n2u = frwr_mod.reference_local_wideresidual_h5632(
+            streams.numpy(),
+            rl1.numpy(),
+            w1.view(torch.uint16).numpy(),
+            1e-5,
+            update_bf16_u16=update.view(torch.uint16).numpy(),
+            write_logit_f32=wl.numpy(),
+            retention_logit_f32=ret.numpy(),
+            max_forget=0.2,
+            read_logit2_f32=rl2.numpy(),
+            weight2_bf16_u16=w2.view(torch.uint16).numpy(),
+            eps2=1e-6,
+        )
+        inplace = frwr_mod.launch_local_wideresidual_h5632(
+            streams_upd_d,
+            update=upd_d,
+            write_logit=wl_d,
+            retention_logit=ret_d,
+            max_forget=0.2,
+            read_logit1=rl1_d,
+            weight1=w1_d,
+            eps1=1e-5,
+            store_normed1=True,
+            read_logit2=rl2_d,
+            weight2=w2_d,
+            eps2=1e-6,
+            store_normed2=True,
+            inplace=True,
+            allow_cpu_for_sim=False,
+        )
+        if inplace is None:
+            raise RuntimeError(f"Wave-13A local in-place returned None at M={m_rows}")
+        _assert_u32(streams_upd_d, ref_su, f"local in-place streams M={m_rows}")
+        _assert_u32(inplace[0], ref_su, f"local in-place returned streams M={m_rows}")
+        _assert_u16(inplace[1], ref_n1u, f"local in-place norm1 M={m_rows}")
+        _assert_u16(inplace[2], ref_n2u, f"local in-place norm2 M={m_rows}")
+        checked["local_m_rows"].append(int(m_rows))
+
+    # Frontier 13A.2: 2-kernel PDL trunk prologue (embedding allreduce -> WideResidual) at TP=3.
+    world, my_rank = 3, 1
+    org_per_rank, num_org_pad, add_per_rank = 16, 4, 6
+    rows_per_rank = org_per_rank + num_org_pad + add_per_rank
+    total_org, total_add = org_per_rank * world, add_per_rank * world
+    rank_tables = [
+        (torch.randn((rows_per_rank, h), generator=g, dtype=torch.float32) * 0.4)
+        .to(torch.bfloat16)
+        .contiguous()
+        for _ in range(world)
+    ]
+    for tab in rank_tables:
+        tab[org_per_rank : org_per_rank + num_org_pad].fill_(float("nan"))
+
+    rd1 = torch.randn((3,), generator=g, dtype=torch.float32).contiguous()
+    wt1 = (torch.ones((h,)) + torch.randn((h,), generator=g) * 0.07).to(torch.bfloat16).contiguous()
+    rd2 = torch.randn((3,), generator=g, dtype=torch.float32).contiguous()
+    wt2 = (torch.ones((h,)) + torch.randn((h,), generator=g) * 0.07).to(torch.bfloat16).contiguous()
+
+    for m_rows in (1, 4, 24):
+        raw_ids = [int((tok * 13 + 5) % (total_org + total_add + 3)) for tok in range(m_rows)]
+        raw_ids[0] = 5 % total_org
+        if m_rows >= 2:
+            raw_ids[1] = total_org + 2
+        if m_rows >= 4:
+            raw_ids[2] = total_org + total_add + 1
+        for id_dtype in (torch.int32, torch.int64):
+            ids_t = torch.tensor(raw_ids, dtype=id_dtype).contiguous()
+            rank_shard_lookups: list[np.ndarray] = []
+            for r in range(world):
+                org_s, org_e = r * org_per_rank, (r + 1) * org_per_rank
+                add_s = total_org + r * add_per_rank
+                add_e = add_s + add_per_rank
+                part = torch.zeros((m_rows, h), dtype=torch.bfloat16)
+                for ti, tid_val in enumerate(raw_ids):
+                    if org_s <= tid_val < org_e:
+                        part[ti] = rank_tables[r][tid_val - org_s]
+                    elif add_s <= tid_val < add_e:
+                        part[ti] = rank_tables[r][org_per_rank + num_org_pad + (tid_val - add_s)]
+                rank_shard_lookups.append(part.view(torch.uint16).numpy())
+
+            red_u16 = frwr_mod.reference_rank_ordered_bf16_allreduce(rank_shard_lookups)
+            red_f32 = frwr_mod._bf16_u16_to_f32(red_u16)
+            ref_streams = np.tile(red_f32, (1, 3))
+            ws_ref, wn1_ref, wn2_ref = frwr_mod.reference_local_wideresidual_h5632(
+                ref_streams,
+                rd1.numpy(),
+                wt1.view(torch.uint16).numpy(),
+                1e-5,
+                read_logit2_f32=rd2.numpy(),
+                weight2_bf16_u16=wt2.view(torch.uint16).numpy(),
+                eps2=1e-6,
+            )
+
+            comm = wave9._LoopbackSparknetDirectComm(world=world, my_rank=my_rank, device=dev)
+            comm.seed_peer_partials(
+                [
+                    torch.from_numpy(part.view(np.uint16)).to(dev).view(torch.bfloat16).contiguous()
+                    for part in rank_shard_lookups
+                ]
+            )
+            embed_mod = SimpleNamespace(
+                weight=rank_tables[my_rank].to(dev).contiguous(),
+                shard_indices=SimpleNamespace(
+                    org_vocab_start_index=my_rank * org_per_rank,
+                    org_vocab_end_index=(my_rank + 1) * org_per_rank,
+                    num_org_vocab_padding=num_org_pad,
+                    added_vocab_start_index=total_org + my_rank * add_per_rank,
+                    added_vocab_end_index=total_org + (my_rank + 1) * add_per_rank,
+                ),
+            )
+            reads = (
+                SimpleNamespace(
+                    readout=SimpleNamespace(read_logit=rd1.to(dev)),
+                    norm=SimpleNamespace(weight=wt1.to(dev), variance_epsilon=1e-5),
+                ),
+                SimpleNamespace(
+                    readout=SimpleNamespace(read_logit=rd2.to(dev)),
+                    norm=SimpleNamespace(weight=wt2.to(dev), variance_epsilon=1e-6),
+                ),
+            )
+            try:
+                res = frwr_mod.try_fused_trunk_prologue(
+                    ids_t.to(dev),
+                    embed_tokens=embed_mod,
+                    reads=reads,
+                    comm_override=comm,
+                    allow_cpu_for_sim=False,
+                )
+            finally:
+                frwr_mod.clear_pinned_streams_state()
+            if res is None:
+                raise RuntimeError(f"Wave-13A trunk prologue returned None at M={m_rows}")
+            ws_got, n1_got, n2_got = res
+            _assert_u32(ws_got, ws_ref, f"trunk streams M={m_rows} dtype={id_dtype}")
+            _assert_u16(n1_got, wn1_ref, f"trunk norm1 M={m_rows} dtype={id_dtype}")
+            _assert_u16(n2_got, wn2_ref, f"trunk norm2 M={m_rows} dtype={id_dtype}")
+            if int(comm.prepare_calls) < 1 or int(comm.finish_calls) < 1:
+                raise RuntimeError("Wave-13A trunk prologue did not use the supplied SparkNet comm")
+        checked["trunk_m_rows"].append(int(m_rows))
+
+    checked["ok"] = True
+    checked["frwr_abi"] = int(frwr_mod.frwr_loaded_abi())
+    return checked
+
+
+def _verify_wave13d_cert2_wmeta4_tma_local_argmax_0ulp(
+    *,
+    cert2_lib: ctypes.CDLL,
+    b12x_w: Any,
+    device: Any,
+) -> dict[str, Any]:
+    """Verify Wave-13D (`cert2 ABI v4`) wmeta4 pack, TMA screen, and greedy local-argmax on device."""
+    import torch
+
+    from spark_nemochonk import cert2_lmhead as cert2_mod
+    from spark_nemochonk.bf12_lossless import pack_exp_lut_u32
+    from spark_nemochonk.cert2_lmhead import (
+        Cert2PackedHead,
+        reference_exact_fp32_dots,
+        reference_pack_cert2_shard,
+    )
+
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise RuntimeError("Wave-13D device probe requires CUDA")
+    prev_lib = cert2_mod.set_cert2_lib_for_testing(cert2_lib)
+    os.environ["VLLM_NEMOCHONK_LM_HEAD_CERT2"] = "1"
+    os.environ["VLLM_NEMOCHONK_CERT2_FUSED_PIPELINE"] = "1"
+    os.environ["VLLM_NEMOCHONK_CERT2_LOCAL_ARGMAX"] = "1"
+    os.environ["VLLM_NEMOCHONK_SM121_TMA_CERT2"] = "1"
+
+    n_padded, n_valid, k_hid = 320, 293, 5632
+    g_cnt = k_hid // 128
+    g = torch.Generator(device="cpu").manual_seed(20261304)
+    w_cpu = (torch.randn((n_padded, k_hid), generator=g, dtype=torch.float32) * 0.08).to(
+        torch.bfloat16
+    )
+    w_cpu[n_valid:] = 0
+    w_bf16 = w_cpu.to(dev).contiguous()
+
+    q_w = cert2_mod._alloc_16b_aligned((n_padded, k_hid), torch.int8, dev)
+    s_w = torch.empty((n_padded, g_cnt), dtype=torch.float32, device=dev)
+    rw_err = torch.empty((n_padded, g_cnt), dtype=torch.float32, device=dev)
+    rw_hat = torch.empty((n_padded, g_cnt), dtype=torch.float32, device=dev)
+    wmeta4 = cert2_mod._alloc_16b_aligned((n_padded, g_cnt, 4), torch.float32, dev)
+    rc = int(
+        cert2_lib.cert2_pack_weights_v4(
+            ctypes.c_void_p(w_bf16.data_ptr()),
+            n_padded,
+            k_hid,
+            ctypes.c_void_p(q_w.data_ptr()),
+            ctypes.c_void_p(s_w.data_ptr()),
+            ctypes.c_void_p(rw_err.data_ptr()),
+            ctypes.c_void_p(rw_hat.data_ptr()),
+            ctypes.c_void_p(wmeta4.data_ptr()),
+            ctypes.c_void_p(0),
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"Wave-13D cert2_pack_weights_v4 failed with CUDA error {rc}")
+
+    ref = reference_pack_cert2_shard(w_cpu, vocab_start=0, n_valid=n_valid)
+    checked: dict[str, Any] = {"m_rows": [], "tma_screen": {}}
+
+    def _assert_f32(got: Any, want: np.ndarray, label: str) -> None:
+        if not np.array_equal(got.detach().cpu().numpy().view(np.uint32), want.view(np.uint32)):
+            raise RuntimeError(f"Wave-13D {label} 0-ULP mismatch")
+        checked.setdefault("checked_f32", []).append(label)
+
+    wmeta4_cpu = wmeta4.detach().cpu()
+    _assert_f32(wmeta4_cpu[..., 0], ref.s_w, "wmeta4.x vs reference s_w")
+    _assert_f32(wmeta4_cpu[..., 1], ref.rw_err, "wmeta4.y vs reference rw_err")
+    _assert_f32(wmeta4_cpu[..., 2], ref.rw_hat_norm, "wmeta4.z vs reference rw_hat_norm")
+    if not bool(torch.all(wmeta4_cpu[..., 3] == 0.0).item()):
+        raise RuntimeError("Wave-13D wmeta4.w must be 0.0f")
+    _assert_f32(s_w, ref.s_w, "s_w vs reference")
+    _assert_f32(rw_err, ref.rw_err, "rw_err vs reference")
+    _assert_f32(rw_hat, ref.rw_hat_norm, "rw_hat_norm vs reference")
+    if int(wmeta4.data_ptr()) & 15:
+        raise RuntimeError("Wave-13D wmeta4 is not 16-byte aligned")
+
+    packed = b12x_w.pack_bf12_csr_weight(w_bf16)
+    lut = pack_exp_lut_u32(packed.exp_lut)
+    bf12_ns = SimpleNamespace(
+        packed_dense=packed.packed_dense.contiguous(),
+        csr_row_ptr=packed.csr_row_ptr.contiguous(),
+        csr_col_val=packed.csr_col_val.contiguous(),
+        exp_lut=packed.exp_lut,
+        lut_u32=lut,
+        n=n_padded,
+        k=k_hid,
+    )
+    cert2_head = Cert2PackedHead(
+        q_w=q_w,
+        s_w=s_w,
+        rw_err=rw_err,
+        rw_hat_norm=rw_hat,
+        n=n_padded,
+        k=k_hid,
+        g=g_cnt,
+        wmeta4=wmeta4,
+    )
+    lm_head = SimpleNamespace(
+        _bf12_csr_weight=bf12_ns,
+        _cert2_packed_head=cert2_head,
+        _cert2_all_gather_fn=None,
+        tp_size=1,
+        shard_indices=SimpleNamespace(
+            org_vocab_start_index=0,
+            num_org_vocab_padding=0,
+        ),
+    )
+    logits_proc = SimpleNamespace(
+        org_vocab_size=n_valid,
+        soft_cap=None,
+        scale=1.0,
+        head_dtype=torch.float32,
+        use_all_gather=True,
+    )
+
+    x64 = (torch.randn((64, k_hid), generator=g, dtype=torch.float32) * 0.9).to(
+        torch.bfloat16
+    ).contiguous()
+    w_full_f32 = w_cpu[:n_valid].float().numpy()
+    ref_logits = reference_exact_fp32_dots(x64.float().numpy(), w_full_f32)
+    ref_argmax = torch.from_numpy(np.argmax(ref_logits, axis=-1).astype(np.int64))
+    x_dev = x64.to(dev)
+    for m in (1, 16, 64):
+        out = cert2_mod.try_cert2_get_top_tokens(
+            logits_proc,
+            lm_head,
+            x_dev[:m].contiguous(),
+        )
+        if out is None:
+            raise RuntimeError(f"Wave-13D try_cert2_get_top_tokens returned None at M={m}")
+        if not torch.equal(out.detach().cpu().reshape(-1), ref_argmax[:m]):
+            raise RuntimeError(
+                f"Wave-13D local argmax mismatch at M={m}: {out.detach().cpu().reshape(-1)[:8].tolist()} "
+                f"vs {ref_argmax[:8].tolist()}"
+            )
+        used_tma = int(cert2_lib.cert2_last_screen_used_tma())
+        expected_tma = 1 if m >= 5 else 0
+        if used_tma != expected_tma:
+            raise RuntimeError(
+                f"Wave-13D TMA screen dispatch mismatch at M={m}: used_tma={used_tma}, expected {expected_tma}"
+            )
+        checked["m_rows"].append(int(m))
+        checked["tma_screen"][str(m)] = used_tma
+
+    cert2_mod.set_cert2_lib_for_testing(prev_lib)
+    checked["ok"] = True
+    checked["cert2_abi"] = int(cert2_lib.cert2_abi_version())
+    return checked
+
+
+def _verify_wave13b_zeroskip_p1_0ulp(
+    *,
+    zskip_lib: ctypes.CDLL,
+    device: Any,
+) -> dict[str, Any]:
+    """Verify Wave-13B (`zs_p1_feature_version() == 5`) P_GRID=1 zero-skip SIMT path on device."""
+    import torch
+
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise RuntimeError("Wave-13B device probe requires CUDA")
+    ptr, num, cf, csz = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_size_t
+    zskip_lib.zs_abi_version.restype, zskip_lib.zs_abi_version.argtypes = num, []
+    zskip_lib.zs_p1_feature_version.restype, zskip_lib.zs_p1_feature_version.argtypes = num, []
+    zskip_lib.zs_has_sm121_tma.restype, zskip_lib.zs_has_sm121_tma.argtypes = num, []
+    zskip_lib.zs_bytes.restype, zskip_lib.zs_bytes.argtypes = csz, [num, num, num]
+    zskip_lib.zs_slot_bytes.restype, zskip_lib.zs_slot_bytes.argtypes = csz, [num]
+    zskip_lib.zs_sum_floats.restype, zskip_lib.zs_sum_floats.argtypes = csz, [num]
+    zskip_lib.zs_build.restype, zskip_lib.zs_build.argtypes = num, [ptr, ptr, ptr, ptr, num, num, ptr]
+    zskip_lib.zs_fc1.restype, zskip_lib.zs_fc1.argtypes = num, [
+        ptr, num, ptr, ptr, ptr, ptr, ptr, num, num, num, num, num, ptr
+    ]
+    zskip_lib.zs_run.restype, zskip_lib.zs_run.argtypes = num, [
+        ptr, ptr, ptr, ptr, num, ptr, ptr, ptr, num, num, num, num, num, cf, ptr
+    ]
+    if int(zskip_lib.zs_abi_version()) != 3:
+        raise RuntimeError("Wave-13B expected zskip ABI v3")
+    if int(zskip_lib.zs_p1_feature_version()) != 5:
+        raise RuntimeError("Wave-13B expected zs_p1_feature_version() == 5")
+    if int(zskip_lib.zs_has_sm121_tma()) != 1:
+        raise RuntimeError("Wave-13B expected zs_has_sm121_tma() == 1")
+
+    e2m1 = np.array(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=np.float32,
+    )
+
+    def _bf16_to_f32(u16: np.ndarray) -> np.ndarray:
+        return (np.asarray(u16, dtype=np.uint32) << np.uint32(16)).view(np.float32)
+
+    def _f32_to_bf16(x: np.ndarray) -> np.ndarray:
+        x = np.ascontiguousarray(x, dtype=np.float32)
+        u = x.view(np.uint32)
+        lsb = (u >> np.uint32(16)) & np.uint32(1)
+        out = ((u + np.uint32(0x7FFF) + lsb) >> np.uint32(16)).astype(np.uint16)
+        nan = np.isnan(x)
+        if np.any(nan):
+            out[nan] = ((u[nan] >> np.uint32(16)) | np.uint32(0x0040)).astype(np.uint16)
+        return out
+
+    k_dim, e_cnt, topk, n_dim, p_parts, clamp_s = 1536, 4, 2, 768, 3, 12.0
+    kt1, nt1 = k_dim // 128, n_dim // 256
+    gp = (n_dim // 32) // p_parts
+    np_cols = gp * 32
+    g_groups = n_dim // 32
+    rng = np.random.default_rng(20261311)
+    w1_u8 = rng.integers(0, 256, size=(e_cnt * nt1 * kt1 * 16384,), dtype=np.uint8)
+    # Zero two tile groups to exercise whole-partition skipping in fc1.
+    w1_u8.reshape(e_cnt, nt1, kt1, 4, 8, 32 * 16)[:, :2, :, :, :, :] = 0
+    sf1_u8 = rng.integers(123, 130, size=(e_cnt * nt1 * kt1 * 1024,), dtype=np.uint8)
+    w2_raw = rng.integers(0, 256, size=(int(zskip_lib.zs_bytes(e_cnt, 0, n_dim)),), dtype=np.uint8)
+    sfb_raw = rng.integers(123, 130, size=(int(zskip_lib.zs_bytes(e_cnt, 1, n_dim)),), dtype=np.uint8)
+
+    w1_d = torch.from_numpy(w1_u8).to(dev)
+    sf1_d = torch.from_numpy(sf1_u8).to(dev)
+    w2_d = torch.from_numpy(w2_raw).to(dev)
+    sfb_d = torch.from_numpy(sfb_raw).to(dev)
+    col_w_d = torch.empty_like(w2_d)
+    own_s_d = torch.empty_like(sfb_d)
+    rc = int(
+        zskip_lib.zs_build(
+            ptr(w2_d.data_ptr()),
+            ptr(sfb_d.data_ptr()),
+            ptr(col_w_d.data_ptr()),
+            ptr(own_s_d.data_ptr()),
+            e_cnt,
+            n_dim,
+            ptr(0),
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"Wave-13B zs_build failed with CUDA error {rc}")
+    col_w_u8 = col_w_d.detach().cpu().numpy()
+    own_s_u8 = own_s_d.detach().cpu().numpy()
+
+    w1_u32 = w1_u8.view(np.uint32)
+    sf1_u32 = sf1_u8.view(np.uint32)
+    w1_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    w2_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+    def _decode_w1(eid: int) -> tuple[np.ndarray, np.ndarray]:
+        cached = w1_cache.get(eid)
+        if cached is not None:
+            return cached
+        w1_e = w1_u32[eid * nt1 * kt1 * 4096 : (eid + 1) * nt1 * kt1 * 4096].reshape(
+            nt1, kt1, 4, 8, 8, 4, 4
+        )
+        sf_e = sf1_u32[eid * nt1 * kt1 * 256 : (eid + 1) * nt1 * kt1 * 256].reshape(
+            nt1, kt1, 8, 4, 8
+        )
+        shifts_j = (np.arange(8, dtype=np.uint32) * np.uint32(4)).reshape(1, 1, 1, 1, 1, 1, 1, 8)
+        nibs = ((w1_e[..., None] >> shifts_j) & np.uint32(0xF)).astype(np.uint8)
+        unscaled = e2m1[nibs.transpose(0, 3, 6, 4, 1, 2, 5, 7)].reshape(n_dim, kt1, 4, 4, 8)
+        shifts_k = (np.arange(4, dtype=np.uint32) * np.uint32(8)).reshape(1, 1, 1, 1, 1, 4)
+        sc_u8 = ((sf_e[..., None] >> shifts_k) & np.uint32(0xFF)).astype(np.uint32)
+        scales = (sc_u8.transpose(0, 2, 3, 4, 1, 5) << np.uint32(23)).view(np.float32).reshape(
+            n_dim, kt1, 4
+        )
+        w1_cache[eid] = (unscaled, scales)
+        return unscaled, scales
+
+    def _decode_w2(eid: int) -> tuple[np.ndarray, np.ndarray]:
+        cached = w2_cache.get(eid)
+        if cached is not None:
+            return cached
+        col_e = col_w_u8[eid * n_dim * 768 : (eid + 1) * n_dim * 768].reshape(n_dim, 768)
+        own_e = own_s_u8[eid * g_groups * k_dim : (eid + 1) * g_groups * k_dim].reshape(
+            g_groups, k_dim
+        )
+        nibs = np.empty((n_dim, k_dim), dtype=np.uint8)
+        nibs[:, 0::2] = col_e & np.uint8(0x0F)
+        nibs[:, 1::2] = (col_e >> np.uint8(4)) & np.uint8(0x0F)
+        unscaled_w2 = e2m1[nibs]
+        scales_w2 = (np.repeat(own_e, 32, axis=0).astype(np.uint32) << np.uint32(23)).view(
+            np.float32
+        )
+        pair = (unscaled_w2, scales_w2)
+        w2_cache[eid] = pair
+        return pair
+
+    checked: dict[str, Any] = {"m_rows": [], "n_dim": n_dim, "p_parts": p_parts}
+    for m_tokens in (1, 4, 12, 16):
+        rt = m_tokens * topk
+        g2 = torch.Generator(device="cpu").manual_seed(20261320 + m_tokens)
+        a_f32 = (torch.randn((m_tokens, k_dim), generator=g2, dtype=torch.float32) * 0.65).numpy()
+        a_bf16_u16 = _f32_to_bf16(a_f32)
+        ids_i32 = rng.integers(0, e_cnt, size=(rt,), dtype=np.int32)
+        rw_f32 = rng.uniform(0.05, 0.40, size=(rt,)).astype(np.float32)
+        a_f32_ref = _bf16_to_f32(a_bf16_u16)
+
+        # Exact FC1 pre-activation reference.
+        fc1_y = np.zeros((rt, n_dim), dtype=np.float32)
+        for r in range(rt):
+            eid = int(ids_i32[r])
+            if eid < 0 or eid >= e_cnt:
+                continue
+            tok = r // topk
+            x_row = a_f32_ref[tok].reshape(kt1, 4, 4, 8)
+            w1_unscaled, w1_scales = _decode_w1(eid)
+            cg_acc = np.zeros((n_dim, 4), dtype=np.float32)
+            for kt_i in range(kt1):
+                for k_i in range(4):
+                    b_slice = w1_unscaled[:, kt_i, k_i]
+                    x_slice = x_row[kt_i, k_i]
+                    dot = (b_slice[:, :, 0] * x_slice[None, :, 0]).astype(np.float32)
+                    for j_i in range(1, 8):
+                        dot = np.float32(
+                            dot + np.float32(b_slice[:, :, j_i] * x_slice[None, :, j_i])
+                        )
+                    sc_slice = w1_scales[:, kt_i, k_i : k_i + 1]
+                    cg_acc = np.float32(cg_acc + np.float32(sc_slice * dot))
+            fc1_y[r] = np.float32(np.float32(cg_acc[:, 0] + cg_acc[:, 1]) + np.float32(cg_acc[:, 2] + cg_acc[:, 3]))
+
+        # Activation with the same CUDA `tanhf` -> BF16 -> square -> BF16 rounding as the kernel.
+        fc1_t = torch.from_numpy(fc1_y).to(dev)
+        s_t = torch.tensor(clamp_s, dtype=torch.float32, device=dev)
+        inv_s = torch.tensor(float(np.float32(1.0) / np.float32(clamp_s)), dtype=torch.float32, device=dev)
+        t_val = s_t * torch.tanh(fc1_t * inv_s)
+        t_bf16 = t_val.to(torch.bfloat16)
+        c_t = t_bf16.to(torch.float32)
+        sq_t = (c_t * c_t).to(torch.bfloat16)
+        act_t = torch.where(fc1_t > 0, sq_t, torch.zeros_like(sq_t))
+        act_u16 = act_t.detach().cpu().view(torch.uint16).numpy()
+        act_f32 = _bf16_to_f32(act_u16)
+
+        # Exact P_GRID=1 sparse_w2 / fc2 reference.
+        route_tot = np.zeros((rt, k_dim), dtype=np.float32)
+        for r in range(rt):
+            eid = int(ids_i32[r])
+            if eid < 0 or eid >= e_cnt:
+                continue
+            w2_unscaled, w2_scales = _decode_w2(eid)
+            r_weight = np.float32(rw_f32[r])
+            tot_r = np.zeros((k_dim,), dtype=np.float32)
+            for part in range(p_parts):
+                c0 = part * np_cols
+                gp_valid = min(gp, max(0, (n_dim - c0) >> 5))
+                if gp_valid <= 0:
+                    break
+                part_act = act_f32[r, c0 : c0 + gp_valid * 32]
+                if not np.any(part_act != np.float32(0.0)):
+                    continue
+                red_w = np.zeros((4, k_dim), dtype=np.float32)
+                for w in range(4):
+                    for g_i in range(gp_valid):
+                        base_c = c0 + g_i * 32 + w * 8
+                        for bit in range(8):
+                            col = base_c + bit
+                            xv = act_f32[r, col]
+                            if xv != np.float32(0.0):
+                                xs = np.float32(xv * w2_scales[col])
+                                red_w[w] = np.float32(
+                                    red_w[w] + np.float32(w2_unscaled[col] * xs)
+                                )
+                p_sum = np.zeros((k_dim,), dtype=np.float32)
+                for w in range(4):
+                    p_sum = np.float32(p_sum + red_w[w])
+                tot_r = np.float32(tot_r + np.float32(p_sum * r_weight))
+            route_tot[r] = tot_r
+
+        tok_sum = np.zeros((m_tokens, k_dim), dtype=np.float32)
+        for j in range(topk):
+            for tok in range(m_tokens):
+                tok_sum[tok] = np.float32(tok_sum[tok] + route_tot[tok * topk + j])
+        ref_bf16 = _f32_to_bf16(tok_sum)
+
+        ids_d = torch.from_numpy(ids_i32).to(dev)
+        rw_d = torch.from_numpy(rw_f32).to(dev)
+        a_d = torch.from_numpy(a_bf16_u16).view(torch.bfloat16).to(dev)
+        slots_d = torch.zeros(int(zskip_lib.zs_slot_bytes(rt)), dtype=torch.uint8, device=dev)
+        sums_d = torch.zeros(int(zskip_lib.zs_sum_floats(rt)), dtype=torch.float32, device=dev)
+        inter_d = torch.empty((rt * n_dim,), dtype=torch.float32, device=dev)
+        out_d = torch.empty((m_tokens, k_dim), dtype=torch.bfloat16, device=dev)
+        rc = int(
+            zskip_lib.zs_fc1(
+                ptr(ids_d.data_ptr()), 0,
+                ptr(slots_d.data_ptr()), ptr(a_d.data_ptr()),
+                ptr(w1_d.data_ptr()), ptr(sf1_d.data_ptr()),
+                ptr(inter_d.data_ptr()),
+                rt, topk, e_cnt, n_dim, n_dim,
+                ptr(0),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"Wave-13B zs_fc1 failed with CUDA error {rc}")
+        rc = int(
+            zskip_lib.zs_run(
+                ptr(inter_d.data_ptr()), ptr(col_w_d.data_ptr()), ptr(own_s_d.data_ptr()),
+                ptr(ids_d.data_ptr()), 0, ptr(rw_d.data_ptr()),
+                ptr(sums_d.data_ptr()), ptr(out_d.data_ptr()),
+                rt, topk, e_cnt, n_dim, n_dim,
+                float(clamp_s), ptr(0),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"Wave-13B zs_run failed with CUDA error {rc}")
+        torch.cuda.synchronize(dev)
+        got_u16 = out_d.detach().cpu().view(torch.uint16).numpy()
+        if not np.array_equal(got_u16, ref_bf16):
+            bad = np.argwhere(got_u16 != ref_bf16)
+            r0, c0 = (int(x) for x in bad[0])
+            raise RuntimeError(
+                f"Wave-13B P_GRID=1 0-ULP mismatch at M={m_tokens} ({bad.shape[0]} elements), "
+                f"first ({r0},{c0}): 0x{int(got_u16[r0, c0]):04x} vs 0x{int(ref_bf16[r0, c0]):04x}"
+            )
+        checked["m_rows"].append(int(m_tokens))
+
+    checked["ok"] = True
+    checked["zs_p1_feature_version"] = int(zskip_lib.zs_p1_feature_version())
+    return checked
+
+
 def run_offline_self_test() -> dict[str, Any]:
     """Compile all Wave-12 C++17 host simulators and prove `0-ULP` across Frontiers 12A, 12B, 12C, & 12D."""
     cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
@@ -876,6 +1548,16 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["VLLM_NEMOCHONK_BF12_UNPACK_LIB"] = str(args.lib_dir / "libbf12_unpack_gemm.so")
     os.environ["VLLM_NEMOCHONK_FUSED_ROCE_LIB"] = str(args.lib_dir / "libfused_roce_wideresidual.so")
     os.environ["VLLM_NEMOCHONK_MOE_ROUTER_LIB"] = str(args.lib_dir / "libsm121_moe_router.so")
+    # Probe the canonical repaired defaults plus the active Wave-13 flags.
+    os.environ["VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB"] = "0"
+    os.environ["VLLM_NEMOCHONK_L2_PIN_STREAMS"] = "0"
+    os.environ["VLLM_NEMOCHONK_MTP_SHARED_CERT2"] = "0"
+    os.environ["VLLM_NEMOCHONK_SM121_INDEXER"] = "0"
+    os.environ["VLLM_NEMOCHONK_SM121_TMA_MOE_TC"] = "0"
+    os.environ["VLLM_NEMOCHONK_AOT_LOCAL_WIDERESIDUAL"] = "1"
+    os.environ["VLLM_NEMOCHONK_FUSED_TRUNK_PROLOGUE"] = "1"
+    os.environ["VLLM_NEMOCHONK_CERT2_LOCAL_ARGMAX"] = "1"
+    os.environ["VLLM_NEMOCHONK_SM121_TMA_CERT2"] = "1"
     bf12_mod.reset_bf12_unpack_gemm_lib_cache()
     frwr_mod.reset_fused_roce_wr_lib_cache()
     router_mod.reset_sm121_moe_router_lib_cache()
@@ -883,11 +1565,20 @@ def main(argv: list[str] | None = None) -> int:
     dsa_cdll = ctypes.CDLL(str(args.lib_dir / "libsm121_dsa_indexer.so"))
     frwr_cdll = ctypes.CDLL(str(args.lib_dir / "libfused_roce_wideresidual.so"))
     router_cdll = ctypes.CDLL(str(args.lib_dir / "libsm121_moe_router.so"))
+    cert2_cdll = ctypes.CDLL(str(args.lib_dir / "libcert2_lmhead.so"))
+    zskip_cdll = ctypes.CDLL(str(args.lib_dir / "libzskip.so"))
 
     rep_12a_12c = _verify_wave12a_12c_tma_tc_doorbell_and_relu2_0ulp(b12x_w=b12x_live, device=dev)
     rep_12b = _verify_wave12b_tma_indexer_and_qquant_0ulp(dsa_lib=dsa_cdll, device=dev)
     rep_12c = _verify_wave12c_direct_sp_collectives_host_0ulp(frwr_cdll)
     rep_12d = _verify_wave12d_moe_router_and_plugin_0ulp(router_lib=router_cdll, device=dev)
+    rep_13a = _verify_wave13a_local_wideresidual_and_trunk_prologue_0ulp(device=dev)
+    rep_13b = _verify_wave13b_zeroskip_p1_0ulp(zskip_lib=zskip_cdll, device=dev)
+    rep_13d = _verify_wave13d_cert2_wmeta4_tma_local_argmax_0ulp(
+        cert2_lib=cert2_cdll,
+        b12x_w=b12x_live,
+        device=dev,
+    )
     torch.cuda.synchronize(dev)
 
     elapsed = time.perf_counter() - t_start
@@ -908,6 +1599,9 @@ def main(argv: list[str] | None = None) -> int:
         "frontier_12b_tma_indexer_v4": rep_12b,
         "frontier_12c_direct_sp_collectives": rep_12c,
         "frontier_12d_aot_moe_router": rep_12d,
+        "frontier_13a_local_wideresidual_and_trunk_prologue": rep_13a,
+        "frontier_13b_zeroskip_p1": rep_13b,
+        "frontier_13d_cert2_wmeta4_tma_local_argmax": rep_13d,
     }
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -916,8 +1610,9 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
         )
     print(
-        f"[probe_sm121_wave12] SM121a Wave-12 (0.3.2) probe PASSED in {elapsed:.2f}s on {dev_name}: "
-        f"8 CUDA .so libs 0 spills, ABIs {spills['abis']}, TMA(bf12=1,sdsa=1,zskip=1), 12A/12B/12C/12D 0-ULP."
+        f"[probe_sm121_wave12] SM121a Wave-12+13 (0.3.2) probe PASSED in {elapsed:.2f}s on {dev_name}: "
+        f"8 CUDA .so libs 0 spills, ABIs {spills['abis']}, TMA(bf12=1,sdsa=1,zskip=1), "
+        f"12A/12B/12C/12D and 13A/13B/13D 0-ULP."
     )
     return 0
 

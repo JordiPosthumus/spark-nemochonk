@@ -1,0 +1,15 @@
+2026-12-30T22:50:32Z
+--- spark status ---
+rank 0 (Spark6-lan): exited MemAvailable=117.4GiB
+rank 1 (Spark4): running MemAvailable=7.3GiB
+rank 2 (Spark5): running MemAvailable=7.3GiB
+api (http://192.168.100.215:8000/health): not ready (<urlopen error [Errno 61] Connection refused>)
+--- head inspect ---
+[inspect]
+Status=exited ExitCode=137 OOM=false Started=2026-12-30T17:55:30.827556762Z Finished=2026-12-30T22:39:36.768875581Z
+[events]
+2026-12-30T18:39:35.414932380-04:00 container kill
+2026-12-30T18:39:36.796088387-04:00 container die
+[logs]
+2026-12-30T22:39:35.283633036Z INFO:     127.0.0.1:41004 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-30T22:39:35.283657020Z INFO:     127.0.0.1:50766 - "POST /v1/chat/completions HTTP/1.1" 200 OK

@@ -1,0 +1,10 @@
+2026-12-30T22:53:08Z
+--- ring status ---
+rank 0 (Spark6-lan): running MemAvailable=6.4GiB
+rank 1 (Spark4): running MemAvailable=8.2GiB
+rank 2 (Spark5): running MemAvailable=7.2GiB
+api (http://192.168.100.215:8000/health): HTTP 200
+--- containers ---
+Spark6-lan image=spark-nemochonk:0.1.2 Status=running Started=2026-12-30T22:50:43.265428844Z
+Spark4 image=spark-nemochonk:0.1.2 Status=running Started=2026-12-30T22:50:39.980532244Z
+Spark5 image=spark-nemochonk:0.1.2 Status=running Started=2026-12-30T22:50:38.130667523Z

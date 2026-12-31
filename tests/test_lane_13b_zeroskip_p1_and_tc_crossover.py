@@ -1198,7 +1198,10 @@ class Lane13BZeroSkipP1AndTcCrossoverTests(unittest.TestCase):
         cluster_env = expected_environment(cluster, nodes["nodes"][0])
         self.assertEqual(cluster_env.get("VLLM_NEMOCHONK_ZERO_SKIP_ROWS"), "16")
         self.assertEqual(cluster_env.get("VLLM_NEMOCHONK_ZERO_SKIP_TC_FC2"), "1")
-        self.assertEqual(cluster_env.get("VLLM_NEMOCHONK_SM121_TMA_MOE_TC"), "1")
+        # Canonical Ring 1 keeps the unresolved TMA MoE path gated off. The
+        # M=17..48 TMA TC crossover below is therefore exercised only under an
+        # explicit diagnostic override, never as a shipped default.
+        self.assertEqual(cluster_env.get("VLLM_NEMOCHONK_SM121_TMA_MOE_TC"), "0")
         self.assertEqual(cluster_env.get("VLLM_NEMOCHONK_SM121_TMA"), "1")
 
         # 1. Verify default `zero_skip_max_rows() == 16` when env vars are unset, plus overrides:
@@ -1378,6 +1381,9 @@ class Lane13BZeroSkipP1AndTcCrossoverTests(unittest.TestCase):
             with contextlib.ExitStack() as stack:
                 stack.enter_context(mock.patch.dict(sys.modules, fake_mods))
                 dispatch_env = dict(cluster_env)
+                # Diagnostic-only override: canonical config keeps TMA MoE off;
+                # this suite still validates the 13B TMA TC crossover geometry.
+                dispatch_env["VLLM_NEMOCHONK_SM121_TMA_MOE_TC"] = "1"
                 dispatch_env["VLLM_NEMOCHONK_ZERO_SKIP_LIB"] = str(self.zskip_sm121_so)
                 # Drive dispatch from the REAL cluster-loaded environment (including its
                 # `VLLM_NEMOCHONK_ZERO_SKIP_ROWS=16`), not from a test-local override.

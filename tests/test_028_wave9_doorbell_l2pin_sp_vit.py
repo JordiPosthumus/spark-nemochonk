@@ -429,6 +429,24 @@ def test_track9a_sp_geometry_tile_invariance_dispatch_guards_and_tp3_0ulp(
     assert sp_mod.should_use_sp_residual_prefill(warmed_model, 2048, tp_group=fake_tp) is False
     monkeypatch.setenv("VLLM_NEMOCHONK_SP_RESIDUAL_PREFILL", "1")
 
+    # One-time activation proof line (so saved logs show actual SP dispatch):
+    activation_logs: list[tuple[str, tuple[object, ...]]] = []
+    monkeypatch.setattr(sp_mod, "_SP_PREFILL_ACTIVATION_LOGGED", False)
+    monkeypatch.setattr(
+        sp_mod.logger,
+        "info",
+        lambda msg, *args: activation_logs.append((msg, args)),
+    )
+    sp_mod._log_sp_prefill_activation_once(
+        2048, m_pad=2049, m_shard=683, tp_size=3, tp_rank=1
+    )
+    sp_mod._log_sp_prefill_activation_once(
+        2048, m_pad=2049, m_shard=683, tp_size=3, tp_rank=1
+    )
+    assert len(activation_logs) == 1
+    assert "custom SP prefill active" in activation_logs[0][0]
+    assert activation_logs[0][1][:5] == (2048, 2049, 683, 3, 1)
+
     # 3. Full 3-rank `TP=3` `[2048 -> 2049 -> 3x683]` & `[512 -> 513 -> 3x171]` `0-ULP` proof:
     rep = wave9.verify_track9a_sp_prefill_0ulp(device="cpu")
     assert rep["ok"] is True
@@ -492,8 +510,8 @@ def test_wave9_028_standing_invariants_23_patches_immutability_and_probe_selftes
     expected_wave9_env = {
         "VLLM_HUMMING_BATCH_INVARIANT": "1",
         "VLLM_NEMOCHONK_BF12_VIT": "1",
-        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "18",
-        "VLLM_NEMOCHONK_L2_PIN_STREAMS": "1",
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": "0",
         "VLLM_NEMOCHONK_L2_PIN_STREAMS_MAX_M": "48",
         "VLLM_NEMOCHONK_MOE_DOORBELL_FIRST": "1",
         "VLLM_NEMOCHONK_SP_RESIDUAL_MIN_TOKENS": "512",

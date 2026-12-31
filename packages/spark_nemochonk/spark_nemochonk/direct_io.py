@@ -1530,6 +1530,10 @@ class DirectShardSession:
                         if active_filter is None or active_filter(name):
                             yield name, t
                     continue
+                raise RuntimeError(
+                    f"Unsupported safetensors dtype in {shard_path} and no "
+                    "fallback iterator factory is available"
+                )
 
             if fd < 0:
                 fd, is_direct, fsize = self._open_shard(shard_path)
@@ -1868,8 +1872,16 @@ def direct_safetensors_weights_iterator(
     )
     pool = lib.dp_pool_create(threads, slot_bytes, try_pin)
     if not pool:
-        if fallback_iterator_factory is not None:
-            yield from page_cache_safe_safetensors_iterator(files, fallback_iterator_factory)
+        if fallback_iterator_factory is None:
+            raise RuntimeError(
+                "direct safetensors pool creation failed and no fallback iterator "
+                "factory is available"
+            )
+        yield from _legacy_safetensors_weights_iterator(
+            files,
+            fallback_iterator_factory,
+            active_filter=active_filter,
+        )
         return
 
     t0 = time.perf_counter()
@@ -1918,6 +1930,11 @@ def direct_safetensors_weights_iterator(
                     lib.dp_close_shard(fd, is_direct_c.value)
                     raise OSError(-rc, f"Failed reading header length from {shard_path}")
                 (hdr_len,) = struct.unpack("<Q", bytes(len_buf))
+                if hdr_len > (100 << 20) or hdr_len > fsize_c.value - 8:
+                    lib.dp_close_shard(fd, is_direct_c.value)
+                    raise ValueError(
+                        f"Invalid safetensors header length {hdr_len} in {shard_path}"
+                    )
                 hdr_buf = (ctypes.c_uint8 * hdr_len)()
                 rc = lib.dp_read_exact_range(
                     pool,
@@ -1931,7 +1948,11 @@ def direct_safetensors_weights_iterator(
                 if rc != 0:
                     lib.dp_close_shard(fd, is_direct_c.value)
                     raise OSError(-rc, f"Failed reading header JSON from {shard_path}")
-                cached_hdr = _parse_header_bytes(bytes(hdr_buf), int(fsize_c.value))
+                try:
+                    cached_hdr = _parse_header_bytes(bytes(hdr_buf), int(fsize_c.value))
+                except Exception:
+                    lib.dp_close_shard(fd, is_direct_c.value)
+                    raise
                 with _HEADER_CACHE_LOCK:
                     _HEADER_CACHE[cache_key] = cached_hdr
 
@@ -1950,13 +1971,18 @@ def direct_safetensors_weights_iterator(
                 if fd >= 0:
                     lib.dp_close_shard(fd, is_direct_c.value)
                     fd = -1
-                if fallback_iterator_factory is not None:
-                    for name, t in page_cache_safe_safetensors_iterator(
-                        [shard_path], fallback_iterator_factory
-                    ):
-                        if active_filter is None or active_filter(name):
-                            yield name, t
-                    continue
+                if fallback_iterator_factory is None:
+                    raise RuntimeError(
+                        f"Unsupported safetensors dtype in {shard_path} and no "
+                        "fallback iterator factory is available"
+                    )
+                for name, t in _legacy_safetensors_weights_iterator(
+                    [shard_path],
+                    fallback_iterator_factory,
+                    active_filter=active_filter,
+                ):
+                    yield name, t
+                continue
 
             if fd < 0:
                 fd = lib.dp_open_shard(
@@ -2097,7 +2123,15 @@ def _python_pread_safetensors_iterator(
 
     if not hasattr(os, "pread"):
         if fallback_iterator_factory is not None:
-            yield from fallback_iterator_factory(files)
+            yield from _legacy_safetensors_weights_iterator(
+                files,
+                fallback_iterator_factory,
+                active_filter=active_filter,
+            )
+        else:
+            raise RuntimeError(
+                "os.pread is unavailable and no fallback iterator factory is provided"
+            )
         return
 
     chunk_sz = 4 << 20
@@ -2153,28 +2187,27 @@ def _python_pread_safetensors_iterator(
                 os.close(fd)
 
 
-def page_cache_safe_safetensors_iterator(
+def _legacy_safetensors_weights_iterator(
     hf_weights_files: Iterable[str],
     inner_iterator_factory: Any,
+    *,
+    active_filter: Callable[[str], bool] | None = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Yield `(name, tensor)` via parallel `O_DIRECT`/`pread` (or legacy `fadvise` when disabled)."""
+    """Terminal legacy iterator: never re-enters the direct-loader dispatcher."""
     files = list(hf_weights_files)
-    if os.environ.get("VLLM_NEMOCHONK_DIRECT_LOADER", "1") == "1":
-        yield from direct_safetensors_weights_iterator(
-            files,
-            fallback_iterator_factory=inner_iterator_factory,
-        )
-        return
-
     enabled = os.environ.get("VLLM_NEMOCHONK_FADVISE_DONTNEED", "1") == "1"
     if not enabled or not hasattr(os, "posix_fadvise"):
-        yield from inner_iterator_factory(files)
+        for name, tensor in inner_iterator_factory(files):
+            if active_filter is None or active_filter(name):
+                yield name, tensor
         return
 
     dropped = 0
     for shard_path in files:
         bytes_seen = 0
         for name, tensor in inner_iterator_factory([shard_path]):
+            if active_filter is not None and not active_filter(name):
+                continue
             materialized = (
                 tensor.clone() if tensor.device.type == "cpu" else tensor
             )
@@ -2191,6 +2224,25 @@ def page_cache_safe_safetensors_iterator(
             "Spark NemoChonk direct-fadvise loader: evicted page cache across %d safetensors shards.",
             dropped,
         )
+
+
+def page_cache_safe_safetensors_iterator(
+    hf_weights_files: Iterable[str],
+    inner_iterator_factory: Any,
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yield `(name, tensor)` via parallel `O_DIRECT`/`pread` (or legacy `fadvise` when disabled)."""
+    files = list(hf_weights_files)
+    if os.environ.get("VLLM_NEMOCHONK_DIRECT_LOADER", "1") == "1":
+        yield from direct_safetensors_weights_iterator(
+            files,
+            fallback_iterator_factory=inner_iterator_factory,
+        )
+        return
+    yield from _legacy_safetensors_weights_iterator(
+        files,
+        inner_iterator_factory,
+        active_filter=_ACTIVE_TENSOR_FILTER.get(),
+    )
 
 
 def _tensor_filter_for_model(model: Any) -> Callable[[str], bool] | None:

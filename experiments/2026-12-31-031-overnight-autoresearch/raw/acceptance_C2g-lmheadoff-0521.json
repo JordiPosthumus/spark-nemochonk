@@ -1,0 +1,58 @@
+{
+  "log": "experiments/2026-12-31-031-overnight-autoresearch/raw/head_C2g-lmheadoff-0521_after.log",
+  "first_ts": null,
+  "last_ts": null,
+  "totals": {
+    "engine_lines": 0,
+    "spec_lines": 0,
+    "spec_lines_with_drafts": 0,
+    "engine_lines_running": 0,
+    "finished_requests_sum": 0,
+    "accepted_tokens_sum": 0,
+    "drafted_tokens_sum": 0,
+    "accepted_tps_weighted": null,
+    "drafted_tps_weighted": null,
+    "draft_steps_est_sum": 0,
+    "mean_acceptance_weighted": null,
+    "draft_acceptance_rate_weighted": null
+  },
+  "poll_interval_note": "vLLM prints these metrics approximately every 10 s; gaps are idle/no-metric periods and are not imputed.",
+  "engine": {
+    "running_reqs": {},
+    "waiting_reqs": {},
+    "gen_tps_running": {},
+    "prompt_tps_active": {},
+    "kv_pct_running": {},
+    "prefix_cache_pct": {}
+  },
+  "spec": {
+    "mean_acceptance": {},
+    "draft_acceptance_pct": {},
+    "accepted_tps": {},
+    "drafted_tps": {},
+    "pos0_rate": {},
+    "pos1_rate": {},
+    "pos2_rate": {},
+    "per_position_weighted": {
+      "0": {
+        "approx_accepted": 0,
+        "acceptance_rate": null
+      },
+      "1": {
+        "approx_accepted": 0,
+        "acceptance_rate": null
+      },
+      "2": {
+        "approx_accepted": 0,
+        "acceptance_rate": null
+      }
+    },
+    "phase_buckets": {},
+    "accepted_tps_hist_10s_samples": {}
+  },
+  "notes": [
+    "Observed live Ring 1 traffic only; user workload is uncontrolled and may change minute to minute.",
+    "Each SpecDecoding line is a ~10 s aggregate; weighted totals pool draft tokens across lines.",
+    "These logs contain no prompt content and no client identifiers."
+  ]
+}

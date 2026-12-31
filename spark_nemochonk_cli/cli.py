@@ -123,6 +123,22 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--url", default=None, help="override base API URL (default: http://<head>:8000)")
     bench.add_argument("--model", default=None, help="override served model name")
     bench.add_argument("--run-gates", action="store_true", help="also execute tools/gate/toolcalls.py & tools/needle.py")
+    bench.add_argument(
+        "--gateway-status-cmd",
+        default=None,
+        help=(
+            "command whose JSON output proves the selected ring's gateway admission "
+            "is drained (or set SPARK_GATEWAY_STATUS_CMD); required for benchmark preflight"
+        ),
+    )
+    bench.add_argument(
+        "--gateway-ring-id",
+        default=None,
+        help=(
+            "gateway ring id to prove drained (or set SPARK_GATEWAY_RING_ID; "
+            "otherwise inferred from the served model if unique)"
+        ),
+    )
     bench.set_defaults(func=command_bench)
 
     return root

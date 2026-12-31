@@ -90,6 +90,10 @@ fi
 sudo -n install -d -m 0755 -o "$(id -un)" /var/log/spark-memguard >/dev/null 2>&1 || true
 sudo -n systemctl stop "$unit" >/dev/null 2>&1 || true
 sudo -n systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+status_setenv=()
+if [[ -n "${MEMGUARD_STATUS_FILE:-}" ]]; then
+  status_setenv+=(--setenv="MEMGUARD_STATUS_FILE=$MEMGUARD_STATUS_FILE")
+fi
 sudo -n systemd-run --quiet \
   --unit="${name}-memguard" \
   --collect \
@@ -107,6 +111,7 @@ sudo -n systemd-run --quiet \
   --setenv="WAIT_FOR_CONTAINER_SECONDS=$wait_seconds" \
   --setenv="MEMGUARD_WARN_GIB=$warn_gib" \
   --setenv="READY_FILE=$ready_file" \
+  "${status_setenv[@]}" \
   "$repo_root/scripts/memguard.sh"
 
 for _ in {1..50}; do

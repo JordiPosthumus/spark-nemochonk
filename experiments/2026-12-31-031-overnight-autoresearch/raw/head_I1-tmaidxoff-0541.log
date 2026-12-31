@@ -1,0 +1,276 @@
+(MainProcess pid=1) INFO 12-31 05:40:13 [config.py:625] Inferred from consolidated*.safetensors files torch.float32 dtype.
+(MainProcess pid=1) INFO 12-31 05:40:13 [model.py:800] Resolved architecture: MistralLarge5ForConditionalGeneration
+(MainProcess pid=1) INFO 12-31 05:40:13 [model.py:2475] Using max model len 1048576
+(MainProcess pid=1) INFO 12-31 05:40:14 [frontend_selection.py:283] Frontend selection: frontend=python mode=auto reason=general-plugin: spark_nemochonk
+(APIServer pid=1) INFO 12-31 05:40:14 [startup.py:38] 
+(APIServer pid=1) INFO 12-31 05:40:14 [startup.py:38]        █     █     █▄   ▄█
+(APIServer pid=1) INFO 12-31 05:40:14 [startup.py:38]  ▄▄ ▄█ █     █     █ ▀▄▀ █  version 0.36.0rc1.dev217+g124544149
+(APIServer pid=1) INFO 12-31 05:40:14 [startup.py:38]   █▄█▀ █     █     █     █  model   /hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29
+(APIServer pid=1) INFO 12-31 05:40:14 [startup.py:38]    ▀▀  ▀▀▀▀▀ ▀▀▀▀▀ ▀     ▀
+(APIServer pid=1) INFO 12-31 05:40:14 [startup.py:38] 
+(APIServer pid=1) INFO 12-31 05:40:14 [startup.py:96] non-default args: {'model_tag': '/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29', 'enable_auto_tool_choice': True, 'tool_call_parser': 'mistral', 'enable_prompt_tokens_details': True, 'host': '0.0.0.0', 'model': '/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29', 'tokenizer_mode': 'mistral', 'dtype': 'bfloat16', 'max_model_len': 1048576, 'served_model_name': ['NemoChonkFlash', 'mistral-5-flash', 'mistralai/NemoChonk-Flash-422B-A24B-Preview'], 'config_format': 'mistral', 'override_generation_config': {'temperature': 1.0, 'top_p': 1.0, 'min_p': 0.005}, 'load_format': 'mistral', 'reasoning_parser': 'mistral', 'distributed_executor_backend': 'mp', 'master_addr': '192.168.100.215', 'master_port': 29500, 'nnodes': 3, 'tensor_parallel_size': 3, 'gpu_memory_utilization': 0.82, 'kv_cache_memory_bytes': 12884901888, 'enable_prefix_caching': True, 'mm_processor_cache_gb': 0.0, 'max_num_batched_tokens': 2048, 'max_num_seqs': 24, 'enable_chunked_prefill': True, 'max_cudagraph_capture_size': 96, 'moe_backend': 'b12x', 'speculative_config': {'method': 'mtp', 'num_speculative_tokens': 3, 'num_speculative_tokens_per_batch_size': [[1, 2, 3], [3, 64, 2]], 'draft_lm_head_quantization': 'nvfp4', 'rejection_sample_method': 'block', 'draft_sample_method': 'probabilistic'}, 'compilation_config': {'mode': None, 'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', 'backend': 'inductor', 'custom_ops': [], 'ir_enable_torch_wrap': None, 'splitting_ops': None, 'compile_mm_encoder': False, 'cudagraph_mm_encoder': False, 'encoder_cudagraph_token_budgets': [], 'encoder_cudagraph_max_token_budget': 5120, 'encoder_cudagraph_max_vision_items_per_batch': 0, 'encoder_cudagraph_max_frames_per_batch': None, 'cudagraph_decoder_replay': True, 'decoder_replay_cudagraph_capture_sizes': [], 'decoder_replay_trim_threshold': 768, 'compile_sizes': None, 'compile_ranges_endpoints': None, 'inductor_compile_config': {'enable_auto_functionalized_v2': False, 'combo_kernels': True, 'benchmark_combo_kernel': True}, 'inductor_passes': {}, 'cudagraph_mode': <CUDAGraphMode.FULL_AND_PIECEWISE: (2, 1)>, 'use_breakable_cudagraph': None, 'cudagraph_num_of_warmups': 0, 'cudagraph_capture_sizes': [1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80, 88, 96], 'prefill_cudagraph_capture_token_sizes': None, 'max_prefill_cudagraph_capture_tokens': None, 'decode_cudagraph_capture_request_sizes': None, 'max_decode_cudagraph_capture_requests': None, 'max_decode_cudagraph_capture_tokens': None, 'cudagraph_copy_inputs': False, 'cudagraph_specialize_lora': True, 'use_inductor_graph_partition': None, 'pass_config': {}, 'max_cudagraph_capture_size': None, 'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>, 'evaluate_guards': False, 'assume_32_bit_indexing': False}, 'local_cache_dir': None, 'fast_moe_cold_start': None, 'static_all_moe_layers': []}}
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_MTP_FUSED_PROLOGUE
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_SPARSE_MQA
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SP_DIRECT_RS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_MTP_SHARED_CERT2
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BALANCED_TP
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_TC_GEMM
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_FUSED_ROCE_DOORBELL_MAX_M
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_ZERO_SKIP_TC_FC2
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_FUSED_ROCE_DOORBELL
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_CERT2_COUPLED_GUMBEL
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_CERT2_MAX_SURVIVORS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_PRETRIM_MOE
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_SPARSE_MQA_WARMUP
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_EARNED_DRAFT_DEPTH
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_EARNED_DRAFT_LONG
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_ZERO_SKIP_ACTIVE_TILE_MAX_ROWS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_CACHE_DIR
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_EARNED_DRAFT_MAX_REQS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SKIP_PINNED_KV_PROFILE
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_INPLACE_DRAFT_META
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SHARD_DIRECT_LOADER
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_ZERO_SKIP_ROWS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ALLREDUCE_SPARKNET_ROCE
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_MOE_ROUTER
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_GDP
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_CERT2_FUSED_PIPELINE
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_IO_THREADS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_GDP_B12X_PREFILL
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SP_MOE_OVERLAP
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_MTP_DRAFT_LMHEAD_BITS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_DIRECT_LOADER
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_DSA_INLINE_PAGE_TRANSLATE
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SP_RS_DOUBLE_SLOT
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_FAST_UNPACK
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_DSA_FUSED_FP8_KV_WRITE
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_EARNED_DRAFT_SHORT
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_TMA_BF12_TC
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_TRIM_PADDED_MOE
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_GDP_B12X_CHECKPOINT
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_GDP_FUSED_DECODE
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_AOT_GEMV_STREAM_L2
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_VERIFY
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_VIT
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_DIRECT_IO_THP
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_HUMMING_BATCH_INVARIANT
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_GDP_FUSED_DECODE_PREP
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_OVERLAP_SHARED_EXPERTS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_CERT2_MAX_M
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_W2_ZEROSKIP_MAX_M
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_CHUNK_PROMPT_LOGPROBS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_TMA
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_MTP_DRAFT_LMHEAD_MAX_M
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_FUSED_MOE_GATE_TOPK
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_L2_PREFETCH_MAX_TOKENS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_L2_PREFETCH_WO_MB
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_TMA_SPARSE_MQA
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_EARNED_DRAFT_STREAK
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_L2_PIN_STREAMS_MAX_M
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_FADVISE_DONTNEED
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_INDEXER_TP_SHARD
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_TMA_INDEXER
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_MAX_M
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_TMA_MOE_TC
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_ROCE_ONESHOT_LOCKED_L2
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_SKIP_PLAIN_CHAT_GRAMMAR
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_DIRECT_SHARD_LOAD
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_L2_PIN_STREAMS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_L2_PREFETCH_CTAS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_VIT_TP_WEIGHTS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_MISTRAL_FUSED_AR_WIDE_RESIDUAL
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_AOT_GEMV
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_FUSED_CLAMPED_RELU2
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_EOS_DRAFT_STOP
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_FREE_BF16_LM_HEAD
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_INDEXER
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_INDEXER_PROLOGUE
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_W2_ZEROSKIP
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_FUSED_ROCE_WIDERESIDUAL
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SP_RESIDUAL_PREFILL
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SP_RS_MODE
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_DEEP_PROMPT_PACING
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_GDP_INLINE_CONV
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_SHARE_PYNCCL_COMMS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_LM_HEAD_CERT2
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_ZERO_SKIP_SHARED_W2_MIN_M
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_LATENT_UP_SHARD
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_LM_HEAD_BF12
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_CERT2_SPARSE_RESET
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_TRUNK
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_FUSED_LATENT_MOE_UP
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_L2_PREFETCH
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_MTP_FUSED_ROCE_NORM
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_GDP_FUSED_PREP
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SP_RESIDUAL_MIN_TOKENS
+(APIServer pid=1) WARNING 12-31 05:40:14 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_MOE_DOORBELL_FIRST
+(APIServer pid=1) INFO 12-31 05:40:14 [model.py:800] Resolved architecture: MistralLarge5ForConditionalGeneration
+(APIServer pid=1) INFO 12-31 05:40:14 [model.py:2475] Using max model len 1048576
+(APIServer pid=1) INFO 12-31 05:40:14 [arg_utils.py:2633] Inferred data_parallel_rank 0 from node_rank 0
+(APIServer pid=1) INFO 12-31 05:40:14 [model.py:800] Resolved architecture: MistralLarge5MTP
+(APIServer pid=1) INFO 12-31 05:40:14 [model.py:2475] Using max model len 1048576
+(APIServer pid=1) WARNING 12-31 05:40:14 [config.py:99] Enabling num_speculative_tokens > 1 will run multiple times of forward on same MTP layer,which may result in lower acceptance rate
+(APIServer pid=1) INFO 12-31 05:40:14 [config.py:2110] MistralLarge5: FlashInfer autotuning disabled (pinned MoE tactics).
+(APIServer pid=1) INFO 12-31 05:40:14 [config.py:2126] Using fp8_ds_mla kv-cache for MistralLarge5 DSA
+(APIServer pid=1) INFO 12-31 05:40:14 [vllm.py:986] Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1. Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to opt out.
+(APIServer pid=1) INFO 12-31 05:40:14 [kernel.py:740] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['triton', 'native'], rotary_embedding=['vllm_c', 'native'], rotary_embedding_query_only=['vllm_c', 'native'])
+(APIServer pid=1) WARNING 12-31 05:40:14 [vllm.py:2733] max_num_scheduled_tokens is set to 2048 based on the speculative decoding settings. This may lead to suboptimal performance. Consider increasing max_num_batched_tokens to accommodate the additional draft token slots, or decrease num_speculative_tokens.
+(APIServer pid=1) WARNING 12-31 05:40:14 [vllm.py:3036] cudagraph_capture_sizes and max_cudagraph_capture_size are deprecated. Set the token counts of prefill CUDA graphs with prefill_cudagraph_capture_token_sizes or max_prefill_cudagraph_capture_tokens, and the request counts of decode CUDA graphs with decode_cudagraph_capture_request_sizes or max_decode_cudagraph_capture_requests.
+(APIServer pid=1) INFO 12-31 05:40:14 [compilation.py:427] Enabled custom fusions: norm_quant, act_quant
+(APIServer pid=1) WARNING 12-31 05:40:14 [encoder_cache_manager.py:534] Raising encoder_cache_size from 2048 to 3025 tokens so one image item fits.
+(APIServer pid=1) INFO 12-31 05:40:14 [numa_utils.py:576] Automatic NUMA binding unavailable on this host; starting unbound. Enable debug logging for the skip reason.
+(APIServer pid=1) INFO 12-31 05:40:14 [base.py:355] Multi-modal warmup completed in 0.074s
+(EngineCore pid=85) INFO 12-31 05:40:19 [gdp.py:648] GDP decode: fused Triton kernel (VLLM_ML5_GDP_FUSED_DECODE=1).
+(EngineCore pid=85) INFO 12-31 05:40:19 [gdp.py:650] GDP decode prep: widened to fused Triton decode (VLLM_ML5_GDP_FUSED_DECODE_PREP=1).
+(EngineCore pid=85) INFO 12-31 05:40:19 [gdp.py:652] GDP prefill: b12x SM12x CuTe-DSL kernel (VLLM_ML5_GDP_B12X_PREFILL=1).
+(EngineCore pid=85) INFO 12-31 05:40:19 [registry.py:216] Registered new attention backend: MISTRAL_SPARSE_MQA -> 
+(EngineCore pid=85) INFO 12-31 05:40:19 [core.py:162] Initializing a V1 LLM engine (v0.36.0rc1.dev217+g124544149) with config: model='/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29', speculative_config=SpeculativeConfig(method='mtp', model='/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29', num_spec_tokens=3), tokenizer='/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29', skip_tokenizer_init=False, tokenizer_mode=mistral, revision=None, tokenizer_revision=None, trust_remote_code=False, dtype=torch.bfloat16, max_seq_len=1048576, download_dir=None, load_format=mistral, tensor_parallel_size=3, pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs, disable_custom_all_reduce=False, quantization=mistral_large5, quantization_config=None, enforce_eager=False, aux_output_config=AuxOutputConfig(enable_return_routed_experts=False, compact_layers=False, enable_return_hidden_states=False, max_bytes=None, object_key_prefix=None, object_store='mooncake', object_store_extra_config={}), kv_cache_dtype=fp8_ds_mla, device_config=cuda, structured_outputs_config=StructuredOutputsConfig(backend='auto', disable_any_whitespace=False, disable_additional_properties=False, reasoning_parser='mistral', reasoning_parser_plugin='', enable_in_reasoning=False), observability_config=ObservabilityConfig(show_hidden_metrics_for_version=None, otlp_traces_endpoint=None, collect_detailed_traces=None, per_request_spec_decode_metrics='none', kv_cache_metrics=False, kv_cache_metrics_sample=0.01, custom_histogram_buckets=None, cudagraph_metrics=False, enable_layerwise_nvtx_tracing=False, enable_mfu_metrics=False, enable_mm_processor_stats=False, enable_logging_iteration_details=False, jit_monitor_mode='warn', jit_monitor_verbose=False), seed=0, served_model_name=NemoChonkFlash, enable_prefix_caching=True, enable_chunked_prefill=True, pooler_config=None, compilation_config={'mode': <CompilationMode.NONE: 0>, 'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', 'backend': 'inductor', 'custom_ops': ['all'], 'ir_enable_torch_wrap': False, 'splitting_ops': [], 'compile_mm_encoder': False, 'cudagraph_mm_encoder': False, 'encoder_cudagraph_token_budgets': [], 'encoder_cudagraph_max_token_budget': 5120, 'encoder_cudagraph_max_vision_items_per_batch': 0, 'encoder_cudagraph_max_frames_per_batch': None, 'cudagraph_decoder_replay': True, 'decoder_replay_cudagraph_capture_sizes': [], 'decoder_replay_trim_threshold': 768, 'compile_sizes': [], 'compile_ranges_endpoints': [2048], 'inductor_compile_config': {'enable_auto_functionalized_v2': False, 'combo_kernels': True, 'benchmark_combo_kernel': True}, 'inductor_passes': {}, 'cudagraph_mode': <CUDAGraphMode.FULL_AND_PIECEWISE: (2, 1)>, 'use_breakable_cudagraph': True, 'cudagraph_num_of_warmups': 1, 'cudagraph_capture_sizes': [1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 14, 15, 16, 18, 20, 21, 24, 28, 30, 32, 33, 36, 40, 42, 48, 54, 56, 57, 60, 64, 66, 72, 80, 88, 96], 'prefill_cudagraph_capture_token_sizes': [1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80, 88, 96], 'max_prefill_cudagraph_capture_tokens': 96, 'decode_cudagraph_capture_request_sizes': [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 16, 18, 19, 20, 22, 24], 'max_decode_cudagraph_capture_requests': 24, 'max_decode_cudagraph_capture_tokens': None, 'cudagraph_copy_inputs': False, 'cudagraph_specialize_lora': True, 'use_inductor_graph_partition': False, 'pass_config': {'fuse_norm_quant': True, 'fuse_act_quant': True, 'fuse_attn_quant': False, 'fuse_allreduce_rms': False, 'enable_qk_norm_rope_fusion': False, 'fuse_rope_kvcache_cat_mla': False, 'fuse_act_padding': False, 'fuse_mla_dual_rms_norm': None, 'fuse_rope_kvcache': None, 'fuse_qk_norm_rope_kvcache': False}, 'max_cudagraph_capture_size': 96, 'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>, 'evaluate_guards': False, 'assume_32_bit_indexing': False}, 'local_cache_dir': None, 'fast_moe_cold_start': False, 'static_all_moe_layers': []}, kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['triton', 'native'], rotary_embedding=['vllm_c', 'native'], rotary_embedding_query_only=['vllm_c', 'native']), enable_flashinfer_autotune=False, enable_flashinfer_mm_encoder_autotune=False, enable_rocm_segmented_attn_autotune=False, enable_rocm_aiter_gemm_warmup=False, enable_cutedsl_warmup=True, enable_jit_warmup=True, deepep_v2_do_expand=False, deepep_v2_do_cpu_sync=False, monokernel=False, monokernel_tp_experts=False, amd_kernels=AmdKernelsConfig(enabled=True, serving_transient_gib=None, disabled_routes=[], indexer_max_ctx=0, ergo_replicated_vocab_table=False, prefill_warmup=True, ergo_attn_proj_dual_weights=False, ergo_ffn_packed_weights=False), moe_backend='b12x', step5_attention_backend='native', sparse_indexer_topk_backend='auto', flashinfer_sparse_mla_kernel='auto', linear_backend='auto', linear_backend_per_quant=None, rdna_hybrid_w4a16_prefill_dequant='disable', b12x_moe_uncompressed_scales=False)
+(EngineCore pid=85) INFO 12-31 05:40:19 [multiproc_executor.py:184] DP group leader: node_rank=0, node_rank_within_dp=0, master_addr=192.168.100.215, mq_connect_ip=192.168.100.215 (local), world_size=3, local_world_size=1
+(VllmWorker-0 pid=108) INFO 12-31 05:40:24 [gdp.py:648] GDP decode: fused Triton kernel (VLLM_ML5_GDP_FUSED_DECODE=1).
+(VllmWorker-0 pid=108) INFO 12-31 05:40:24 [gdp.py:650] GDP decode prep: widened to fused Triton decode (VLLM_ML5_GDP_FUSED_DECODE_PREP=1).
+(VllmWorker-0 pid=108) INFO 12-31 05:40:24 [gdp.py:652] GDP prefill: b12x SM12x CuTe-DSL kernel (VLLM_ML5_GDP_B12X_PREFILL=1).
+(VllmWorker-0 pid=108) INFO 12-31 05:40:24 [registry.py:216] Registered new attention backend: MISTRAL_SPARSE_MQA -> 
+(Worker pid=108) INFO 12-31 05:40:25 [parallel_state.py:2029] world_size=3 rank=0 local_rank=0 distributed_init_method=tcp://192.168.100.215:29500 backend=nccl
+(Worker pid=108) INFO 12-31 05:40:29 [pynccl.py:148] vLLM is using nccl==2.32.3
+(Worker pid=108) INFO 12-31 05:40:31 [b12x_roce_all_reduce.py:80] TP collectives wired to sparknet one-shot RoCE (ranks=[0, 1, 2], all_reduce_max=2097152 B, all_gather_max=4194304 B).
+(Worker pid=108) WARNING 12-31 05:40:31 [symm_mem.py:106] SymmMemCommunicator: Device capability 12.1 not supported, communicator is not available.
+(Worker pid=108) WARNING 12-31 05:40:31 [flashinfer_all_reduce.py:467] FlashInfer All Reduce is disabled because it is not supported for world_size=3.
+(Worker pid=108) WARNING 12-31 05:40:31 [custom_all_reduce.py:222] Custom allreduce is disabled due to an unsupported world size: 3. Supported world sizes: [2, 4, 6, 8, 16]. To silence this warning, specify disable_custom_all_reduce=True explicitly.
+(Worker pid=108) INFO 12-31 05:40:31 [cuda_communicator.py:460] Using ['PYNCCL'] all-reduce backends (in dispatch order) for group 'tp:0' out of potential backends: ['FLASHINFER_PCIE_IPC', 'FLASHINFER', 'NCCL_SYMM_MEM', 'QUICK_REDUCE', 'AITER_CUSTOM', 'CUSTOM', 'SYMM_MEM', 'PYNCCL'].
+(Worker pid=108) INFO 12-31 05:40:31 [cuda_communicator.py:58] Reusing shared PyNCCL communicator for ranks (0, 1, 2)
+(Worker pid=108) INFO 12-31 05:40:31 [cuda_communicator.py:460] Using ['PYNCCL'] all-reduce backends (in dispatch order) for group 'ep:0' out of potential backends: ['FLASHINFER_PCIE_IPC', 'FLASHINFER', 'NCCL_SYMM_MEM', 'QUICK_REDUCE', 'AITER_CUSTOM', 'CUSTOM', 'SYMM_MEM', 'PYNCCL'].
+(Worker pid=108) INFO 12-31 05:40:31 [parallel_state.py:2529] rank 0 in world size 3 is assigned as DP rank 0, PP rank 0, PCP rank 0, TP rank 0, ETP rank 0, EP rank 0, EPLB rank N/A
+(Worker pid=108) INFO 12-31 05:40:31 [cuda.py:240] NVIDIA Confidential Computing not detected via NVML
+(Worker_TP0 pid=108) INFO 12-31 05:40:31 [model_runner.py:441] Loading model from scratch...
+(Worker_TP0 pid=108) INFO 12-31 05:40:34 [sp_residual.py:448] SP residual (gemm_rs) off for MistralLarge5Model: tensor_parallel_size is not in {2, 4, 8, 16}, not an SM100-family CUDA device
+(Worker_TP0 pid=108) INFO 12-31 05:40:34 [base_loader.py:150] Initializing model took 2.914601 seconds
+(Worker_TP0 pid=108) INFO 12-31 05:40:34 [direct.py:116] Direct reload does not support draft_lm_head_quantization: weight updates reload layerwise.
+(Worker_TP0 pid=108) INFO 12-31 05:41:22 [default_loader.py:581] Loading weights took 47.59 seconds
+(Worker_TP0 pid=108) INFO 12-31 05:41:22 [base.py:396] Using MoEPrepareAndFinalizeNoDPEPModular
+(Worker_TP0 pid=108) INFO 12-31 05:41:37 [utils.py:486] Backends selected for MistralLarge5ForConditionalGeneration (/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29):
+(Worker_TP0 pid=108) INFO 12-31 05:41:37 [utils.py:486]   layer     | count | backend                                  | modules
+(Worker_TP0 pid=108) INFO 12-31 05:41:37 [utils.py:486]   attention |    40 | GDN_ATTN                                 | language_model.model.layers.[0-51 (40)].self_attn
+(Worker_TP0 pid=108) INFO 12-31 05:41:37 [utils.py:486]   attention |    12 | DEEPSEEK_V32_INDEXER                     | language_model.model.layers.[3-48 (12)].self_attn.indexer.k_cache
+(Worker_TP0 pid=108) INFO 12-31 05:41:37 [utils.py:486]   attention |    12 | MISTRAL_SPARSE_MQA [kv_cache=fp8_ds_mla] | language_model.model.layers.[3-48 (12)].self_attn.attn
+(Worker_TP0 pid=108) INFO 12-31 05:41:37 [utils.py:486]   attention |    30 | FLASH_ATTN                               | vision_encoder.transformer.layers.[0-29].attention.attn
+(Worker_TP0 pid=108) INFO 12-31 05:41:37 [utils.py:486]   linear    |   130 | unquantized [w=bfloat16]                 | language_model.model.embed_tokens, language_model.model.layers.[0-51 (40)].self_attn.{w_decay_beta,conv1d}, language_model.model.layers.[3-49 (36)].mlp.gate, language_model.model.layers.[3-48 (12)].self_attn.indexer.wk_weights_proj, language_model.lm_head
+(Worker_TP0 pid=108) INFO 12-31 05:41:37 [utils.py:486]   linear    |   391 | _BF12QuantMethodProxy                    | language_model.model.layers.[0-1, 50-51].mlp.{w1,w2}, language_model.model.layers.[0-51 (40)].self_attn.wqkv_gate, language_model.model.layers.[0-51].self_attn.o_proj, language_model.model.layers.[3-49 (36)].mlp.{routed_expert_down_proj,routed_expert_up_proj}, language_model.model.layers.[3-49 (36)].mlp.shared_experts.{w1,w2}, language_model.model.layers.[3-48 (12)].self_attn.qkv_proj, language_model.model.layers.[3-48 (12)].self_attn.indexer.wq_b, vision_encoder.transformer.layers.[0-29].attention.{qkv_proj,o_proj}, vision_encoder.transformer.layers.[0-29].feed_forward.{gate_up_proj,down_proj}, patch_merger.merging_layer, vision_language_adapter.{w_in,w_out}
+(Worker_TP0 pid=108) INFO 12-31 05:41:37 [utils.py:486]   moe       |    36 | B12xExperts [w=mxfp4, a=mxfp8]           | language_model.model.layers.[3-49 (36)].mlp.experts.routed_experts
+(Worker_TP0 pid=108) INFO 12-31 05:41:37 [base_loader.py:150] Initializing model took 0.120791 seconds
+(Worker_TP0 pid=108) INFO 12-31 05:41:38 [default_loader.py:581] Loading weights took 1.29 seconds
+(Worker_TP0 pid=108) WARNING 12-31 05:41:40 [marlin.py:41] Your GPU does not have native support for FP4 computation but FP4 quantization is being used. Weight-only FP4 compression will be used leveraging the Marlin kernel. This may degrade performance for compute-heavy workloads.
+(Worker_TP0 pid=108) INFO 12-31 05:41:40 [lm_head.py:340] Quantized a copy of the lm_head (87424 x 5632 per rank) to nvfp4 with Nvfp4WeightOnlyOnlineLinearMethod.
+(Worker_TP0 pid=108) INFO 12-31 05:41:40 [utils.py:486] Backends selected for MistralLarge5MTP (/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29):
+(Worker_TP0 pid=108) INFO 12-31 05:41:40 [utils.py:486]   layer     | count | backend                                  | modules
+(Worker_TP0 pid=108) INFO 12-31 05:41:40 [utils.py:486]   attention |     1 | DEEPSEEK_V32_INDEXER                     | model.layers.[52].self_attn.indexer.k_cache
+(Worker_TP0 pid=108) INFO 12-31 05:41:40 [utils.py:486]   attention |     1 | MISTRAL_SPARSE_MQA [kv_cache=fp8_ds_mla] | model.layers.[52].self_attn.attn
+(Worker_TP0 pid=108) INFO 12-31 05:41:40 [utils.py:486]   linear    |     8 | _BF12QuantMethodProxy                    | model.eagle_linear, model.layers.[52].self_attn.{qkv_proj,o_proj}, model.layers.[52].self_attn.indexer.wq_b, model.layers.[52].mlp.{routed_expert_down_proj,routed_expert_up_proj}, model.layers.[52].mlp.shared_experts.{w1,w2}
+(Worker_TP0 pid=108) INFO 12-31 05:41:40 [utils.py:486]   linear    |     3 | unquantized [w=bfloat16]                 | model.layers.[52].self_attn.indexer.wk_weights_proj, model.layers.[52].mlp.gate, model.embed_tokens
+(Worker_TP0 pid=108) INFO 12-31 05:41:40 [utils.py:486]   linear    |     1 | MarlinNvFp4LinearKernel                  | lm_head
+(Worker_TP0 pid=108) INFO 12-31 05:41:40 [utils.py:486]   moe       |     1 | B12xExperts [w=mxfp4, a=mxfp8]           | model.layers.[52].mlp.experts.routed_experts
+(Worker_TP0 pid=108) INFO 12-31 05:41:40 [model_runner.py:481] Model loading took 83.28 GiB memory and 69.371199 seconds
+(Worker_TP0 pid=108) INFO 12-31 05:41:40 [topk_topp_sampler.py:132] Using FlashInfer for top-p & top-k sampling.
+(Worker_TP0 pid=108) WARNING 12-31 05:41:40 [torch_utils.py:290] OMP_NUM_THREADS=4 is set; leaving Torch threads at 4 for serving. Multi-threaded torch CPU ops during serving can degrade performance through spin-wait contention and cgroup CPU-quota throttling.
+(Worker_TP0 pid=108) INFO 12-31 05:41:40 [interface.py:1231] Setting attention block size to 704 tokens to ensure that attention page size is >= mamba page size.
+(EngineCore pid=85) WARNING 12-31 05:41:41 [torch_utils.py:290] OMP_NUM_THREADS=4 is set; leaving Torch threads at 4 for serving. Multi-threaded torch CPU ops during serving can degrade performance through spin-wait contention and cgroup CPU-quota throttling.
+(EngineCore pid=85) INFO 12-31 05:41:41 [utils.py:496] Using BLHNC KV cache layout.
+(Worker_TP0 pid=108) INFO 12-31 05:41:41 [config.py:625] Inferred from consolidated*.safetensors files torch.float32 dtype.
+(Worker_TP0 pid=108) WARNING 12-31 05:41:42 [encoder_cache_manager.py:534] Raising encoder_cache_size from 2048 to 3025 tokens so one image item fits.
+(Worker_TP0 pid=108) INFO 12-31 05:41:42 [encoder_runner.py:133] Encoder cache will be initialized with a budget of 3025 tokens, and profiled with 1 image items.
+(Worker_TP0 pid=108) INFO 12-31 05:41:42 [encoder_runner.py:176] Encoder cache can hold 3025 tokens of image embeddings across requests (0.03 GiB, taken from the KV cache).
+(Worker_TP0 pid=108) INFO 12-31 05:41:47 [logits_processor.py:235] Packed lm_head (87424 x 5632) to bit-exact BF12+CSR (outliers=101242, cert2=True, freed_bf16=True).
+Spark NemoChonk lossless uneven-TP3 geometry active: GDP heads 40->42 (14/rank), DSA Q heads 32->33 (11/rank), MoE width 7168->7680 (2560/rank), MLP width 22528->22656 (7552/rank), MTP eagle_linear 11264->11520 (3840/rank).
+(Worker_TP0 pid=108) INFO 12-31 05:41:47 [gpu_worker.py:804] Initial free memory 112.33 GiB, reserved 12.0 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and skipped memory profiling. This does not respect the gpu_memory_utilization config. Only use kv_cache_memory_bytes config when you want manual control of KV cache memory size. If OOM'ed, check the difference of initial free memory between the current run and the previous run where kv_cache_memory_bytes is suggested and update it correspondingly.
+(EngineCore pid=85) INFO 12-31 05:41:47 [kv_cache_utils.py:1200] GPU KV cache size: 1,477,287 tokens, Maximum concurrency for 1,048,576 tokens per request: 1.41x
+(EngineCore pid=85) INFO 12-31 05:41:47 [kv_cache_utils.py:907] kv cache group sizes (704, 704, 704, 704, 704)
+(EngineCore pid=85) INFO 12-31 05:41:47 [kv_cache_utils.py:908] kv lcm block sizes 704
+(Worker_TP0 pid=108) INFO 12-31 05:41:47 [indexer.py:1099] DSA indexer decode path: use_flattening=True supports_varlen=False (next_n=4, use_fp4_cache=False)
+(Worker_TP0 pid=108) INFO 12-31 05:41:47 [kernel_warmup.py:376] JIT kernel warmup starting.
+(Worker_TP0 pid=108) INFO 12-31 05:41:47 [kernel_warmup.py:387] JIT kernel warmup finished in 0.04s.
+(Worker_TP0 pid=108) INFO 12-31 05:41:47 [kernel_warmup.py:170] Warming up ll_bf16 router GEMM kernels for shapes: ((5632, 512),).
+(Worker_TP0 pid=108) INFO 12-31 05:41:48 [b12x_warmup.py:85] Warmed up 2 b12x MoE kernel signature(s).
+(Worker_TP0 pid=108) INFO 12-31 05:41:48 [kernel_warmup.py:368] Warmed up MistralLarge5 sparse-MQA Triton split kernels.
+(Worker_TP0 pid=108) INFO 12-31 05:41:48 [kernel_warmup.py:491] Skipping FlashInfer autotune because it is disabled.
+(Worker_TP0 pid=108) INFO 12-31 05:41:48 [gdp.py:1013] GDP prefill emits align-mode checkpoints on a 64-token grid
+(Worker_TP0 pid=108) INFO 12-31 05:41:49 [deep_gemm.py:274] deep_gemm not found in site-packages, trying vendored vllm.third_party.deep_gemm
+(Worker_TP0 pid=108) INFO 12-31 05:41:49 [deep_gemm.py:301] DeepGEMM PDL enabled on vllm.third_party.deep_gemm.
+(Worker_TP0 pid=108) INFO 12-31 05:41:51 [indexer_topk.py:542] Sparse indexer decode top-k backend: persistent
+(Worker_TP0 pid=108) INFO 12-31 05:41:54 [breakable_cudagraph.py:302] Breakable CUDA graph enabled
+(Worker_TP0 pid=108) INFO 12-31 05:42:00 [speculator.py:119] Capturing autoregressive speculator...
+(Worker_TP0 pid=108) INFO 12-31 05:42:01 [model_runner.py:1317] Graph capturing finished in 7 secs, took 0.29 GiB
+(Worker_TP0 pid=108) INFO 12-31 05:42:01 [startup_timing.py:227] Worker startup took 101.5s: load model 67.6s, JIT warmup 0.0s, CUDA graphs 6.8s. Kernel work (summed): Triton cache load 0.4s (92x), FlashInfer JIT not recorded.
+(Worker_TP0 pid=108) INFO 12-31 05:42:01 [jit_monitor.py:87] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+(EngineCore pid=85) INFO 12-31 05:42:01 [core.py:440] init engine (profile, create kv cache, warmup model) took 20.83 s
+(EngineCore pid=85) INFO 12-31 05:42:02 [config.py:625] Inferred from consolidated*.safetensors files torch.float32 dtype.
+(EngineCore pid=85) WARNING 12-31 05:42:03 [encoder_cache_manager.py:534] Raising encoder_cache_size from 2048 to 3025 tokens so one image item fits.
+(EngineCore pid=85) INFO 12-31 05:42:03 [vllm.py:986] Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1. Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to opt out.
+(EngineCore pid=85) INFO 12-31 05:42:03 [kernel.py:740] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['triton', 'native'], rotary_embedding=['vllm_c', 'native'], rotary_embedding_query_only=['vllm_c', 'native'])
+(EngineCore pid=85) WARNING 12-31 05:42:03 [vllm.py:2733] max_num_scheduled_tokens is set to 2048 based on the speculative decoding settings. This may lead to suboptimal performance. Consider increasing max_num_batched_tokens to accommodate the additional draft token slots, or decrease num_speculative_tokens.
+(EngineCore pid=85) INFO 12-31 05:42:03 [compilation.py:427] Enabled custom fusions: norm_quant, act_quant
+(APIServer pid=1) INFO 12-31 05:42:03 [entry.py:135] Supported tasks: ['generate']
+(APIServer pid=1) INFO 12-31 05:42:03 [factories.py:109] Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them.
+(APIServer pid=1) INFO 12-31 05:42:03 [parser_manager.py:36] "auto" tool choice has been enabled.
+(APIServer pid=1) WARNING 12-31 05:42:03 [model.py:2202] Default vLLM sampling parameters have been overridden by the model's `generation_config.json`: `{'temperature': 1.0, 'top_p': 1.0, 'min_p': 0.005}`. If this is not intended, please relaunch vLLM instance with `--generation-config vllm`.
+(APIServer pid=1) WARNING 12-31 05:42:04 [serving.py:338] The chat template requires system-first ordering, so inline system messages in /v1/messages requests (e.g. Claude Code's per-turn reminders) are merged into the leading system prompt. Each new one changes the prompt prefix, so the rest of the conversation misses the prefix cache.
+(APIServer pid=1) INFO 12-31 05:42:04 [entry.py:139] Starting vLLM server on http://0.0.0.0:8000
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:210] Available routes are:
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /openapi.json, Methods: HEAD, GET
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /docs, Methods: HEAD, GET
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /docs/oauth2-redirect, Methods: HEAD, GET
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /redoc, Methods: HEAD, GET
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /load, Methods: GET
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /version, Methods: GET
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /kv_event_sources, Methods: GET
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /health, Methods: GET
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /health_generate, Methods: GET
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /metrics, Methods: GET
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /tokenize, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /detokenize, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/models, Methods: GET
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/systemone, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/decisions, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /ping, Methods: GET
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /ping, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /invocations, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/chat/completions, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/chat/completions/batch, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/responses, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/responses/{response_id}, Methods: GET
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/responses/{response_id}/cancel, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/completions, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/messages, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/messages/count_tokens, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /generative_scoring, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /scale_elastic_ep, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /is_scaling_elastic_ep, Methods: POST
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /inference/v1/render_fingerprint, Methods: GET (disabled)
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/chat/completions/render, Methods: POST (disabled)
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/messages/render, Methods: POST (disabled)
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/completions/render, Methods: POST (disabled)
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/responses/render, Methods: POST (disabled)
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/chat/completions/derender, Methods: POST (disabled)
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /v1/completions/derender, Methods: POST (disabled)
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /inference/v1/generate, Methods: POST (disabled)
+(APIServer pid=1) INFO 12-31 05:42:04 [launcher.py:220] Route: /inference/v1/abort_requests, Methods: POST (disabled)
+INFO:     127.0.0.1:48880 - "GET /v1/models HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48880 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     192.168.100.219:63860 - "GET /health HTTP/1.1" 200 OK
+INFO:     192.168.100.219:63861 - "GET /v1/models HTTP/1.1" 200 OK
+INFO:     192.168.100.219:63862 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48880 - "GET /v1/models HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48880 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     192.168.100.219:63866 - "GET /health HTTP/1.1" 200 OK
+INFO:     192.168.100.219:63867 - "GET /v1/models HTTP/1.1" 200 OK
+INFO:     192.168.100.219:63868 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+JIT kernel warmup (9 compile keys):   0%|          | 0/5 [00:00<?, ?kernel/s]JIT kernel warmup (9 compile keys): 100%|██████████| 5/5 [00:00<00:00, 419.23kernel/s, LayerNormFwdKernel (5 keys)]
+sequence.gdp_prefill: GdpPrefillQuery (max_tokens=16384, max_seqs=64, heads=14, num_householder=3, null_state_index=0, a_dtype=bfloat16, b_dtype=bfloat16, a_log_dtype=float32, ...) was not prepared before its first use; preparing its default configuration. Repeated matching declarations are logged at DEBUG.
+Capturing CUDA graphs (PIECEWISE):   0%|          | 0/20 [00:00<?, ?it/s]Capturing CUDA graphs (PIECEWISE):   5%|▌         | 1/20 [00:00<00:03,  6.02it/s]Capturing CUDA graphs (PIECEWISE):  10%|█         | 2/20 [00:00<00:02,  6.54it/s]Capturing CUDA graphs (PIECEWISE):  15%|█▌        | 3/20 [00:00<00:02,  7.01it/s]Capturing CUDA graphs (PIECEWISE):  20%|██        | 4/20 [00:00<00:02,  7.35it/s]Capturing CUDA graphs (PIECEWISE):  25%|██▌       | 5/20 [00:01<00:05,  2.79it/s]Capturing CUDA graphs (PIECEWISE):  30%|███       | 6/20 [00:01<00:03,  3.57it/s]Capturing CUDA graphs (PIECEWISE):  35%|███▌      | 7/20 [00:01<00:03,  4.07it/s]Capturing CUDA graphs (PIECEWISE):  40%|████      | 8/20 [00:01<00:02,  4.48it/s]Capturing CUDA graphs (PIECEWISE):  45%|████▌     | 9/20 [00:01<00:02,  5.24it/s]Capturing CUDA graphs (PIECEWISE):  50%|█████     | 10/20 [00:02<00:01,  5.94it/s]Capturing CUDA graphs (PIECEWISE):  55%|█████▌    | 11/20 [00:02<00:01,  6.60it/s]Capturing CUDA graphs (PIECEWISE):  60%|██████    | 12/20 [00:02<00:01,  7.15it/s]Capturing CUDA graphs (PIECEWISE):  65%|██████▌   | 13/20 [00:02<00:00,  7.55it/s]Capturing CUDA graphs (PIECEWISE):  70%|███████   | 14/20 [00:02<00:00,  7.91it/s]Capturing CUDA graphs (PIECEWISE):  75%|███████▌  | 15/20 [00:02<00:00,  8.18it/s]Capturing CUDA graphs (PIECEWISE):  80%|████████  | 16/20 [00:02<00:00,  8.42it/s]Capturing CUDA graphs (PIECEWISE):  85%|████████▌ | 17/20 [00:02<00:00,  8.77it/s]Capturing CUDA graphs (PIECEWISE):  90%|█████████ | 18/20 [00:02<00:00,  8.82it/s]Capturing CUDA graphs (PIECEWISE):  95%|█████████▌| 19/20 [00:03<00:00,  9.07it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 20/20 [00:03<00:00,  9.31it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 20/20 [00:03<00:00,  6.39it/s]
+Capturing CUDA graphs (FULL):   0%|          | 0/20 [00:00<?, ?it/s]Capturing CUDA graphs (FULL):   5%|▌         | 1/20 [00:00<00:02,  7.20it/s]Capturing CUDA graphs (FULL):  10%|█         | 2/20 [00:00<00:02,  7.20it/s]Capturing CUDA graphs (FULL):  15%|█▌        | 3/20 [00:00<00:02,  7.38it/s]Capturing CUDA graphs (FULL):  20%|██        | 4/20 [00:00<00:02,  7.45it/s]Capturing CUDA graphs (FULL):  25%|██▌       | 5/20 [00:00<00:01,  7.57it/s]Capturing CUDA graphs (FULL):  30%|███       | 6/20 [00:00<00:01,  7.75it/s]Capturing CUDA graphs (FULL):  35%|███▌      | 7/20 [00:00<00:01,  7.84it/s]Capturing CUDA graphs (FULL):  40%|████      | 8/20 [00:01<00:01,  7.96it/s]Capturing CUDA graphs (FULL):  45%|████▌     | 9/20 [00:01<00:01,  8.00it/s]Capturing CUDA graphs (FULL):  50%|█████     | 10/20 [00:01<00:01,  8.15it/s]Capturing CUDA graphs (FULL):  55%|█████▌    | 11/20 [00:01<00:01,  8.38it/s]Capturing CUDA graphs (FULL):  60%|██████    | 12/20 [00:01<00:00,  8.48it/s]Capturing CUDA graphs (FULL):  65%|██████▌   | 13/20 [00:01<00:00,  8.55it/s]Capturing CUDA graphs (FULL):  70%|███████   | 14/20 [00:01<00:00,  8.62it/s]Capturing CUDA graphs (FULL):  75%|███████▌  | 15/20 [00:01<00:00,  8.92it/s]Capturing CUDA graphs (FULL):  80%|████████  | 16/20 [00:01<00:00,  8.93it/s]Capturing CUDA graphs (FULL):  85%|████████▌ | 17/20 [00:02<00:00,  9.16it/s]Capturing CUDA graphs (FULL):  90%|█████████ | 18/20 [00:02<00:00,  9.39it/s]Capturing CUDA graphs (FULL): 100%|██████████| 20/20 [00:02<00:00,  7.58it/s]Capturing CUDA graphs (FULL): 100%|██████████| 20/20 [00:02<00:00,  8.08it/s]
+Capturing prefill CUDA graphs (PIECEWISE):   0%|          | 0/20 [00:00<?, ?it/s]Capturing prefill CUDA graphs (PIECEWISE):  50%|█████     | 10/20 [00:00<00:00, 98.45it/s]Capturing prefill CUDA graphs (PIECEWISE): 100%|██████████| 20/20 [00:00<00:00, 126.74it/s]
+Capturing prefill CUDA graphs (FULL):   0%|          | 0/20 [00:00<?, ?it/s]Capturing prefill CUDA graphs (FULL):  25%|██▌       | 5/20 [00:00<00:00, 42.89it/s]Capturing prefill CUDA graphs (FULL):  60%|██████    | 12/20 [00:00<00:00, 53.79it/s]Capturing prefill CUDA graphs (FULL): 100%|██████████| 20/20 [00:00<00:00, 62.67it/s]
+Capturing decode CUDA graphs (FULL):   0%|          | 0/26 [00:00<?, ?it/s]Capturing decode CUDA graphs (FULL):  27%|██▋       | 7/26 [00:00<00:00, 64.91it/s]Capturing decode CUDA graphs (FULL):  62%|██████▏   | 16/26 [00:00<00:00, 78.39it/s]Capturing decode CUDA graphs (FULL): 100%|██████████| 26/26 [00:00<00:00, 89.25it/s]
+INFO:     Started server process [1]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
