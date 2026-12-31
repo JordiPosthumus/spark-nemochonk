@@ -1,0 +1,9 @@
+build_start=2026-12-31T08:17:31Z
+repo_head=88555af03363bf81386b5b34b63d03ecd0dcef89
+repo_dirty=1
+build_node=Spark6-lan image=spark-nemochonk:0.3.2
+Spark6-lan_image_id=sha256:878731378f1cf02a0e24e7d6510c4c289cec729c5cd4133c90a5f2b8a9dfa06c
+transferring spark-nemochonk:0.3.2 to 192.168.100.214
+192.168.100.214_image_id=sha256:878731378f1cf02a0e24e7d6510c4c289cec729c5cd4133c90a5f2b8a9dfa06c
+transferring spark-nemochonk:0.3.2 to 192.168.100.213
+IMAGE_ID_MISMATCH 192.168.100.213 got=sha256:508ef00dcb19a71c1212b26a10dad3d9ec0ae599d824ebb887e0b3763b49d35b want=sha256:878731378f1cf02a0e24e7d6510c4c289cec729c5cd4133c90a5f2b8a9dfa06c

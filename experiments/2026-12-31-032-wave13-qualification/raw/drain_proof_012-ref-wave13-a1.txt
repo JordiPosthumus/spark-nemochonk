@@ -1,0 +1,6 @@
+drain_proof_start=2026-12-31T07:46:46Z
+{'drained': True, 'gateway_drained': True, 'queued': 0, 'load': 0, 'is_healthy': True}
+external_tcp_8000=0
+{'drained': True, 'gateway_drained': True, 'queued': 0, 'load': 0, 'is_healthy': True}
+external_tcp_8000=0
+drain_proof_end=2026-12-31T07:46:51Z

@@ -31,5 +31,13 @@
 
 ## Status
 
-In progress (source integration and offline verification). Results and raw
-evidence will be recorded here and in `RESULTS.md`.
+**Complete — candidate rejected; no promotion attempted; production restored.**
+Final image `spark-nemochonk:0.3.2` (`sha256:87873137…`, commit `88555af`)
+passed the in-image Wave 12+13 0-ULP probe (0 spills) and 32k/128k needles
+(5/5), and two clean canonical boots were recorded. Both canonical boots
+regressed at high concurrency (`sampled_c8` −19.5%/−20.6%, `sampled_c16`
+−15.9%/−17.0% vs the `0.3.1` mean). Five fresh-boot attribution arms isolated
+`ZERO_SKIP_ROWS=16` (13B) as the primary cause and 13D as a secondary c4/c8/c16
+cost; 13A was neutral. `spark-nemochonk:0.1.2` was restored from `ref-012` and
+Ring 1 resumed; Ring 2 was untouched. Full tables, deltas, acceptance,
+telemetry, and evidence index are in `RESULTS.md`.
