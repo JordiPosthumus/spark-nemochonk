@@ -268,9 +268,13 @@ RTR_HD float rtr_fdiv_rn(float a, float b) {
 
 RTR_HD float rtr_exp_f32(float x) {
 #if defined(__CUDA_ARCH__) && (defined(__NVCC__) || defined(__CUDA__))
-    return ::expf(x);
+    // `expf` on CUDA is fast but not correctly rounded (up to ~2 ULP), which
+    // can flip a 1-ULP sigmoid weight at a BF16/FP32 rounding boundary (seen
+    // at M=65, score-space routing on GB10).  The 0-ULP reference defines
+    // `expf` as binary64 exp rounded to binary32, so match that on device too.
+    return static_cast<float>(::exp(static_cast<double>(x)));
 #else
-    // IEEE-754 binary64 exp -> binary32 round matches CUDA libdevice `__nv_expf` to 0.5-ULP.
+    // Host simulation of the device path: binary64 exp rounded to binary32.
     return static_cast<float>(std::exp(static_cast<double>(x)));
 #endif
 }

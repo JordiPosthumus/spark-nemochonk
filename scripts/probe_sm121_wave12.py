@@ -344,12 +344,30 @@ def _verify_wave12a_12c_tma_tc_doorbell_and_relu2_0ulp(
         else:
             y_unfused = bf12_mod.apply_bf12_tc_gemm_m17_128(packed_w1, xm, lut_u32=lut_w1)
         assert y_unfused is not None
-        inv_c = np.float32(np.float32(1.0) / np.float32(clamp_scale))
-        uf_f32 = y_unfused.detach().cpu().to(torch.float32).numpy()
-        clamped_f32 = (np.float32(clamp_scale) * np.tanh((uf_f32 * inv_c).astype(np.float32)).astype(np.float32)).astype(np.float32)
-        relu_f32 = np.where(np.isnan(clamped_f32), clamped_f32, np.maximum(np.float32(0.0), clamped_f32)).astype(np.float32)
-        y_ref = torch.from_numpy((relu_f32 * relu_f32).astype(np.float32)).to(torch.bfloat16)
-        if not torch.equal(y_fused.detach().cpu().view(torch.uint16), y_ref.view(torch.uint16)):
+        if y_unfused.is_cuda:
+            # Compare against the actual production operator being fused, not
+            # a host NumPy tanh.  At BF16 tie boundaries CUDA `tanhf` (used by
+            # the fused kernel) and NumPy's tanh can differ by 1 FP32 ULP,
+            # which flips the BF16 rounding of a value sitting exactly on a
+            # midpoint (observed at x=5.53125, clamp_scale=16 on GB10).  The
+            # Triton kernel is the vLLM semantic reference this fusion must
+            # match bit-for-bit.  The offline CPU self-test has no vLLM and
+            # keeps the NumPy formula below.
+            from vllm.models.mistral.mistral_large5.nvidia.mlp import (
+                _clamped_relu2 as _production_clamped_relu2,
+            )
+
+            y_ref = _production_clamped_relu2(y_unfused, clamp_scale)
+        else:
+            inv_c = np.float32(np.float32(1.0) / np.float32(clamp_scale))
+            uf_f32 = y_unfused.detach().cpu().to(torch.float32).numpy()
+            clamped_f32 = (np.float32(clamp_scale) * np.tanh((uf_f32 * inv_c).astype(np.float32)).astype(np.float32)).astype(np.float32)
+            relu_f32 = np.where(np.isnan(clamped_f32), clamped_f32, np.maximum(np.float32(0.0), clamped_f32)).astype(np.float32)
+            y_ref = torch.from_numpy((relu_f32 * relu_f32).astype(np.float32)).to(torch.bfloat16)
+        if not torch.equal(
+            y_fused.detach().cpu().view(torch.uint16),
+            y_ref.detach().cpu().view(torch.uint16),
+        ):
             raise RuntimeError(f"Fused ClampedReLU2 w1 0-ULP mismatch at M={m_sub}!")
 
     return {
