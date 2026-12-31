@@ -96,6 +96,33 @@ Thus a `K=2` step only has to be roughly 5–10% cheaper than `K=3` at the media
 
 In both captures, all three ranks reported ~96% GPU utilization in almost every sample (mean ~90%, with one 0% sample at a request boundary), SM clocks 2,171–2,190 MHz, temperatures 50–55 °C, and host load averages ~2 on workers and ~4.8 on the head. No thermal or clock throttling is visible. GPU power telemetry read ~22–26 W (the GB10 `power.limit`/`memory.used` fields are `[N/A]` in `nvidia-smi`, so power is not a reliable bottleneck indicator here). The GPU is busy during the active request; the question the trace must answer is *which kernels and gaps make up the ~85 ms step and the long TTFT*.
 
+### Round-4 passive memory headroom
+
+The original passive collector recorded GPU and host load but not the `/proc/meminfo`
+fields behind the rank-0 guard kill. Round 4 adds a read-only `MemTotal`, `MemFree`,
+`MemAvailable`, `Buffers`, `Cached`, `Shmem`, `SReclaimable`, `SUnreclaim`,
+`AnonPages` and `Mapped` sample over the existing SSH command. The manifest records
+the configured `kill_gib`/`warn_gib` thresholds (best effort; legacy captures remain
+parseable). `analyze_passive.py` reports per-node `memory` minima, per-sample
+`available_gib_by_sample`, and the minimum headroom above the configured kill and
+warning lines.
+
+A single **read-only, 12-second** sample at 00:23:43 UTC (while one request was
+active; not a trend) observed:
+
+| Rank | MemAvailable | MemFree | Cached | Shmem | Min headroom over 2 GiB kill |
+|---|---:|---:|---:|---:|---:|
+| head (Spark6-lan) | 4.680 GiB | 3.207 GiB | 3.147 GiB | 1.277 GiB | 2.680 GiB |
+| Spark4 | 7.300 GiB | 3.520 GiB | 3.990 GiB | 0.793 GiB | 5.300 GiB |
+| Spark5 | 7.363 GiB | 2.800 GiB | 5.665 GiB | 0.901 GiB | 5.363 GiB |
+
+No rank was near the 3 GiB warning or 2 GiB kill line in that sample. This does not
+explain the incident's two-second drawdown: the collector still lacks the brief's
+high-frequency PSI/cgroup/pinned-memory history, process breakdown and gateway
+correlation, and no guard behavior was changed. The instrumented capture and its
+four offline tests are tracked with the round-4 loader and decode changes in
+[`ROUND4_SAFETY_AND_AUDIT_NOTES.md`](ROUND4_SAFETY_AND_AUDIT_NOTES.md).
+
 ## 3. What passive telemetry can and cannot tell us
 
 **Can show:** real request mix, concurrency, context length, prefix-cache dependence, TTFT/decode/e2e latency distributions, MTP acceptance and its variance, throughput phases, and whether clocks/temperature are healthy.
@@ -128,7 +155,7 @@ In both captures, all three ranks reported ~96% GPU utilization in almost every 
 ## 6. Files
 
 - `collect_passive.py` — read-only GET `/health`, GET `/metrics`, and `nvidia-smi`/`/proc/loadavg` sampler; no inference or profiler attach.
-- `analyze_passive.py` — Prometheus + host telemetry summary.
+- `analyze_passive.py` — Prometheus + host telemetry summary, including passive per-rank memory headroom.
 - `analyze_logs.py` — rolling vLLM engine/SpecDecoding log summary.
 - `analyze_draft_depth.py` / `earned_depth_analysis.json` — passive `K=3` vs `K=2` break-even analysis; no measured `T2/T3`.
 - `make_profile_config.py` — generates an ignored `config/cluster-profile.local.json` with `--profiler-config` for a future drained window; canonical config untouched.
@@ -137,5 +164,7 @@ In both captures, all three ranks reported ~96% GPU utilization in almost every 
 - Per-sample Prometheus snapshots are stored compressed as `capture-*/raw/metrics_*.prom.gz`; `analyze_passive.py` reads them directly.
 - `rolling_log_summary.json` — rolling 4.5 h summary.
 - `PROFILE_RUNBOOK.md` — exact free-window procedure and guardrails.
+- `ROUND4_SAFETY_AND_AUDIT_NOTES.md` — round-4 memory visibility, loader fallback fix, decode host cleanups and the prefill/regression audits.
+- `FEEDBACK_TO_BRIEF_AUTHOR.md` — proposed response to the author of the external review brief, with confirmed points, corrections and open questions.
 
 *No ring changes, restarts, drains, inference requests, or profiler attachments were performed for this report.*

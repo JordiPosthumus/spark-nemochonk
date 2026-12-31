@@ -1,4 +1,4 @@
-# Free-window profiling runbook — 0.1.2 vs candidate `9690926`
+# Free-window profiling runbook — 0.1.2 vs candidate `9ee932a` (+ round-4 safety fixes)
 
 **Do not run this while Ring 1 is serving a user.** It requires stopping/draining the ring, which is a separate, explicitly approved window. Passive capture (`collect_passive.py`) is safe during live use; everything below that restarts or profiles is not.
 
@@ -9,7 +9,7 @@ From the passive baseline ([README.md](README.md)), the first trace should separ
 1. **Decode step budget:** target forward vs draft prefill vs each MTP step vs verification vs lm_head/sampling vs communication vs CPU launch gaps, for `c=1` long-context decode.
 2. **TTFT budget:** cold-prompt prefill kernels (indexer, attention, MoE, GDP, logits) on a 32k/64k/128k prompt.
 3. **Acceptance-phase effect:** same engine path in a low-acceptance (<2.25) vs high-acceptance (>3.25) generation phase, if reproducible with non-user prompts.
-4. **Candidate vs reference:** same request shapes and same session settings on `0.1.2` (`fe74a61`) and candidate `9690926` (MTP root-cause fixes through `bb8c70f`, pruned captures in `af1c719`, metadata dedup in `9690926`).
+4. **Candidate vs reference:** same request shapes and same session settings on `0.1.2` (`fe74a61`) and the repaired candidate (MTP root-cause fixes through `bb8c70f`, pruned captures in `af1c719`, metadata dedup in `9690926`, capture-miss diagnostics in `9ee932a`, plus round-4 host/loader changes).
 
 Use only synthetic/controlled prompts for traces. Do not capture or commit user prompt content.
 
@@ -25,11 +25,11 @@ python3 experiments/2026-12-30-031-live-profile/analyze_passive.py \
   experiments/2026-12-30-031-live-profile/capture-<stamp>
 ```
 
-This only does GET `/health`, GET `/metrics`, and read-only `nvidia-smi`/`/proc/loadavg` via SSH. It sends no inference requests.
+This only does GET `/health`, GET `/metrics`, and read-only `nvidia-smi`/`/proc/loadavg`/`/proc/meminfo` via SSH. It sends no inference requests. The analyzer reports per-rank `MemAvailable` minima and headroom above the configured warning/kill lines when the capture includes `/proc/meminfo`.
 
 ## 2. Prepare the profiled server (offline; before draining)
 
-1. Build/load the candidate image from **`9690926`** on all ranks (confirm image IDs; the TMA mbarrier fence in `bb8c70f` changes CUDA source). For the reference arm, keep `0.1.2` (`fe74a61`).
+1. Build/load the candidate image from the current repaired commit on all ranks (confirm image IDs; the TMA mbarrier fence in `bb8c70f` changes CUDA source). For the reference arm, keep `0.1.2` (`fe74a61`). Do not build on a node while its ring is serving.
 2. Generate an ignored profile config from the arm's canonical config. The canonical `config/cluster.json` stays untouched:
 
 ```bash
@@ -116,7 +116,7 @@ python3 experiments/2026-12-30-031-live-profile/analyze_torch_trace.py \
   experiments/.../traces/<arm>/<rank>.pt.trace.json.gz --top 25
 ```
 
-The analyzer reports kernel self-time, top kernels, and union-of-kernel-intervals busy/gap time. It is not a dependency/critical-path proof and profiled throughput is not a benchmark result. Compare the same session prefixes and request shapes across `0.1.2` and candidate `9690926`.
+The analyzer reports kernel self-time, top kernels, and union-of-kernel-intervals busy/gap time. It is not a dependency/critical-path proof and profiled throughput is not a benchmark result. Compare the same session prefixes and request shapes across `0.1.2` and the repaired candidate.
 
 ## 5. Nsight Systems / Nsight Compute (only if torch trace is insufficient)
 
