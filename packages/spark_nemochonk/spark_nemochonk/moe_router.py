@@ -451,14 +451,14 @@ def launch_sm121_bf16_gate_sigmoid_bias_topk(
 
 
 def _sm121_sigmoid_bias_topk_impl(
-    logits: Any,
-    bias: Optional[Any],
-    is_padding: Optional[Any],
+    logits: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    is_padding: Optional[torch.Tensor],
     topk: int,
     renormalize: bool,
     routed_scale: float,
     bias_on_logits: bool,
-) -> tuple[Any, Any]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     return launch_sm121_sigmoid_bias_topk(
         logits,
         bias,
@@ -471,14 +471,14 @@ def _sm121_sigmoid_bias_topk_impl(
 
 
 def _sm121_sigmoid_bias_topk_fake(
-    logits: Any,
-    bias: Optional[Any],
-    is_padding: Optional[Any],
+    logits: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    is_padding: Optional[torch.Tensor],
     topk: int,
     renormalize: bool,
     routed_scale: float,
     bias_on_logits: bool,
-) -> tuple[Any, Any]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     del bias, is_padding, renormalize, routed_scale, bias_on_logits
     num_tokens = logits.shape[0]
     return (
@@ -488,15 +488,15 @@ def _sm121_sigmoid_bias_topk_fake(
 
 
 def _sm121_bf16_gate_topk_impl(
-    router_input: Any,
-    gate_weight: Any,
-    bias: Optional[Any],
-    is_padding: Optional[Any],
+    router_input: torch.Tensor,
+    gate_weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    is_padding: Optional[torch.Tensor],
     topk: int,
     renormalize: bool,
     routed_scale: float,
     bias_on_logits: bool,
-) -> tuple[Any, Any]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     return launch_sm121_bf16_gate_sigmoid_bias_topk(
         router_input,
         gate_weight,
@@ -510,15 +510,15 @@ def _sm121_bf16_gate_topk_impl(
 
 
 def _sm121_bf16_gate_topk_fake(
-    router_input: Any,
-    gate_weight: Any,
-    bias: Optional[Any],
-    is_padding: Optional[Any],
+    router_input: torch.Tensor,
+    gate_weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    is_padding: Optional[torch.Tensor],
     topk: int,
     renormalize: bool,
     routed_scale: float,
     bias_on_logits: bool,
-) -> tuple[Any, Any]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     del gate_weight, bias, is_padding, renormalize, routed_scale, bias_on_logits
     num_tokens = router_input.shape[0]
     return (

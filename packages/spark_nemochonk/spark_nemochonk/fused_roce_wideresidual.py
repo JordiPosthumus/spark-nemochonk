@@ -1675,7 +1675,7 @@ def _resolve_default_ar_fn() -> Callable[[Any], Any]:
         return lambda t: t  # noqa: E731
 
 
-def _nemochonk_roce_doorbell_begin_impl(routed_partial: Any) -> Any:
+def _nemochonk_roce_doorbell_begin_impl(routed_partial: torch.Tensor) -> torch.Tensor:
     dkey = _device_key(routed_partial.device)
     if int(routed_partial.numel()) == 0:
         _ACTIVE_DOORBELL_OP[dkey] = ("noop", routed_partial)
@@ -1714,15 +1714,15 @@ def _nemochonk_roce_doorbell_begin_impl(routed_partial: Any) -> Any:
     return routed_partial.new_empty((0,), dtype=torch.uint8)
 
 
-def _nemochonk_roce_doorbell_begin_fake(routed_partial: Any) -> Any:
+def _nemochonk_roce_doorbell_begin_fake(routed_partial: torch.Tensor) -> torch.Tensor:
     return routed_partial.new_empty((0,), dtype=torch.uint8)
 
 
 def _nemochonk_roce_doorbell_end_impl(
-    routed_partial: Any,
-    shared_output: Any,
-    tok: Any,
-) -> Any:
+    routed_partial: torch.Tensor,
+    shared_output: torch.Tensor,
+    tok: torch.Tensor,
+) -> torch.Tensor:
     del shared_output, tok
     dkey = _device_key(routed_partial.device)
     state = _ACTIVE_DOORBELL_OP.pop(dkey, None)
@@ -1741,10 +1741,10 @@ def _nemochonk_roce_doorbell_end_impl(
 
 
 def _nemochonk_roce_doorbell_end_fake(
-    routed_partial: Any,
-    shared_output: Any,
-    tok: Any,
-) -> Any:
+    routed_partial: torch.Tensor,
+    shared_output: torch.Tensor,
+    tok: torch.Tensor,
+) -> torch.Tensor:
     del shared_output, tok
     return torch.empty_like(routed_partial)
 
@@ -3375,10 +3375,10 @@ def register_trunk_prologue_model(model: Any) -> int:
 
 
 def _apply_registered_trunk_prologue_impl(
-    input_ids: Any,
+    input_ids: torch.Tensor,
     model_id: int,
     has_read2: bool,
-) -> tuple[Any, Any, Any]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     ref = _REGISTERED_TRUNK_MODELS.get(int(model_id))
     model = ref() if ref is not None else None
     if model is None:
@@ -3435,10 +3435,10 @@ def _apply_registered_trunk_prologue_impl(
 
 
 def _apply_registered_trunk_prologue_fake(
-    input_ids: Any,
+    input_ids: torch.Tensor,
     model_id: int,
     has_read2: bool,
-) -> tuple[Any, Any, Any]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     del model_id
     m = input_ids.reshape(-1).shape[0]
     streams = input_ids.new_empty((m, 16896), dtype=torch.float32)

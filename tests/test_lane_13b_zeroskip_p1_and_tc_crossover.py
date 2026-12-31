@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import dataclasses
+import io
 import os
 from pathlib import Path
 import re
@@ -41,12 +42,17 @@ PKG_ROOT = REPO_ROOT / "packages" / "spark_nemochonk"
 CSRC_DIR = PKG_ROOT / "spark_nemochonk" / "csrc"
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 TESTS_DIR = REPO_ROOT / "tests"
-for _p in (str(PKG_ROOT), str(SCRIPTS_DIR), str(TESTS_DIR)):
+for _p in (str(REPO_ROOT), str(PKG_ROOT), str(SCRIPTS_DIR), str(TESTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import example_site  # noqa: E402
 import probe_sm121_wave9 as wave9  # noqa: E402
 import spark_nemochonk.zero_skip as zs_mod  # noqa: E402
+from spark_nemochonk_cli.config import (  # noqa: E402
+    configuration as cluster_configuration,
+    expected_environment,
+)
 import test_025_wave6_gemv_indexer_gdp_zeroskip as t_wave6  # noqa: E402
 import test_lane_zeroskip_tma as t_zs_tma  # noqa: E402
 
@@ -1178,6 +1184,23 @@ class Lane13BZeroSkipP1AndTcCrossoverTests(unittest.TestCase):
     ) -> None:
         lib = self._bind_cdll()
 
+        # 0. Resolve the real cluster recipe (`tp3-triangle`) exactly as `bin/spark` does and
+        #    prove the candidate's `config/cluster.json` pins the SIMT threshold to 16, not 48
+        #    (48 would route M=17..48 to SIMT and silently disable the TMA TC crossover).
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert example_site.main() == 0
+        cluster_args = type(
+            "ClusterArgs",
+            (),
+            {"cluster_config": None, "shape": "tp3-triangle", "nodes_config": None},
+        )()
+        cluster, nodes, _ = cluster_configuration(cluster_args)
+        cluster_env = expected_environment(cluster, nodes["nodes"][0])
+        self.assertEqual(cluster_env.get("VLLM_NEMOCHONK_ZERO_SKIP_ROWS"), "16")
+        self.assertEqual(cluster_env.get("VLLM_NEMOCHONK_ZERO_SKIP_TC_FC2"), "1")
+        self.assertEqual(cluster_env.get("VLLM_NEMOCHONK_SM121_TMA_MOE_TC"), "1")
+        self.assertEqual(cluster_env.get("VLLM_NEMOCHONK_SM121_TMA"), "1")
+
         # 1. Verify default `zero_skip_max_rows() == 16` when env vars are unset, plus overrides:
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("VLLM_NEMOCHONK_ZERO_SKIP_ROWS", None)
@@ -1354,20 +1377,19 @@ class Lane13BZeroSkipP1AndTcCrossoverTests(unittest.TestCase):
             zs_mod._INSTALLED = False
             with contextlib.ExitStack() as stack:
                 stack.enter_context(mock.patch.dict(sys.modules, fake_mods))
+                dispatch_env = dict(cluster_env)
+                dispatch_env["VLLM_NEMOCHONK_ZERO_SKIP_LIB"] = str(self.zskip_sm121_so)
+                # Drive dispatch from the REAL cluster-loaded environment (including its
+                # `VLLM_NEMOCHONK_ZERO_SKIP_ROWS=16`), not from a test-local override.
                 stack.enter_context(
                     mock.patch.dict(
                         os.environ,
-                        {
-                            "VLLM_NEMOCHONK_ZERO_SKIP_LIB": str(self.zskip_sm121_so),
-                            "VLLM_NEMOCHONK_ZERO_SKIP_TC_FC2": "1",
-                            "VLLM_NEMOCHONK_SM121_TMA_MOE_TC": "1",
-                        },
+                        dispatch_env,
                         clear=False,
                     )
                 )
-                # Ensure `VLLM_NEMOCHONK_ZERO_SKIP_ROWS` is UNSET so default `16` governs!
-                os.environ.pop("VLLM_NEMOCHONK_ZERO_SKIP_ROWS", None)
                 os.environ.pop("VLLM_ML5_ZERO_SKIP_ROWS", None)
+                self.assertEqual(zs_mod.zero_skip_max_rows(), 16)
                 stack.enter_context(
                     mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False)
                 )

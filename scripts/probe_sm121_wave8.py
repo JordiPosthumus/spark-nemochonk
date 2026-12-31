@@ -1753,7 +1753,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "wave": "0.2.7-wave8",
         "ok": True,
         "wave6_self_test": wave6_self["ok"],
@@ -1807,7 +1807,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave8] offline 0.3.1 Wave-8 (candidate-9) self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave8] offline 0.3.2 Wave-8 (candidate-9) self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(GDP -99.8% SFU + uint2/cs 0-ULP, CERT=2 <BM=2,3> + sm_x 0-ULP, in-place MTP draft meta, NEON BF16->F32 + 4-slot cudaEvent DMA)"
         )
         return 0
@@ -1846,7 +1846,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "mode": "sm121_silicon_probe_wave8",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "wave": "0.2.7-wave8",
         "ok": True,
         "device_name": dev_name,

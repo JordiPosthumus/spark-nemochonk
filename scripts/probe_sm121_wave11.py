@@ -389,7 +389,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "wave": "0.3.0-wave11",
         "ok": True,
         "launch_bounds_64regs_checked": lb_checked,
@@ -439,7 +439,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave11] offline 0.3.1 Wave-11 self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave11] offline 0.3.2 Wave-11 self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(11A single-CUDAGraph MTP advance/argmax, 11B-1/11B-2 sm_121a 1D TMA SparseMQA & MoE TC 0-ULP, "
             f"11C 2 MiB THP LockedHostMemory + GPU-L2 RoCE + plugin hooks)"
         )
@@ -491,7 +491,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     report = {
         "mode": "sm121a_silicon_probe_wave11",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "wave": "0.3.0-wave11",
         "ok": True,
         "device_name": dev_name,
@@ -510,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
         )
     print(
-        f"[probe_sm121_wave11] SM121a Wave-11 (0.3.1) probe PASSED in {elapsed:.2f}s on {dev_name}: "
+        f"[probe_sm121_wave11] SM121a Wave-11 (0.3.2) probe PASSED in {elapsed:.2f}s on {dev_name}: "
         f"zs_has_sm121_tma={spills['zs_has_sm121_tma']}, 0 spills, 11A/11B/11C 0-ULP (2MiB THP={thp_live_aligned})."
     )
     return 0

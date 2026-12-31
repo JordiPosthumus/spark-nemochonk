@@ -1010,7 +1010,7 @@ def test_030_track10b1_10a2_10a1_end_to_end_mtp_model_hook_0ulp(
 def test_030_plugin_register_idempotency_recipe_dockerfile_and_wave10_11_probes(
     tmp_path: Path,
 ) -> None:
-    assert spark_nemochonk.__version__ == "0.3.1"
+    assert spark_nemochonk.__version__ == "0.3.2"
 
     # 1. `plugin.register()` runs cleanly and idempotently:
     plugin_mod.register()
@@ -1018,10 +1018,10 @@ def test_030_plugin_register_idempotency_recipe_dockerfile_and_wave10_11_probes(
 
     # 2. `config/cluster.json` version, strictly sorted environment keys, & all 15 Wave 10/11 flags:
     cluster = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
-    assert cluster["container"]["image"] == "spark-nemochonk:0.3.1"
+    assert cluster["container"]["image"] == "spark-nemochonk:0.3.2"
     assert (
         cluster["container"]["expected_labels"]["local.spark-nemochonk.spark_nemochonk.version"]
-        == "0.3.1"
+        == "0.3.2"
     )
     env = cluster["environment"]
     assert list(env.keys()) == sorted(env.keys()), "config/cluster.json environment keys must be strictly alphabetical!"
@@ -1048,7 +1048,7 @@ def test_030_plugin_register_idempotency_recipe_dockerfile_and_wave10_11_probes(
 
     # 3. `docker/Dockerfile` `-arch=sm_121a` across all 8 nvcc builds, Stage 5 ABIs, and Waves 1..12 probes:
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
-    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.1" in dockerfile
+    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.2" in dockerfile
     assert dockerfile.count("-arch=sm_121a") >= 7, (
         f"Expected >= 7 -arch=sm_121a nvcc builds in Stage 4, found {dockerfile.count('-arch=sm_121a')}"
     )
@@ -1079,4 +1079,4 @@ def test_030_plugin_register_idempotency_recipe_dockerfile_and_wave10_11_probes(
         assert f"Wave-{w_num} self-test OK" in proc.stdout
         doc = json.loads(j_out.read_text(encoding="utf-8"))
         assert doc["ok"] is True
-        assert doc["version"] == "0.3.1"
+        assert doc["version"] == "0.3.2"

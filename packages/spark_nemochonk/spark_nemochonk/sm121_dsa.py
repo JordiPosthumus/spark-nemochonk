@@ -68,6 +68,10 @@ try:
 except ImportError:  # pragma: no cover - controller hosts without PyTorch
     torch = None  # type: ignore[assignment]
 
+# Resolved to vLLM's opaque `LayerName` type when the custom op is registered;
+# the fallback keeps this module importable on hosts without vLLM.
+LayerNameType: Any = Any
+
 logger = logging.getLogger(__name__)
 
 FP8_MQA_ROW_BYTES = 528
@@ -1680,15 +1684,17 @@ def apply_registered_ml5_indexer_prologue(
 
 
 def _ensure_prologue_custom_op_registered() -> bool:
-    global _PROLOGUE_CUSTOM_OP_REGISTERED
+    global LayerNameType, _PROLOGUE_CUSTOM_OP_REGISTERED
     if _PROLOGUE_CUSTOM_OP_REGISTERED:
         return True
     if torch is None:
         return False
     try:
+        from vllm.utils.torch_utils import LayerNameType as _VllmLayerNameType
         from vllm.utils.torch_utils import direct_register_custom_op
     except ImportError:
         return False
+    LayerNameType = _VllmLayerNameType
 
     if hasattr(torch.ops, "vllm") and hasattr(torch.ops.vllm, "nemochonk_sm121_indexer_prologue"):
         _PROLOGUE_CUSTOM_OP_REGISTERED = True
@@ -1699,7 +1705,7 @@ def _ensure_prologue_custom_op_registered() -> bool:
         indexer_k_cache: torch.Tensor,
         idx_id: int,
         n_heads: int,
-        k_cache_prefix: Any,
+        k_cache_prefix: LayerNameType,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         del n_heads
         return apply_registered_ml5_indexer_prologue(
@@ -1714,7 +1720,7 @@ def _ensure_prologue_custom_op_registered() -> bool:
         indexer_k_cache: torch.Tensor,
         idx_id: int,
         n_heads: int,
-        k_cache_prefix: Any,
+        k_cache_prefix: LayerNameType,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         del indexer_k_cache, idx_id, k_cache_prefix
         m_rows = (

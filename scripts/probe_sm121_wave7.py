@@ -687,7 +687,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "wave": "0.2.6-wave7",
         "ok": True,
         "wave6_self_test": wave6_self["ok"],
@@ -926,7 +926,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave7] offline 0.3.1 Wave-7 (candidate-8) self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave7] offline 0.3.2 Wave-7 (candidate-8) self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(zs_moe_tc 0-retile 0-ULP, CERT=2 sparse survivor reset 0-ULP, AoT BF12 lm_head 0-JIT, 0-alloc EAGLE shard)"
         )
         return 0
@@ -957,7 +957,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "mode": "sm121_silicon_probe_wave7",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "wave": "0.2.6-wave7",
         "ok": True,
         "device_name": dev_name,

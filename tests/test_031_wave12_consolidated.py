@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Consolidated `spark-nemochonk 0.3.1` (Wave 12: Lanes 12A + 12B + 12C + 12D) End-to-End Integration Suite.
+"""Consolidated `spark-nemochonk 0.3.2` (Wave 12: Lanes 12A + 12B + 12C + 12D) End-to-End Integration Suite.
 
 Exercises cross-module glue across all 4 consolidated Wave 12 branches:
 1. Cross-Lane `M = 24..128` (`Lane 12A` `bf12ug_tc_gemm_m17_128_v6` TMA Doorbell Producer ->
@@ -28,7 +28,7 @@ Exercises cross-module glue across all 4 consolidated Wave 12 branches:
      cleanly when `VLLM_NEMOCHONK_SM121_MOE_ROUTER="0"`.
 4. `Lane 12B` `160`-Thread 1D TMA `L2::evict_first` Indexer (`sdsa ABI v4`) + `3x` TP-Sharded Prefill
    `q_input_norm + q_quant_scale_clear` (`M = 301` ragged 2-chunk prefill `0-ULP` vs unsharded `TP=1`).
-5. `0.3.1` Version, Strictly Alphabetical `config/cluster.json` Wave-12 Environment, `upstreams.lock.json`
+5. `0.3.2` Version, Strictly Alphabetical `config/cluster.json` Wave-12 Environment, `upstreams.lock.json`
    Immutability (`nccl`/`tilelang`/`sparknet`/`b12x` untouched), `docker/Dockerfile` (`-arch=sm_121a` x 8,
    Stage 5 ABIs `v6/v4/v5/v1`), and `scripts/probe_sm121_wave12.py --self-test`.
 
@@ -975,21 +975,21 @@ def test_031_lane12b_tma_indexer_and_3x_tp_sharded_prefill_q_input_norm_0ulp(
 
 
 # ===========================================================================
-# 5. `0.3.1` Recipe, `upstreams.lock.json`, `Dockerfile`, & `probe_sm121_wave12.py`
+# 5. `0.3.2` Recipe, `upstreams.lock.json`, `Dockerfile`, & `probe_sm121_wave12.py`
 # ===========================================================================
 
 
 def test_031_recipe_dockerfile_upstreams_immutability_and_wave12_probe_selftest(
     tmp_path: Path,
 ) -> None:
-    assert spark_nemochonk.__version__ == "0.3.1"
+    assert spark_nemochonk.__version__ == "0.3.2"
 
     # 1. `config/cluster.json` version, strictly alphabetical `environment`, & all 9 Wave-12 flags:
     cluster = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
-    assert cluster["container"]["image"] == "spark-nemochonk:0.3.1"
+    assert cluster["container"]["image"] == "spark-nemochonk:0.3.2"
     assert (
         cluster["container"]["expected_labels"]["local.spark-nemochonk.spark_nemochonk.version"]
-        == "0.3.1"
+        == "0.3.2"
     )
     env = cluster["environment"]
     assert list(env.keys()) == sorted(env.keys()), "config/cluster.json environment keys must be strictly alphabetical!"
@@ -1008,10 +1008,10 @@ def test_031_recipe_dockerfile_upstreams_immutability_and_wave12_probe_selftest(
     for k, v in required_031_env.items():
         assert env.get(k) == v, f"Missing or wrong cluster.json env[{k!r}] == {env.get(k)!r} (expected {v!r})"
 
-    # 2. `upstreams.lock.json` `0.3.1` local metadata + untouched `nccl`, `tilelang`, `sparknet`, `b12x` locks:
+    # 2. `upstreams.lock.json` `0.3.2` local metadata + untouched `nccl`, `tilelang`, `sparknet`, `b12x` locks:
     upstreams = json.loads((REPO_ROOT / "upstreams.lock.json").read_text(encoding="utf-8"))
-    assert upstreams["generated_from_baseline"] == "spark-nemochonk-0.3.1"
-    assert upstreams["sources"]["spark_nemochonk"]["version"] == "0.3.1"
+    assert upstreams["generated_from_baseline"] == "spark-nemochonk-0.3.2"
+    assert upstreams["sources"]["spark_nemochonk"]["version"] == "0.3.2"
     assert upstreams["sources"]["nccl"]["revision"] == "12df1a11afad322be5a204a2db890161cbf8131d"
     assert upstreams["sources"]["nccl"]["expected_tree"] == "bae6b6ad4d6c885814fc36115821dbd5232c4217"
     assert upstreams["sources"]["sparknet"]["revision"] == "6838c9b796f3ad38044fdf71eb7baf6b8021b04f"
@@ -1021,7 +1021,7 @@ def test_031_recipe_dockerfile_upstreams_immutability_and_wave12_probe_selftest(
 
     # 3. `docker/Dockerfile` `-arch=sm_121a` x 8 (including `libsm121_moe_router.so`), Stage 5 ABIs `v6/v4/v5/v1`, & Waves 1..12 probes:
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
-    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.1" in dockerfile
+    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.2" in dockerfile
     assert dockerfile.count("-arch=sm_121a") == 8, (
         f"Expected 8 -arch=sm_121a nvcc builds in Stage 4, found {dockerfile.count('-arch=sm_121a')}"
     )
@@ -1035,7 +1035,7 @@ def test_031_recipe_dockerfile_upstreams_immutability_and_wave12_probe_selftest(
         "dsa.sdsa_abi_version() == 4",
         "dsa.sdsa_has_sm121_tma() == 1",
         "router.sm121_router_abi_version() == 1",
-        'print("spark-nemochonk 0.3.1 runtime image verification passed")',
+        'print("spark-nemochonk 0.3.2 runtime image verification passed")',
     ):
         assert expected_snippet in dockerfile, f"Dockerfile missing {expected_snippet!r}"
     for w_idx in range(1, 13):
@@ -1055,7 +1055,7 @@ def test_031_recipe_dockerfile_upstreams_immutability_and_wave12_probe_selftest(
     assert "Wave-12 self-test OK" in proc.stdout
     doc = json.loads(j_out.read_text(encoding="utf-8"))
     assert doc["ok"] is True
-    assert doc["version"] == "0.3.1"
+    assert doc["version"] == "0.3.2"
     assert doc["abis"] == {"bf12ug": 6, "sdsa": 4, "frwr": 5, "sm121_router": 1}
     assert doc["tma_codegen"] == {"bf12ug_has_sm121_tma": 1, "sdsa_has_sm121_tma": 1}
     assert doc["launch_bounds_8_cu_audit"]["cu_file_count"] == 8

@@ -674,7 +674,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "wave": "0.3.0-wave10",
         "ok": True,
         "launch_bounds_64regs_checked": lb_checked,
@@ -722,7 +722,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave10] offline 0.3.1 Wave-10 self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave10] offline 0.3.2 Wave-10 self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(BF12 v5->RoCE doorbell + MTP 704t norm + PDL MTP prologue 0-ULP, "
             f"0-prep-launch GDP sgdp v2 0-ULP, 0-Triton-launch DSA sdsa v3 0-ULP)"
         )
@@ -764,7 +764,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     report = {
         "mode": "sm121_silicon_probe_wave10",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "wave": "0.3.0-wave10",
         "ok": True,
         "device_name": dev_name,
@@ -780,7 +780,7 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
         )
     print(
-        f"[probe_sm121_wave10] SM121a Wave-10 (0.3.1) probe PASSED in {elapsed:.2f}s on {dev_name}: "
+        f"[probe_sm121_wave10] SM121a Wave-10 (0.3.2) probe PASSED in {elapsed:.2f}s on {dev_name}: "
         f"ABIs {spills['abis']} 0 spills, BF12->RoCE doorbell + MTP norm/prologue + 0-prep GDP + 0-Triton DSA 0-ULP."
     )
     return 0

@@ -479,13 +479,13 @@ def test_wave9_028_standing_invariants_23_patches_immutability_and_probe_selftes
 ) -> None:
     import test_025_wave6_gemv_indexer_gdp_zeroskip as t_wave6
 
-    # 1. Version `0.3.1` & sorted `config/cluster.json` Wave-9 env defaults:
-    assert spark_nemochonk.__version__ == "0.3.1"
+    # 1. Version `0.3.2` & sorted `config/cluster.json` Wave-9 env defaults:
+    assert spark_nemochonk.__version__ == "0.3.2"
     cluster = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
-    assert cluster["container"]["image"] == "spark-nemochonk:0.3.1"
+    assert cluster["container"]["image"] == "spark-nemochonk:0.3.2"
     assert (
         cluster["container"]["expected_labels"]["local.spark-nemochonk.spark_nemochonk.version"]
-        == "0.3.1"
+        == "0.3.2"
     )
     env = cluster["environment"]
     assert list(env.keys()) == sorted(env.keys())
@@ -507,7 +507,7 @@ def test_wave9_028_standing_invariants_23_patches_immutability_and_probe_selftes
 
     # 2. `docker/Dockerfile` Stage 5 checks (`frwr_abi_version() >= 2`, `probe_sm121_wave1..9.py`, `sp_prefill`):
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
-    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.1" in dockerfile
+    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.2" in dockerfile
     assert "frwr.frwr_abi_version() == 5" in dockerfile
     assert 'hasattr(frwr, "sparknet_direct_stage_doorbell_launch")' in dockerfile
     assert 'hasattr(frwr, "sparknet_direct_wait_reduce_bf16_launch")' in dockerfile
@@ -602,6 +602,6 @@ def test_wave9_028_standing_invariants_23_patches_immutability_and_probe_selftes
     assert "Wave-9 (candidate-10) self-test OK" in proc.stdout
     doc = json.loads(json_out.read_text(encoding="utf-8"))
     assert doc["ok"] is True
-    assert doc["version"] == "0.3.1"
+    assert doc["version"] == "0.3.2"
     assert doc["wave"] == "0.2.8-wave9"
     assert doc["frwr_abi_version"] >= 2

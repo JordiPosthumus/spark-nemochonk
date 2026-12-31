@@ -750,8 +750,8 @@ def test_plugin_register_installs_all_wave1_and_wave2_hooks_cleanly(
 def test_full_35_patch_stack_dockerfile_8_libs_and_probe_sm121_wave2_selftest(
     tmp_path: Path,
 ) -> None:
-    """Verify `0.3.1` version, attribution, 8+ `.so` Dockerfile Stage 4/5 checks, 36 patches (`--fuzz=0`), `py_compile`, and `probe_sm121_wave2.py --self-test`."""
-    assert spark_nemochonk.__version__ == "0.3.1"
+    """Verify `0.3.2` version, attribution, 8+ `.so` Dockerfile Stage 4/5 checks, 36 patches (`--fuzz=0`), `py_compile`, and `probe_sm121_wave2.py --self-test`."""
+    assert spark_nemochonk.__version__ == "0.3.2"
 
     # 1. Upfront attribution & lossless standing invariants:
     readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
@@ -785,7 +785,7 @@ def test_full_35_patch_stack_dockerfile_8_libs_and_probe_sm121_wave2_selftest(
 
     # 2. Verify all 8 `.so` libraries + `probe_sm121_wave2.py` in `docker/Dockerfile`:
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
-    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.1" in dockerfile
+    assert "ARG SPARK_NEMOCHONK_VERSION=0.3.2" in dockerfile
     for expected_so, abi_check in (
         ("/opt/spark-nemochonk/libzskip.so", "zskip.zs_abi_version() == 3"),
         ("/opt/spark-nemochonk/libbf12_unpack_gemm.so", "bf12ug.bf12ug_abi_version() == 6"),
@@ -914,10 +914,10 @@ def test_full_35_patch_stack_dockerfile_8_libs_and_probe_sm121_wave2_selftest(
         capture_output=True,
         text=True,
     )
-    assert "offline 0.3.1 self-test OK" in proc.stdout
+    assert "offline 0.3.2 self-test OK" in proc.stdout
     doc = json.loads(out_json.read_text(encoding="utf-8"))
     assert doc["ok"] is True
-    assert doc["version"] == "0.3.1"
+    assert doc["version"] == "0.3.2"
     assert len(doc["cuda_so_expected"]) == 7
     assert doc["cuobjdump_parser_7libs"] is True
     assert doc["host_cpp17_wave2_abis"]["libbf12_unpack_gemm"] >= 3

@@ -245,6 +245,110 @@ def _run_tp_lockstep_get_top_tokens(
     return results
 
 
+def _replay_tp_graphs_lockstep(graphs: list[Any]) -> None:
+    """Replay `TP` captured graphs op-by-op in lockstep so each rank's all-gather sees current values.
+
+    Every rank's recorded graph holds the same op sequence (screen -> gather lb -> local
+    argmax -> gather argmax -> reduce), bound strictly to capture-time `data_ptr()` integers.
+    Advancing one op across all ranks at a time reproduces the GPU collective ordering.
+    """
+    op_counts = [len(g._ops) for g in graphs]
+    assert len(set(op_counts)) == 1, f"TP graph op-count mismatch: {op_counts}"
+    for op_idx in range(op_counts[0]):
+        for g in graphs:
+            g._ops[op_idx]()
+
+
+def _make_workspace_all_gather(heads: list[Any], m: int) -> Any:
+    """TP all-gather over live per-rank ABI v4 workspace tensors (capture- and replay-safe)."""
+
+    def _ag(tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
+        if tensor.dtype == torch.float32:
+            return torch.stack(
+                [h._cert2_packed_head.local_lb_max[:m] for h in heads], dim=0
+            )
+        return torch.cat(
+            [h._cert2_packed_head.local_argmax_pkt[:, :m] for h in heads], dim=0
+        )
+
+    return _ag
+
+
+def _make_draft_step_all_gather(specs: list[Any], m: int, step_s: int = 0) -> Any:
+    """TP all-gather over live per-rank draft-step buffers (capture- and replay-safe)."""
+
+    def _ag(tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
+        if tensor.dtype == torch.float32:
+            return torch.stack(
+                [s._nemochonk_step_local_lb[step_s][:m] for s in specs], dim=0
+            )
+        return torch.cat(
+            [s._nemochonk_step_local_argmax[step_s][:, :m] for s in specs], dim=0
+        )
+
+    return _ag
+
+
+def _run_tp_lockstep_draft_step(
+    *,
+    lib: ctypes.CDLL,
+    logits_proc: Any,
+    lm_heads: list[Any],
+    specs: list[Any],
+    sample_hs: torch.Tensor,
+    m: int,
+    s_cap: int = 64,
+    greedy_fast: bool = True,
+) -> list[torch.Tensor]:
+    """Eager (non-captured) TP multi-rank reference for `_emit_captured_cert2_draft_sample_step`."""
+    import threading
+
+    tp_size = len(specs)
+    assert tp_size == len(lm_heads) and tp_size >= 2
+    barrier = threading.Barrier(tp_size)
+    staged: list[Any] = [None] * tp_size
+    errors: list[BaseException] = []
+
+    def _make_rank_ag(rank: int) -> Any:
+        def _ag(tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
+            staged[rank] = tensor.detach().clone()
+            barrier.wait()
+            gathered = torch.cat([t for t in staged], dim=dim).contiguous()
+            barrier.wait()
+            return gathered
+
+        return _ag
+
+    def _worker(rank: int) -> None:
+        try:
+            _emit_captured_cert2_draft_sample_step(
+                spec=specs[rank],
+                lib=lib,
+                lm_head=lm_heads[rank],
+                logits_proc=logits_proc,
+                sample_hs=sample_hs,
+                step_s=0,
+                b_pad=m,
+                s_cap=s_cap,
+                greedy_fast=greedy_fast,
+                gumbel_sample_fn=None,
+                all_gather_fn=_make_rank_ag(rank),
+                stream_ptr=0,
+            )
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(tp_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise errors[0]
+    return [s._nemochonk_step_sampled_tok[0].clone() for s in specs]
+
+
 class Lane13DCert2TmaWmeta4LocalArgmaxTests(unittest.TestCase):
     """Comprehensive `0-ULP` unit & integration suite for Wave 13 — Lane 13D (`cert2 ABI v4`)."""
 
@@ -1204,6 +1308,269 @@ class Lane13DCert2TmaWmeta4LocalArgmaxTests(unittest.TestCase):
             self.assertEqual(got_draft[b_pad - 2 :].tolist(), [0, 0])
             if b_pad >= 5:
                 self.assertEqual(int(self.lib.cert2_last_screen_used_tma()), 1)
+
+    def test_06_tp3_cudagraph_capture_replay_target_path_m1_64(self) -> None:
+        """TP=3 capture must hand packed `[3, M]` buffers to ABI v4 C kernels for every M in 1..64.
+
+        Regression gate for the audit blocker: the ABI v4 kernels index the gathered `lb` and
+        local-argmax matrices at packed `r * M + m`, so a strided `[:tp, :m]` slice of the
+        `>= 64`-row workspace corrupts rows whenever `m < greedy_ws_m_cap`.
+        """
+        gen = torch.Generator(device="cpu").manual_seed(20261308)
+        n_vocab, k_hid, tp_size = 256, 5632, 3
+        lm_heads: list[Any] = []
+        for rank in range(tp_size):
+            w_bf16 = (
+                torch.randn((n_vocab, k_hid), generator=gen, dtype=torch.float32)
+                * (0.1 + 0.02 * rank)
+            ).to(torch.bfloat16).contiguous()
+            lm_heads.append(
+                _pack_v4_shard(
+                    self.lib,
+                    w_bf16,
+                    vocab_start=rank * n_vocab,
+                    tp_size=tp_size,
+                    all_gather_fn=None,
+                )[0]
+            )
+        logits_proc = SimpleNamespace(
+            org_vocab_size=n_vocab * tp_size,
+            soft_cap=None,
+            scale=1.0,
+            head_dtype=torch.float32,
+            use_all_gather=True,
+        )
+
+        for m in range(1, 65):
+            x_static = (
+                torch.randn((m, k_hid), generator=gen, dtype=torch.float32) * 0.7
+            ).to(torch.bfloat16).contiguous()
+            for head in lm_heads:
+                cert2_h: Cert2PackedHead = head._cert2_packed_head
+                cert2_h.ensure_workspace(m, 32, x_static.device)
+                cert2_h.ensure_greedy_local_argmax_workspace(m, tp_size, x_static.device)
+                head._cert2_all_gather_fn = _make_workspace_all_gather(lm_heads, m)
+
+            captured_out: list[Any] = [None] * tp_size
+            graphs: list[Any] = []
+            for rank in range(tp_size):
+                def _body(_rank: int = rank) -> None:
+                    res = try_cert2_get_top_tokens(
+                        logits_proc, lm_heads[_rank], x_static
+                    )
+                    assert res is not None
+                    captured_out[_rank] = res
+
+                graphs.append(
+                    _capture_single_graph_fn(
+                        spec=SimpleNamespace(),
+                        dev=x_static.device,
+                        pool=None,
+                        body_fn=_body,
+                    )
+                )
+                self.assertEqual(
+                    int(captured_out[rank].data_ptr()),
+                    int(lm_heads[rank]._cert2_packed_head.argmax_buf.data_ptr()),
+                    f"M={m} rank={rank}: captured output must alias static argmax_buf",
+                )
+
+            for replay_idx, tie in enumerate((False, True)):
+                if tie:
+                    x_new = torch.zeros_like(x_static)  # Every logit tied -> gid 0 on every rank.
+                else:
+                    x_new = (
+                        torch.randn((m, k_hid), generator=gen, dtype=torch.float32) * 0.8
+                    ).to(torch.bfloat16)
+                x_static.copy_(x_new)
+                _replay_tp_graphs_lockstep(graphs)
+                captured = [
+                    lm_heads[rank]._cert2_packed_head.argmax_buf[:m].clone()
+                    for rank in range(tp_size)
+                ]
+                ref = _run_tp_lockstep_get_top_tokens(logits_proc, lm_heads, x_static)
+                for rank in range(tp_size):
+                    cap = captured[rank]
+                    self.assertIsNotNone(ref[rank], f"M={m} rank={rank} ref None")
+                    self.assertTrue(
+                        torch.equal(cap, ref[rank]),
+                        f"TP3 target graph replay mismatch at M={m} rank={rank} "
+                        f"replay={replay_idx}: captured={cap.tolist()} ref={ref[rank].tolist()}",
+                    )
+                    if tie:
+                        self.assertEqual(set(cap.tolist()), {0})
+
+    def test_07_tp3_cudagraph_capture_replay_draft_path_m1_64(self) -> None:
+        """TP=3 `G_mega`/`G_dec` draft step capture must use packed `[3, M]` / `[3, pkt_words]` buffers."""
+        gen = torch.Generator(device="cpu").manual_seed(20261309)
+        n_vocab, k_hid, tp_size = 256, 5632, 3
+        lm_heads: list[Any] = []
+        rank_weights: list[torch.Tensor] = []
+        for rank in range(tp_size):
+            w_bf16 = (
+                torch.randn((n_vocab, k_hid), generator=gen, dtype=torch.float32)
+                * (0.1 + 0.02 * rank)
+            ).to(torch.bfloat16).contiguous()
+            rank_weights.append(w_bf16)
+            lm_heads.append(
+                _pack_v4_shard(
+                    self.lib,
+                    w_bf16,
+                    vocab_start=rank * n_vocab,
+                    tp_size=tp_size,
+                    all_gather_fn=None,
+                )[0]
+            )
+        w_full_np = torch.cat(rank_weights, dim=0).float().numpy()
+        logits_proc = SimpleNamespace(
+            org_vocab_size=n_vocab * tp_size,
+            soft_cap=None,
+            scale=1.0,
+            head_dtype=torch.float32,
+            use_all_gather=True,
+        )
+        s_cap = 64
+        prev_env = os.environ.get("VLLM_NEMOCHONK_CERT2_GMEGA_LOCAL_ARGMAX")
+        os.environ["VLLM_NEMOCHONK_CERT2_GMEGA_LOCAL_ARGMAX"] = "1"
+        try:
+            for m in range(1, 65):
+                x_static = (
+                    torch.randn((m, k_hid), generator=gen, dtype=torch.float32) * 0.8
+                ).to(torch.bfloat16).contiguous()
+                valid_rows = m if m < 4 else m - 2
+                idx_values = [i if i < valid_rows else -1 for i in range(m)]
+                specs: list[Any] = []
+                for head in lm_heads:
+                    cert2_h: Cert2PackedHead = head._cert2_packed_head
+                    cert2_h.ensure_workspace(m, s_cap, x_static.device)
+                    cert2_h.ensure_greedy_local_argmax_workspace(
+                        m, tp_size, x_static.device
+                    )
+                    specs.append(
+                        SimpleNamespace(
+                            temperature=torch.zeros((m,), dtype=torch.float32),
+                            _nemochonk_min_p=torch.zeros((m,), dtype=torch.float32),
+                            idx_mapping=torch.tensor(idx_values, dtype=torch.int32),
+                            _nemochonk_step_local_lb=[
+                                torch.empty((m,), dtype=torch.float32)
+                            ],
+                            _nemochonk_step_local_pkt=[
+                                torch.empty((1, 1 + m + m * s_cap), dtype=torch.int64)
+                            ],
+                            _nemochonk_step_local_argmax=[
+                                torch.empty((1, m), dtype=torch.int64)
+                            ],
+                            _nemochonk_step_survivor_counts=[
+                                torch.zeros((m,), dtype=torch.int32)
+                            ],
+                            _nemochonk_step_sampled_tok=[
+                                torch.zeros((m,), dtype=torch.int64)
+                            ],
+                            # Legacy `max_bpad`-sized gathered buffers: kept on the spec for
+                            # compatibility, but capture must NOT hand strided slices of them
+                            # to the packed-index C kernels when `m < 64` under TP > 1.
+                            _nemochonk_step_gathered_lb=[
+                                torch.empty((tp_size, 64), dtype=torch.float32)
+                            ],
+                            _nemochonk_step_gathered_pkt=[
+                                torch.empty(
+                                    (tp_size, 1 + m + m * s_cap), dtype=torch.int64
+                                )
+                            ],
+                            _nemochonk_step_gathered_argmax=[
+                                torch.empty((tp_size, 64), dtype=torch.int64)
+                            ],
+                        )
+                    )
+                ag = _make_draft_step_all_gather(specs, m)
+                graphs: list[Any] = []
+                for rank in range(tp_size):
+                    def _body(_rank: int = rank) -> None:
+                        _emit_captured_cert2_draft_sample_step(
+                            spec=specs[_rank],
+                            lib=self.lib,
+                            lm_head=lm_heads[_rank],
+                            logits_proc=logits_proc,
+                            sample_hs=x_static,
+                            step_s=0,
+                            b_pad=m,
+                            s_cap=s_cap,
+                            greedy_fast=True,
+                            gumbel_sample_fn=None,
+                            all_gather_fn=ag,
+                            stream_ptr=0,
+                        )
+
+                    graphs.append(
+                        _capture_single_graph_fn(
+                            spec=specs[rank],
+                            dev=x_static.device,
+                            pool=None,
+                            body_fn=_body,
+                        )
+                    )
+
+                for replay_idx, tie in enumerate((False, True)):
+                    if tie:
+                        x_new = torch.zeros_like(x_static)  # All rows tied -> gid 0.
+                    else:
+                        x_new = (
+                            torch.randn((m, k_hid), generator=gen, dtype=torch.float32)
+                            * 0.9
+                        ).to(torch.bfloat16)
+                    x_static.copy_(x_new)
+                    expected_np = np.argmax(
+                        reference_exact_fp32_dots(x_static.float().numpy(), w_full_np),
+                        axis=-1,
+                    ).astype(np.int64)
+                    expected = torch.from_numpy(expected_np)
+                    if valid_rows < m:
+                        expected[valid_rows:] = 0
+                    _replay_tp_graphs_lockstep(graphs)
+                    captured = [
+                        specs[rank]._nemochonk_step_sampled_tok[0].clone()
+                        for rank in range(tp_size)
+                    ]
+                    ref = _run_tp_lockstep_draft_step(
+                        lib=self.lib,
+                        logits_proc=logits_proc,
+                        lm_heads=lm_heads,
+                        specs=specs,
+                        sample_hs=x_static,
+                        m=m,
+                        s_cap=s_cap,
+                        greedy_fast=True,
+                    )
+                    for rank in range(tp_size):
+                        got = captured[rank]
+                        self.assertTrue(
+                            torch.equal(got, expected),
+                            f"TP3 draft graph replay != exact fp32 argmax at M={m} rank={rank} "
+                            f"replay={replay_idx}: captured={got.tolist()} exact={expected.tolist()}",
+                        )
+                        self.assertTrue(
+                            torch.equal(ref[rank], expected),
+                            f"TP3 draft eager reference != exact fp32 argmax at M={m} rank={rank} "
+                            f"replay={replay_idx}: eager={ref[rank].tolist()} exact={expected.tolist()}",
+                        )
+                        self.assertTrue(
+                            torch.equal(got, ref[rank]),
+                            f"TP3 draft graph replay mismatch at M={m} rank={rank} "
+                            f"replay={replay_idx}: captured={got.tolist()} ref={ref[rank].tolist()}",
+                        )
+                        if tie:
+                            self.assertEqual(set(got.tolist()), {0})
+                        if valid_rows < m:
+                            self.assertEqual(
+                                got[valid_rows:].tolist(),
+                                [0] * (m - valid_rows),
+                                f"M={m} rank={rank}: dummy req_idx=-1 rows must emit 0",
+                            )
+        finally:
+            if prev_env is None:
+                os.environ.pop("VLLM_NEMOCHONK_CERT2_GMEGA_LOCAL_ARGMAX", None)
+            else:
+                os.environ["VLLM_NEMOCHONK_CERT2_GMEGA_LOCAL_ARGMAX"] = prev_env
 
 
 if __name__ == "__main__":

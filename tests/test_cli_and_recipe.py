@@ -53,13 +53,13 @@ def test_all_recipe_shapes_resolve_with_zero_offline_problems() -> None:
         idx = args.index("--limit-mm-per-prompt")
         assert args[idx + 1] == "{}"
 
-        # Enforce spark_nemochonk 0.3.1 Wave-12 image, plugin activation & lossless env invariants.
-        assert cluster["container"]["image"] == "spark-nemochonk:0.3.1"
+        # Enforce spark_nemochonk 0.3.2 Wave-12 image, plugin activation & lossless env invariants.
+        assert cluster["container"]["image"] == "spark-nemochonk:0.3.2"
         assert (
             cluster["container"]["expected_labels"][
                 "local.spark-nemochonk.spark_nemochonk.version"
             ]
-            == "0.3.1"
+            == "0.3.2"
         )
         assert (
             cluster["container"]["expected_labels"][
@@ -86,7 +86,16 @@ def test_all_recipe_shapes_resolve_with_zero_offline_problems() -> None:
         assert env0["VLLM_NEMOCHONK_SM121_INDEXER_PROLOGUE"] == "1"
         assert env0["VLLM_NEMOCHONK_SM121_INDEXER_TP_SHARD"] == "1"
         assert env0["VLLM_NEMOCHONK_ZERO_SKIP_ACTIVE_TILE_MAX_ROWS"] == "256"
+        # Wave-13 13B crossover: the real cluster-loaded config must keep the SIMT
+        # threshold at 16 so M=17..48 dispatches to the TMA Tensor-Core path, not 48.
+        assert env0["VLLM_NEMOCHONK_ZERO_SKIP_ROWS"] == "16"
         assert env0["VLLM_NEMOCHONK_ZERO_SKIP_TC_FC2"] == "1"
+        assert raw_recipe["environment"]["VLLM_NEMOCHONK_ZERO_SKIP_ROWS"] == "16"
+        # Wave-13 13A/13D flags that previously defaulted to 1 only in code must be explicit:
+        assert env0["VLLM_NEMOCHONK_AOT_LOCAL_WIDERESIDUAL"] == "1"
+        assert env0["VLLM_NEMOCHONK_FUSED_TRUNK_PROLOGUE"] == "1"
+        assert env0["VLLM_NEMOCHONK_CERT2_LOCAL_ARGMAX"] == "1"
+        assert env0["VLLM_NEMOCHONK_SM121_TMA_CERT2"] == "1"
         assert env0["VLLM_NEMOCHONK_CERT2_SPARSE_RESET"] == "1"
         assert env0["VLLM_NEMOCHONK_INPLACE_DRAFT_META"] == "1"
         assert env0["VLLM_NEMOCHONK_MTP_SHARED_CERT2"] == "1"

@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""In-Container GB10 (`-arch=sm_121a`) Silicon Micro-Probe for `spark-nemochonk` Wave 12 (`0.3.1`).
+"""In-Container GB10 (`-arch=sm_121a`) Silicon Micro-Probe for `spark-nemochonk` Wave 12 (`0.3.2`).
 
-Run inside `spark-nemochonk:0.3.1` on an idle DGX Spark GPU right after
+Run inside `spark-nemochonk:0.3.2` on an idle DGX Spark GPU right after
 `bin/spark build image --apply` and BEFORE launching a 3-boot `A-B-A` cluster run:
 
     docker run --rm --gpus all --ipc=host --cap-add=IPC_LOCK --ulimit=memlock=-1:-1 \
       -v /var/tmp:/host_vartmp \
-      --entrypoint python3 spark-nemochonk:0.3.1 \
+      --entrypoint python3 spark-nemochonk:0.3.2 \
       /workspace/probe_sm121_wave12.py --json-out /tmp/probe_sm121_wave12.json
 
 Offline C++17 host-simulator `0-ULP` & SM121a TMA / DirectMesh SP / AoT MoE Router self-test:
 
     python3 scripts/probe_sm121_wave12.py --self-test --json-out /tmp/probe_wave12_selftest.json
 
-Wave-12 `0-ULP` Frontiers Enforced (`0.3.1`):
+Wave-12 `0-ULP` Frontiers Enforced (`0.3.2`):
 1. Frontier 12A (`bf12ug_abi_version() == 6`, `bf12ug_has_sm121_tma() == 1`, `-arch=sm_121a`):
    - `8 + 1` warp-specialized (`288`-thread) `BN = 128` 2-stage `L2::evict_first` 1D TMA
      `bf12ug_tc_gemm_m17_128_v6` (`VLLM_NEMOCHONK_SM121_TMA_BF12_TC="1"`), extended `M = 17..128`
@@ -785,8 +785,8 @@ def run_offline_self_test() -> dict[str, Any]:
 
     return {
         "mode": "offline_self_test",
-        "version": "0.3.1",
-        "wave": "0.3.1-wave12",
+        "version": "0.3.2",
+        "wave": "0.3.2-wave12",
         "ok": True,
         "abis": {
             "bf12ug": 6,
@@ -808,7 +808,7 @@ def run_offline_self_test() -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="GB10 (-arch=sm_121a) In-Container Silicon Micro-Probe for spark-nemochonk Wave 12 (0.3.1)."
+        description="GB10 (-arch=sm_121a) In-Container Silicon Micro-Probe for spark-nemochonk Wave 12 (0.3.2)."
     )
     parser.add_argument(
         "--lib-dir",
@@ -845,7 +845,7 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
         print(
-            f"[probe_sm121_wave12] offline 0.3.1 Wave-12 self-test OK in {report['elapsed_seconds']:.2f}s "
+            f"[probe_sm121_wave12] offline 0.3.2 Wave-12 self-test OK in {report['elapsed_seconds']:.2f}s "
             f"(8 .cu >=64 regs/thread, ABIs v6/v4/v5/v1, 12A->12C M=65 TMA TC doorbell->WideResidual 0-ULP, "
             f"12A ClampedReLU2 w1 0-ULP, 12B 160t TMA Indexer v4 0-ULP, 12C DirectMesh SP RS 0-ULP, "
             f"12D AoT SM121 MoE Router 0-ULP)"
@@ -897,8 +897,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     report = {
         "mode": "sm121a_silicon_probe_wave12",
-        "version": "0.3.1",
-        "wave": "0.3.1-wave12",
+        "version": "0.3.2",
+        "wave": "0.3.2-wave12",
         "ok": True,
         "device_name": dev_name,
         "compute_capability": list(cap),
@@ -916,7 +916,7 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
         )
     print(
-        f"[probe_sm121_wave12] SM121a Wave-12 (0.3.1) probe PASSED in {elapsed:.2f}s on {dev_name}: "
+        f"[probe_sm121_wave12] SM121a Wave-12 (0.3.2) probe PASSED in {elapsed:.2f}s on {dev_name}: "
         f"8 CUDA .so libs 0 spills, ABIs {spills['abis']}, TMA(bf12=1,sdsa=1,zskip=1), 12A/12B/12C/12D 0-ULP."
     )
     return 0

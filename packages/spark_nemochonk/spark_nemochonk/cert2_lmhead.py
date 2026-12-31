@@ -436,6 +436,9 @@ class Cert2PackedHead:
     local_argmax_pkt: Any = None
     gathered_local_argmax_buf: Any = None
     gathered_lb_buf: Any = None
+    # Tightly packed per-(tp_size, m) `[tp_size, m]` all-gather destinations for CUDA-graph
+    # capture/replay (`ABI v4` C kernels index gathered rows at packed `r * M + m`):
+    greedy_capture_bufs: Any = None
     # Double-buffered persistent `[max_m, org_vocab_size]` FP32 `-inf` logits pool
     # (`-235 MB/step` DRAM RW at `c=16` via `cert2_reset_survivors` `<= 12 KiB` reset):
     logits_pool_m_cap: int = 0
@@ -535,6 +538,40 @@ class Cert2PackedHead:
         )
         self.greedy_ws_m_cap = need_m
         self.greedy_ws_tp_cap = need_tp
+
+    def ensure_greedy_capture_bufs(
+        self,
+        m: int,
+        tp_size: int,
+        device: Any,
+    ) -> tuple[Any, Any]:
+        """Return tightly packed `[tp_size, m]` `(lb, local_argmax)` gather destinations for capture.
+
+        The `ABI v4` C entrypoints index gathered rows at packed `r * M + m` (see
+        `cert2_local_argmax_bf12_v4` / `cert2_reduce_rank_argmax_v4`), so a strided slice of
+        the larger `[tp_size, >=64]` greedy workspace would silently read the wrong rank's
+        row whenever `m < greedy_ws_m_cap` under `TP > 1`. Per-shape buffers are cached on the
+        head and stay alive for the lifetime of every graph that captured their pointers.
+        """
+        key = (int(tp_size), int(m))
+        cache = self.greedy_capture_bufs
+        if cache is None:
+            cache = {}
+            self.greedy_capture_bufs = cache
+        pair = cache.get(key)
+        if (
+            pair is not None
+            and pair[0].device == device
+            and pair[1].device == device
+            and tuple(pair[0].shape) == key
+            and tuple(pair[1].shape) == key
+        ):
+            return pair
+        lb_buf = torch.empty(key, dtype=torch.float32, device=device)
+        am_buf = torch.empty(key, dtype=torch.int64, device=device)
+        pair = (lb_buf, am_buf)
+        cache[key] = pair
+        return pair
 
     def ensure_workspace(self, m: int, s_cap: int, device: Any) -> None:
         need_m = max(int(m), self.ws_m_cap)
@@ -1525,6 +1562,14 @@ def try_cert2_get_top_tokens(
         wmeta4 = cert2_w.ensure_wmeta4(dev, lib=lib, stream_ptr=st_id)
         rec = _ACTIVE_HOST_GRAPH_RECORDER.get()
         is_recording = is_capturing_cuda or (rec is not None)
+        capture_lb_buf = None
+        capture_am_buf = None
+        if tp_size > 1 and is_recording:
+            # Never hand packed-index C kernels a strided slice of the `>= 64`-row workspace:
+            # use the tightly packed `[tp_size, m]` per-shape capture buffers.
+            capture_lb_buf, capture_am_buf = cert2_w.ensure_greedy_capture_bufs(
+                m, tp_size, dev
+            )
 
         err = _record_or_run_c_call(
             lib.cert2_quant_act_and_screen_v4,
@@ -1573,7 +1618,7 @@ def try_cert2_get_top_tokens(
         local_lb = cert2_w.local_lb_max[:m]
         if tp_size > 1:
             if is_recording:
-                dst_lb = cert2_w.gathered_lb_buf[:tp_size, :m]
+                dst_lb = capture_lb_buf
 
                 def _do_greedy_lb_gather(
                     s_lb: Any = local_lb,
@@ -1629,7 +1674,7 @@ def try_cert2_get_top_tokens(
 
         if tp_size > 1:
             if is_recording:
-                dst_am = cert2_w.gathered_local_argmax_buf[:tp_size, :m]
+                dst_am = capture_am_buf
 
                 def _do_greedy_am_gather(
                     s_am: Any = local_am,
@@ -2337,6 +2382,42 @@ def _build_decode_step1_metadata_on_dedicated_slots(
     return attn_meta, slot_mappings_by_layer, idx_sl, idx_w
 
 
+def _packed_step_gather_buf(
+    spec: Any,
+    *,
+    name: str,
+    b_pad: int,
+    step_s: int,
+    tp_size: int,
+    cols: int,
+    dtype: Any,
+    device: Any,
+) -> Any:
+    """Return a tightly packed `[tp_size, cols]` all-gather destination kept alive on `spec`.
+
+    The captured draft-step C entrypoints index gathered rows at packed
+    `r * M + m` / `r * pkt_words`, so slicing a `max_bpad`-row buffer produces
+    wrong strides whenever `b_pad < max_bpad` under `TP > 1`. Buffers are cached
+    per `(name, step_s, b_pad)` for the lifetime of the captured graphs.
+    """
+    cache = getattr(spec, "_nemochonk_step_gathered_packed", None)
+    if cache is None:
+        cache = {}
+        spec._nemochonk_step_gathered_packed = cache
+    key = (str(name), int(step_s), int(b_pad))
+    buf = cache.get(key)
+    shape = (int(tp_size), int(cols))
+    if (
+        buf is None
+        or buf.device != device
+        or tuple(buf.shape) != shape
+        or buf.dtype != dtype
+    ):
+        buf = torch.empty(shape, dtype=dtype, device=device)
+        cache[key] = buf
+    return buf
+
+
 def _emit_captured_cert2_draft_sample_step(
     *,
     spec: Any,
@@ -2485,7 +2566,16 @@ def _emit_captured_cert2_draft_sample_step(
 
     rec = _ACTIVE_HOST_GRAPH_RECORDER.get()
     if tp_size > 1:
-        gathered_lb_buf = spec._nemochonk_step_gathered_lb[step_s][:, :b_pad]
+        gathered_lb_buf = _packed_step_gather_buf(
+            spec,
+            name="lb",
+            b_pad=b_pad,
+            step_s=step_s,
+            tp_size=tp_size,
+            cols=b_pad,
+            dtype=torch.float32,
+            device=local_lb.device,
+        )
 
         def _do_lb_gather(
             src_lb: Any = local_lb,
@@ -2539,7 +2629,16 @@ def _emit_captured_cert2_draft_sample_step(
             raise RuntimeError(f"Captured cert2_local_argmax_bf12_v4 failed ({rc_la})")
 
         if tp_size > 1:
-            gathered_am_buf = spec._nemochonk_step_gathered_argmax[step_s][:, :b_pad]
+            gathered_am_buf = _packed_step_gather_buf(
+                spec,
+                name="argmax",
+                b_pad=b_pad,
+                step_s=step_s,
+                tp_size=tp_size,
+                cols=b_pad,
+                dtype=torch.int64,
+                device=local_am.device,
+            )
 
             def _do_am_gather(
                 src_am: Any = local_am,
@@ -2607,7 +2706,16 @@ def _emit_captured_cert2_draft_sample_step(
         raise RuntimeError(f"Captured cert2_compact_and_eval_bf12_v3 failed ({rc_c})")
 
     if tp_size > 1:
-        gathered_pkt_buf = spec._nemochonk_step_gathered_pkt[step_s][:, :pkt_words]
+        gathered_pkt_buf = _packed_step_gather_buf(
+            spec,
+            name="pkt",
+            b_pad=b_pad,
+            step_s=step_s,
+            tp_size=tp_size,
+            cols=pkt_words,
+            dtype=torch.int64,
+            device=local_pkt.device,
+        )
 
         def _do_pkt_gather(
             src_p: Any = local_pkt,

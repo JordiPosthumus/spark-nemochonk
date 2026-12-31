@@ -60,6 +60,10 @@ from .placement import (
 )
 from .tp_padding import compute_tp_geometry
 
+# Resolved to vLLM's opaque `LayerName` type when the GDP hook installs; the
+# fallback keeps this module importable on controller hosts without vLLM.
+LayerNameType: Any = Any
+
 logger = logging.getLogger(__name__)
 
 _LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
@@ -1053,7 +1057,7 @@ def _attach_gdp_bf12_tail_under_root(root: Any) -> int:
 
 def install_sm121_gdp_hook(root: Any = None) -> bool:
     """Monkey-patch `MistralGDPAttention` (aliased as `MistralLarge5GatedDeltaProduct`) for AoT SM121 GDP."""
-    global _CUSTOM_OP_REGISTERED, _HOOK_INSTALLED
+    global LayerNameType, _CUSTOM_OP_REGISTERED, _HOOK_INSTALLED
     if root is not None:
         _attach_gdp_bf12_tail_under_root(root)
     if _HOOK_INSTALLED:
@@ -1066,13 +1070,14 @@ def install_sm121_gdp_hook(root: Any = None) -> bool:
             call_row_parallel,
         )
         from vllm.utils.torch_utils import (
-            LayerNameType,
+            LayerNameType as _VllmLayerNameType,
             _encode_layer_name,
             _resolve_layer_name,
             direct_register_custom_op,
         )
     except ImportError:
         return False
+    LayerNameType = _VllmLayerNameType
 
     cls = getattr(
         gdp_mod,
@@ -1112,9 +1117,32 @@ def install_sm121_gdp_hook(root: Any = None) -> bool:
             if normed.data_ptr() != output.data_ptr():
                 output.copy_(normed)
 
+        # `eager_break_during_capture` returns a wrapper whose `__globals__`
+        # belong to vLLM, so PyTorch's lazy annotation resolution cannot see
+        # this module's `LayerNameType`. Register a plainly-defined typed
+        # shim in this module and delegate to the decorated kernel.
+        def _gdp_attention_and_norm_vllm_op(
+            mixed_qkv: torch.Tensor,
+            gate: torch.Tensor,
+            decay: torch.Tensor,
+            beta: torch.Tensor,
+            hidden_states: torch.Tensor,
+            output: torch.Tensor,
+            layer_name: LayerNameType,
+        ) -> None:
+            mistral_large5_gdp_attention_and_norm(
+                mixed_qkv,
+                gate,
+                decay,
+                beta,
+                hidden_states,
+                output,
+                layer_name,
+            )
+
         direct_register_custom_op(
             op_name="mistral_large5_gdp_attention_and_norm",
-            op_func=mistral_large5_gdp_attention_and_norm,
+            op_func=_gdp_attention_and_norm_vllm_op,
             mutates_args=["output"],
         )
         _CUSTOM_OP_REGISTERED = True

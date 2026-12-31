@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "captured_at": "2026-12-28",
-  "generated_from_baseline": "spark-nemochonk-0.3.1",
+  "generated_from_baseline": "spark-nemochonk-0.3.2",
   "architecture_lineage": {
     "recipe_design": "https://github.com/christopherowen/spark-ds41f",
     "recipe_release_base": "spark-ds41f-1214",
@@ -19,8 +19,8 @@
     "spark_nemochonk": {
       "kind": "local",
       "path": "packages/spark_nemochonk",
-      "version": "0.3.1",
-      "role": "standalone Spark NemoChonk 0.3.1 Wave-12 runtime wheel (`-arch=sm_121a` x 8): 8+1 warp-specialized 1D TMA BF12 TC GEMM (`M = 17..128`, `ABI v6`, `bf12ug_has_sm121_tma() == 1`) + `M = 1..128` fused BF12->RoCE doorbell + consumer-only WideResidual/MTP norm (`frwr ABI v4`) + fused `ClampedReLU2` `w1`, 160-thread 1D TMA `L2::evict_first` DSA indexer (`sdsa ABI v4`, `sdsa_has_sm121_tma() == 1`) + `3x` TP-sharded prefill `q_input_norm+q_quant_scale`, AoT `0-ULP` `DirectMesh` SP `reduce-scatter` + MoE `column_alltoall` `S_roce` overlap (`M >= 512`), AoT SM121 `0-ULP` `MistralLatentMoE` sigmoid-bias top-k router (`sm121_router_abi_version() == 1`), single-CUDAGraph multi-step MTP-2/3 `G_mega`/`G_dec` capture + fused CERT=2 micro-launch pipeline (`ABI v3`), 0-prep-launch GDP (`sgdp ABI v2`), 0-Triton-launch DSA (`qkv_proj` `fp8_ds_mla` KV write + inline `block_table` page translation + 1D TMA sparse MQA), `sm_121a` 2-stage `L2::evict_first` 1D TMA `zs_moe_tc` (`zs_has_sm121_tma() == 1`), 2 MiB THP `LockedHostMemory` + `RoceOneshotAllReduce._region` GPU-L2 + `DirectShardSession` THP bounce slab, 18 MiB persisting-L2 `P_streams` arena, 30-layer Pixtral ViT + Merger/Adapter `BF12+CSR` lossless packing, uneven-TP (`TP=3..8`) water-filling + pre-trimmed MoE (`12.00 GiB` KV pool & 24 seqs), `262k..1M` deep-prompt pacing, 4-CTA L2 prefetch, and RoCE proxy busy-lease"
+      "version": "0.3.2",
+      "role": "standalone Spark NemoChonk 0.3.2 Wave-13 runtime wheel (`-arch=sm_121a` x 8): 8+1 warp-specialized 1D TMA BF12 TC GEMM (`M = 17..128`, `ABI v6`, `bf12ug_has_sm121_tma() == 1`) + `M = 1..128` fused BF12->RoCE doorbell + consumer-only WideResidual/MTP norm (`frwr ABI v5` AoT 704-thread in-place local WideResidual + 2-kernel PDL trunk prologue) + fused `ClampedReLU2` `w1`, 160-thread 1D TMA `L2::evict_first` DSA indexer (`sdsa ABI v4`, `sdsa_has_sm121_tma() == 1`) + `3x` TP-sharded prefill `q_input_norm+q_quant_scale`, AoT `0-ULP` `DirectMesh` SP `reduce-scatter` + MoE `column_alltoall` `S_roce` overlap (`M >= 512`), AoT SM121 `0-ULP` `MistralLatentMoE` sigmoid-bias top-k router (`sm121_router_abi_version() == 1`), single-CUDAGraph multi-step MTP-2/3 `G_mega`/`G_dec` capture + fused CERT=2 micro-launch pipeline (`ABI v4` 16B `wmeta4` GEMV + 8+1 `sm_121a` 1D TMA screen + packed zero-sync `TP*M*8 B` greedy local argmax), 0-prep-launch GDP (`sgdp ABI v2`), 0-Triton-launch DSA (`qkv_proj` `fp8_ds_mla` KV write + inline `block_table` page translation + 1D TMA sparse MQA), `sm_121a` 2-stage `L2::evict_first` 1D TMA `zs_moe_tc` (`zs_has_sm121_tma() == 1`, `zs_p1_feature_version() == 5`: single-CTA `P_GRID=1` zero-atomic `fc2`, 12 KiB BF16 `fc1` SMEM, `M = 17..48` TMA TC crossover), 2 MiB THP `LockedHostMemory` + `RoceOneshotAllReduce._region` GPU-L2 + `DirectShardSession` THP bounce slab, 18 MiB persisting-L2 `P_streams` arena, 30-layer Pixtral ViT + Merger/Adapter `BF12+CSR` lossless packing, uneven-TP (`TP=3..8`) water-filling + pre-trimmed MoE (`12.00 GiB` KV pool & 24 seqs), `262k..1M` deep-prompt pacing, 4-CTA L2 prefetch, and RoCE proxy busy-lease"
     },
     "nccl": {
       "kind": "git",

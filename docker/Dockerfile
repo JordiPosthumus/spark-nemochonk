@@ -126,7 +126,7 @@ ARG TILELANG_REVISION=640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1
 ARG SPARKNET_REVISION=6838c9b796f3ad38044fdf71eb7baf6b8021b04f
 ARG SPARKNET_TREE=b0b7e7af830412b30c07bb52340aed065f59792f
 ARG B12X_REVISION=84fa0d61
-ARG SPARK_NEMOCHONK_VERSION=0.3.1
+ARG SPARK_NEMOCHONK_VERSION=0.3.2
 
 LABEL org.opencontainers.image.source="https://github.com/JordiPosthumus/spark-nemochonk" \
       org.opencontainers.image.revision="${DEPLOYMENT_COMMIT}" \
@@ -305,8 +305,11 @@ from spark_nemochonk.bf12_lossless import is_eligible_bf12_shape
 
 zskip = ctypes.CDLL("/opt/spark-nemochonk/libzskip.so")
 assert zskip.zs_abi_version() == 3, "libzskip ABI mismatch"
+assert zskip.zs_p1_feature_version() == 5, "libzskip P1 feature mismatch (need single-CTA zero-atomic fc2 + 12 KiB BF16 fc1 SMEM + M=17..48 TMA TC crossover)"
 assert zskip.zs_has_sm121_tma() == 1, "libzskip missing sm_121a 1D TMA codegen"
 assert hasattr(zskip, "zs_moe_tc"), "libzskip missing Wave-7 zs_moe_tc"
+for _zs_sym in ("zs_tc_pigeonhole_tiles", "zs_tc_meta_inter_bytes", "zs_tc_route_out_bytes"):
+    assert hasattr(zskip, _zs_sym), f"libzskip missing Wave-13 P1 symbol {_zs_sym}"
 for shard_n in (7168, 3584, 2560, 2048, 1792, 1536, 1280, 1024, 768):
     assert zskip.zs_supported_n(shard_n) == 1, f"libzskip missing shard N={shard_n}"
 
@@ -316,13 +319,28 @@ assert bf12ug.bf12ug_has_sm121_tma() == 1, "libbf12_unpack_gemm missing sm_121a 
 
 cert2 = ctypes.CDLL("/opt/spark-nemochonk/libcert2_lmhead.so")
 assert cert2.cert2_abi_version() == 4, "libcert2_lmhead ABI mismatch"
+assert cert2.cert2_has_sm121_tma() == 1, "libcert2_lmhead missing sm_121a 1D TMA screen codegen"
 assert hasattr(cert2, "cert2_reset_survivors"), "libcert2_lmhead missing Wave-7 cert2_reset_survivors"
+for _cert2_sym in (
+    "cert2_pack_weights_v4",
+    "cert2_pack_wmeta4_from_planar",
+    "cert2_quant_act_and_screen_v4",
+    "cert2_local_argmax_bf12_v4",
+    "cert2_reduce_rank_argmax_v4",
+):
+    assert hasattr(cert2, _cert2_sym), f"libcert2_lmhead missing Wave-13 ABI v4 symbol {_cert2_sym}"
 
 l2pf = ctypes.CDLL("/opt/spark-nemochonk/libl2_prefetch.so")
 assert l2pf.l2pf_abi_version() == 2, "libl2_prefetch ABI mismatch"
 
 frwr = ctypes.CDLL("/opt/spark-nemochonk/libfused_roce_wideresidual.so")
 assert frwr.frwr_abi_version() == 5, "libfused_roce_wideresidual ABI mismatch"
+for _frwr_sym in (
+    "frwr_local_wideresidual_h5632_launch",
+    "trunk_roce_seed_wideresidual_h5632_launch",
+    "trunk_roce_seed_wideresidual_h5632_consumer_launch",
+):
+    assert hasattr(frwr, _frwr_sym), f"libfused_roce_wideresidual missing Wave-13 ABI v5 symbol {_frwr_sym}"
 assert hasattr(frwr, "sparknet_direct_stage_doorbell_launch"), "libfused_roce_wideresidual missing Wave-9 doorbell stage"
 assert hasattr(frwr, "sparknet_direct_wait_reduce_bf16_launch"), "libfused_roce_wideresidual missing Wave-9 wait_reduce_bf16"
 assert hasattr(frwr, "fused_roce_wideresidual_v2_launch"), "libfused_roce_wideresidual missing Wave-9 v2 launch"
@@ -350,5 +368,5 @@ from sparknet.oneshot._proxy import load as load_sparknet_proxy
 abi = load_sparknet_proxy().roce_abi_version()
 assert abi >= 10, f"expected sparknet v0.9.4+ proxy ABI >= 10, got {abi}"
 print("sparknet RoCE proxy ABI:", abi)
-print("spark-nemochonk 0.3.1 runtime image verification passed")
+print("spark-nemochonk 0.3.2 runtime image verification passed")
 PY
