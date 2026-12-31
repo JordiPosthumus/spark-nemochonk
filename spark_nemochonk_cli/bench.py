@@ -53,9 +53,12 @@ echo "CONTAINER_ID=$(docker inspect -f '{{{{.Id}}}}' {shlex.quote(cname)} 2>/dev
 echo "IMAGE_ID=$(docker inspect -f '{{{{.Image}}}}' {shlex.quote(cname)} 2>/dev/null || true)"
 if command -v ss >/dev/null 2>&1; then
   SOCK_RC=0
-  conns=$(ss -Htn state established '( sport = :8000 )' 2>/dev/null) || SOCK_RC=$?
+  conns=$(ss -Htn '( sport = :8000 )' 2>/dev/null) || SOCK_RC=$?
   if [ "$SOCK_RC" = "0" ]; then
-    ext=$(printf '%s\n' "$conns" | awk 'NF>=5 && $4 !~ /^127\./ && $4 !~ /^\[::1\]/ {{c++}} END {{print c+0}}')
+    # `ss -Htn` prints: State Recv-Q Send-Q Local Peer.  Count established
+    # connections whose peer is not loopback; in particular, StarGate's own
+    # drain/health connections from 127.0.0.1 must not count as clients.
+    ext=$(printf '%s\n' "$conns" | awk '$1 == "ESTAB" && NF >= 5 && $5 !~ /^127\./ && $5 !~ /^\[::1\]/ && $5 !~ /^\[?::ffff:127\./ {{c++}} END {{print c+0}}')
     echo "EXT_CLIENTS=${{ext:-0}}"
   else
     echo "EXT_CLIENTS=0"

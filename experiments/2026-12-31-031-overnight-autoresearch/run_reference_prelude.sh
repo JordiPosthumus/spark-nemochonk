@@ -29,7 +29,9 @@ sleep 3
   for i in 1 2; do
     "$WORKERS" status | python3 -c 'import json,sys; d=json.load(sys.stdin); w=[x for x in d.get("workers",[]) if x.get("id")=="ds41f-ring"][0]; print({k:w.get(k) for k in ["drained","gateway_drained","queued","load","is_healthy"]})'
     echo -n "external_tcp_8000="
-    ssh -o BatchMode=yes Spark6-lan "ss -Htn state established '( sport = :8000 )' 2>/dev/null | awk '\$4 !~ /^127\\./ && \$4 !~ /^\\[::1\\]/ {count++} END {print count+0}'" || echo "probe_failed"
+    ssh -o BatchMode=yes Spark6-lan 'bash -s' <<'REMOTE' || echo "probe_failed"
+ss -Htn '( sport = :8000 )' 2>/dev/null | awk '$1 == "ESTAB" && NF >= 5 && $5 !~ /^127\./ && $5 !~ /^\[::1\]/ && $5 !~ /^\[?::ffff:127\./ {count++} END {print count+0}'
+REMOTE
     sleep 2
   done
   date -u '+drain_proof_end=%Y-%m-%dT%H:%M:%SZ'

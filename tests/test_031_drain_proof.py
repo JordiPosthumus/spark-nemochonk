@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 from types import SimpleNamespace
@@ -425,3 +426,67 @@ def test_bench_preflight_refuses_without_gateway_configuration(monkeypatch: pyte
     assert proof.ok is False
     assert any("gateway drain proof requires" in p for p in problems)
     assert any("gateway drain proof requires" in p for p in proof.problems)
+
+def test_bench_socket_script_handles_ss_layout_and_loopback_gateway(
+    tmp_path: Any,
+) -> None:
+    """The real shell/awk snippet must parse `ss -Htn` (State Recv-Q Send-Q Local Peer)."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    docker = bindir / "docker"
+    docker.write_text(
+        "#!/usr/bin/env bash\n"
+        'case "$*" in *Image*) echo "sha256:image" ;; *) echo "cid" ;; esac\n',
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    ss = bindir / "ss"
+    ss.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf "%s" "${FAKE_SS_OUTPUT:-}"\n'
+        'exit "${FAKE_SS_RC:-0}"\n',
+        encoding="utf-8",
+    )
+    ss.chmod(0o755)
+    script = bench_mod._socket_identity_script("spark-nemochonk")
+
+    def run(output: str, rc: int = 0) -> dict[str, str]:
+        env = dict(os.environ)
+        env.update(
+            {
+                "PATH": f"{bindir}:{env.get('PATH', '')}",
+                "FAKE_SS_OUTPUT": output,
+                "FAKE_SS_RC": str(rc),
+            }
+        )
+        res = subprocess.run(
+            ["bash", "-c", script], env=env, capture_output=True, text=True, check=False
+        )
+        assert res.returncode == 0, res.stderr
+        kv: dict[str, str] = {}
+        for line in res.stdout.splitlines():
+            if "=" in line:
+                k, _, v = line.partition("=")
+                kv[k] = v
+        return kv
+
+    # StarGate's own gateway/health connections are loopback and must not count.
+    kv = run("ESTAB 0 0 127.0.0.1:8000 127.0.0.1:51250\n")
+    assert kv["SOCKET_RC"] == "0" and kv["EXT_CLIENTS"] == "0"
+
+    # External IPv4/IPv6 peers and a listener line: only established external
+    # peers count.  A local client using the LAN address counts conservatively.
+    kv = run(
+        "ESTAB 0 0 127.0.0.1:8000 192.168.1.50:5555\n"
+        "ESTAB 0 0 192.168.100.215:8000 10.0.0.9:4444\n"
+        "ESTAB 0 0 127.0.0.1:8000 [::1]:5555\n"
+        "ESTAB 0 0 127.0.0.1:8000 [2001:db8::1]:5555\n"
+        "LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*\n"
+    )
+    assert kv["EXT_CLIENTS"] == "3", kv
+
+    # ss failure is surfaced, never treated as zero clients.
+    kv = run("", rc=1)
+    assert kv["SOCKET_RC"] == "1" and kv["EXT_CLIENTS"] == "0"
+    assert kv["SOCKET_ERROR"] == "ss-exit-1"
+    assert kv["CONTAINER_ID"] == "cid" and kv["IMAGE_ID"] == "sha256:image"

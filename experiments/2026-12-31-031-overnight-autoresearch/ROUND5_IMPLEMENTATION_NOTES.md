@@ -133,7 +133,8 @@ before any case runs. It is no longer sufficient to find a substring such as
   finite `load == 0`, finite `queued == 0`, `present`, not archived, not
   unhealthy;
 - every node's socket probe must succeed and report zero established external
-  clients on `:8000` (loopback excluded);
+  clients on `:8000` (loopback peers excluded; `ss -Htn` state/peer columns are
+  parsed explicitly and covered by a real shell/awk fixture test);
 - exact `vllm:num_requests_running` and `vllm:num_requests_waiting` families must
   both be present, every sample finite/non-negative/exactly zero, and no
   malformed metric lines;
@@ -200,6 +201,16 @@ The readiness path polls guard status for up to 60 s to absorb systemd startup
 races. Startup readiness uses a longer tiny-inference timeout (up to 180 s) to
 allow first-request graph capture.
 
+**Measurement caveat:** the tiny readiness completion is now sent during every
+`cluster start` before READY, whereas the old flow declared READY at `/v1/models`.
+It can warm graph capture/caches before the first benchmark case. Every newly
+booted arm gets the same warm-up, and the `0.1.2` reference is already warm from
+production traffic, but the warm-up differs in prompt/batch shape from the
+benchmark cases and must be recorded as a protocol change when comparing to
+historical cold-boot numbers. It may also cause the debug MTP manifest arm to
+record its first capture during startup readiness, which is useful for live
+pointer proof.
+
 **Remaining limitation:** the rewritten start path and the new status contract
 have only been tested with mocks, a real shell smoke test of `memguard.sh`, and
 offline `bash -n`; no real `systemd-run`/GPU start has run yet. The unwind path
@@ -225,11 +236,15 @@ git diff --check
 ```
 
 Focused results in this round: 11 guard/readiness tests (including real
-`memguard.sh` shell smoke and mocked transactional start/unwind), 9 drain-proof
-tests, 14 pressure-observer/passive tests, 12 storage-manifest tests, and the
-focused MTP regression suites all passed. The full offline suite completed with
-exit code 0 (936 tests collected on the final tree); the clean post-commit rerun
-is logged under `raw/full_pytest_round5.log`.
+`memguard.sh` shell smoke and mocked transactional start/unwind), 10 drain-proof
+tests (including a real shell/awk `ss` fixture), 14 pressure-observer/passive
+tests, 12 storage-manifest tests, and the focused MTP regression suites all
+passed. The full offline suite completed with exit code 0 (936 tests collected;
+logged under `raw/full_pytest_round5.log`). After the full run started, one
+socket-parsing fix (`ss -Htn` emits State/Recv-Q/Send-Q/Local/Peer, so only
+`ESTAB` rows with non-loopback peer count) and its fixture test were added;
+the drain-proof file was rerun green and the exact awk was checked read-only on
+live head (loopback gateway connections correctly excluded).
 
 ## 6. Hardware window status (as of 02:13Z)
 
