@@ -238,20 +238,32 @@ git diff --check
 Focused results in this round: 11 guard/readiness tests (including real
 `memguard.sh` shell smoke and mocked transactional start/unwind), 10 drain-proof
 tests (including a real shell/awk `ss` fixture), 14 pressure-observer/passive
-tests, 12 storage-manifest tests, and the focused MTP regression suites all
-passed. The full offline suite completed with exit code 0 (936 tests collected;
-logged under `raw/full_pytest_round5.log`). After the full run started, one
-socket-parsing fix (`ss -Htn` emits State/Recv-Q/Send-Q/Local/Peer, so only
-`ESTAB` rows with non-loopback peer count) and its fixture test were added;
-the drain-proof file was rerun green and the exact awk was checked read-only on
-live head (loopback gateway connections correctly excluded).
+tests, 12 storage-manifest tests, 3 overnight-script contract tests, and the
+focused MTP regression suites all passed. The full offline suite completed with
+exit code 0 twice: the first round-5 run and a clean post-commit run logged under
+`raw/full_pytest_round5.log` (936 tests collected; 940 tests are collected on
+HEAD after adding the socket fixture and script-contract tests mentioned below).
+After the clean full run started, one socket-parsing fix (`ss -Htn` emits
+State/Recv-Q/Send-Q/Local/Peer, so only `ESTAB` rows with non-loopback peer
+count), its fixture test, and three script-contract tests were added; those
+focused tests are green and the exact awk was checked read-only on live head
+(loopback gateway connections correctly excluded). No full run after those last
+four test additions has been done yet at the time of writing.
 
-## 6. Hardware window status (as of 02:13Z)
+## 6. Hardware window status (as of 02:30Z)
 
 - Ring 1 (`ds41f-ring`) remained on production `spark-nemochonk:0.1.2`; idle
-  watcher `/tmp/watch_ring_idle.py` (job `bash-49437151b5c04ad8`) still running.
-- The 10-minute continuous idle gate was **not** satisfied at last check:
-  `vllm:num_requests_running` was 1/2 during observed samples (e.g. 02:12:10Z).
+  watcher now runs the repository copy
+  `experiments/2026-12-31-031-overnight-autoresearch/watch_ring_idle.py`
+  (job `bash-b5f9f7f7985f4ffa`).
+- The idle gate was **not** satisfied at last check:
+  `vllm:num_requests_running` was 1 during observed samples (e.g. 02:30:11Z).
+- The watcher originally counted all gateway jobs and was blocked by a
+  long-running **Ring 2** (`ds41f-ring2`, `deepseek-v4.1-flash`) cron job. It
+  now filters to `machine=="ds41f-ring"` / `model_pool=="nemochonk-flash"`, so
+  unrelated Ring 2 traffic no longer resets the Ring 1 idle timer. The watcher
+  was restarted at 02:29:41Z; a clean 10-minute Ring 1 idle proof is required
+  from that point onward.
 - Loaded `spark-nemochonk:0.3.1` images remain the old `e7261bf` build; they were
   not rebuilt and are not a valid candidate arm.
 - Round-5 source commit `2df78b8` was synced to all three remote checkouts with
