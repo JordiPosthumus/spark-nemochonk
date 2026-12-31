@@ -1,0 +1,110 @@
+{
+  "source_log": "experiments/2026-12-30-031-live-profile/capture-1819/raw/head_logs_full_filtered.txt",
+  "scope": "passive Ring 1 0.1.2 K=3 samples; uncontrolled live traffic",
+  "method": {
+    "tokens_per_K3_step": "1 + p0 + p1 + p2",
+    "tokens_per_K2_step": "1 + p0 + p1",
+    "K2_wins_condition": "T2/T3 < (1+p0+p1+p2)/(1+p0+p1)",
+    "step_time_estimate": "10 s / (accepted / (mean_acceptance - 1))",
+    "caveat": "T2/T3 is not measured by passive logs; use a drained hardware A/B arm."
+  },
+  "samples": 457,
+  "mean_acceptance_weighted": 2.474829790497135,
+  "step_s_est": {
+    "n": 457,
+    "p10": 0.08015873015873014,
+    "p25": 0.08181818181818182,
+    "median": 0.0832116788321168,
+    "mean": 0.17454403132638982,
+    "p75": 0.11359649122807017,
+    "p90": 0.2
+  },
+  "k2_breakeven_t_ratio": {
+    "n": 457,
+    "p10": 1.0502890173410404,
+    "p25": 1.0691609977324263,
+    "median": 1.1027703306523682,
+    "mean": 1.1305717168966145,
+    "p75": 1.1954765751211631,
+    "p90": 1.2436115843270867
+  },
+  "low_acceptance_lt_2_25": {
+    "samples": 223,
+    "median_breakeven_t_ratio": 1.0682068206820683
+  },
+  "high_acceptance_ge_2_25": {
+    "samples": 234,
+    "median_breakeven_t_ratio": 1.194995664560882
+  },
+  "assumed_step_time_ratios": [
+    {
+      "assumed_T2_over_T3": 0.8,
+      "samples_where_K2_wins": 457,
+      "fraction_where_K2_wins": 1.0,
+      "mean_throughput_gain_vs_K3": 0.11035139656783535,
+      "median_throughput_gain_vs_K3": 0.13350891410048615
+    },
+    {
+      "assumed_T2_over_T3": 0.85,
+      "samples_where_K2_wins": 457,
+      "fraction_where_K2_wins": 1.0,
+      "mean_throughput_gain_vs_K3": 0.04503660853443337,
+      "median_throughput_gain_vs_K3": 0.06683191915339881
+    },
+    {
+      "assumed_T2_over_T3": 0.88,
+      "samples_where_K2_wins": 457,
+      "fraction_where_K2_wins": 1.0,
+      "mean_throughput_gain_vs_K3": 0.00941036051621402,
+      "median_throughput_gain_vs_K3": 0.03046264918226016
+    },
+    {
+      "assumed_T2_over_T3": 0.9,
+      "samples_where_K2_wins": 457,
+      "fraction_where_K2_wins": 1.0,
+      "mean_throughput_gain_vs_K3": -0.013020980828590753,
+      "median_throughput_gain_vs_K3": 0.0075634792004322104
+    },
+    {
+      "assumed_T2_over_T3": 0.92,
+      "samples_where_K2_wins": 457,
+      "fraction_where_K2_wins": 1.0,
+      "mean_throughput_gain_vs_K3": -0.03447704646275184,
+      "median_throughput_gain_vs_K3": -0.014340074695229355
+    },
+    {
+      "assumed_T2_over_T3": 0.94,
+      "samples_where_K2_wins": 457,
+      "fraction_where_K2_wins": 1.0,
+      "mean_throughput_gain_vs_K3": -0.05502008802737405,
+      "median_throughput_gain_vs_K3": -0.0353115624676712
+    },
+    {
+      "assumed_T2_over_T3": 0.96,
+      "samples_where_K2_wins": 457,
+      "fraction_where_K2_wins": 1.0,
+      "mean_throughput_gain_vs_K3": -0.07470716952680377,
+      "median_throughput_gain_vs_K3": -0.05540923824959476
+    },
+    {
+      "assumed_T2_over_T3": 0.98,
+      "samples_where_K2_wins": 457,
+      "fraction_where_K2_wins": 1.0,
+      "mean_throughput_gain_vs_K3": -0.093590696679318,
+      "median_throughput_gain_vs_K3": -0.07468660073429689
+    },
+    {
+      "assumed_T2_over_T3": 1.0,
+      "samples_where_K2_wins": 453,
+      "fraction_where_K2_wins": 0.9912472647702407,
+      "mean_throughput_gain_vs_K3": -0.11171888274573166,
+      "median_throughput_gain_vs_K3": -0.09319286871961097
+    }
+  ],
+  "notes": [
+    "K3/K2 expected accepted tokens use the log's per-position acceptance rates.",
+    "Per-position acceptance is treated as accepted drafts at that position divided by draft steps.",
+    "The actual K2 step time and acceptance are not observed here; acceptance may also change with depth.",
+    "This analysis supports a ring A/B arm, not a speed claim."
+  ]
+}

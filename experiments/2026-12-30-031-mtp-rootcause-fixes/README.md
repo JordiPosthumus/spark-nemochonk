@@ -303,16 +303,52 @@ change to attention, sampling, or KV data.
 
 ### 9.3 Offline validation
 
-- `tests/test_031_mtp_graph_root_fixes.py`: **11 passed**; covers the exact
+- `tests/test_031_mtp_graph_root_fixes.py`: **13 passed**; covers the exact
   Ring 1 shape grid, earned-depth on/off, token-keyed prefill rejection,
-  q=1-only decode-template discovery, arange cache reuse, int64 mirror,
+  q=1-only decode-template discovery, shorter earned-depth `G_mega` routing,
+  G_mega miss-warning dedup, arange cache reuse, int64 mirror,
   pre-synced mirror reuse, shared-layer refresh dedup, rejected-`seq_lens`,
   sparse-MQA in-place metadata, and pinned fallback double-sample suppression.
 - `tests/test_lane_1graph_mtp3_cert2.py`, `test_027_wave8_gdp_cert2_draftmeta_dma.py`:
   all passed.
-- Full host suite: **879 collected, all passed** (`pytest -q --disable-warnings`).
+- Full host suite: **881 collected, all passed** (`pytest -q --disable-warnings`).
 - `git diff --check` clean; `bin/spark doctor` → `doctor OK (0 warning(s))`.
 
 Not validated: actual GPU capture time/memory savings, log census on the real
 image, and run-time throughput. These require a future approved ring window
 with the existing Phase 1 plan and the new `G_mega capture plan` log check.
+
+### 9.4 Round-3 observability and earned-depth evidence
+
+**Capture-miss diagnostic.** Pruning the capture plan is only safe if runtime
+never requests a dropped shape. `wrapped_pf_run_fullgraph` now emits a
+once-per-`(q_prev, b_pad, target_k, greedy)` `WARNING` (`G_mega miss ...`)
+when the plan is active and the lookup fails, instead of silently taking the
+slower one-step path. The intentional greedy `b>4` fallback is excluded. The
+new test runs the same miss twice and confirms one warning and two fallback
+calls. A second test seeds only `(3, 2, 2, False)` and verifies that a
+shortened earned-depth proposal routes to it with correct `seq_lens`. These
+are qualification diagnostics; the miss warning would indicate a performance
+defect, not a sampling-correctness failure.
+
+**Passive K=3 vs K=2 break-even.** The 4.5 h passive rolling log contains 457
+active `K=3` SpecDecoding samples. Using the log's per-position acceptance
+rates, a shorter `K=2` step wins accepted throughput iff
+`T2/T3 < (1+p0+p1+p2)/(1+p0+p1)`. The reconstructed break-even threshold has
+median 1.103 (p10 1.050, p90 1.244): median 1.068 in the low-acceptance half
+(<2.25, 223 samples) and 1.195 in the high-acceptance half (234 samples).
+The weighted mean acceptance is 2.475 and median estimated step interval is
+83.2 ms. At an assumed `T2/T3=0.85`, all samples favor `K=2` on accepted
+tokens per step (median +6.7%, mean +4.5%); at 0.90 the median gain is only
++0.8% and the mean is −1.3%, so the real `T2/T3` and policy state mix decide.
+Only an approved drained arm can measure those. The candidate's earned-depth
+policy (currently off on Ring 1) keeps `K=3` only after two consecutive
+full-block acceptances for up to two requests and uses `K=2` otherwise;
+enabling it changes the capture plan from 18/20 FULL shapes and 22 `G_mega`
+graphs to 20/20 and 26 graphs. The passive evidence supports running the
+`A0 -> B1 -> A0` arm, **not a speed claim**. Script, JSON, caveats, and exact
+runbook procedure are in
+[`experiments/2026-12-30-031-live-profile/`](../2026-12-30-031-live-profile/README.md#adaptive-mtp-depth-passive-k3-vs-k2-breakeven).
+Shortening the draft block changes only proposal depth; target verification
+math and 0-ULP rejection sampling are unchanged, and normal correctness gates
+still apply.

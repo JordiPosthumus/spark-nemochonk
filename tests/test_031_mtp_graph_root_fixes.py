@@ -12,6 +12,7 @@ Covers:
 
 from __future__ import annotations
 
+import logging
 import sys
 import types
 from types import SimpleNamespace
@@ -133,6 +134,31 @@ def test_gmega_reuses_presynced_idx_mirror(monkeypatch: pytest.MonkeyPatch) -> N
     assert spec._seen["idx_mirror"] == [7, 3]
 
 
+def test_gmega_routes_shorter_earned_depth_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "1")
+    monkeypatch.setenv("VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH", "1")
+    spec = _mega_spec()
+    spec._nemochonk_active_target_k = 2
+    spec._nemochonk_mega_graphs = {
+        (3, 2, 2, False): spec._nemochonk_mega_graphs[(4, 2, 3, False)]
+    }
+    cert2_mod._install_speculator_cg_replay_wrappers(spec, ar_mod=None)
+    desc = SimpleNamespace(
+        num_reqs=2,
+        num_tokens=6,
+        uniform_token_count=3,
+        cg_mode=_full_mode(),
+    )
+
+    with pytest.raises(cert2_mod._FusedMegaGraphDone):
+        spec.prefill_cudagraph_manager.run_fullgraph(desc)
+
+    assert spec._replay_count["n"] == 1
+    assert spec._seen["seq_lens"] == [9, 17]
+
+
 @pytest.mark.parametrize(
     ("earned", "extra"),
     [
@@ -226,6 +252,37 @@ def test_gmega_skips_token_keyed_prefill_descriptor(
         spec.prefill_cudagraph_manager.run_fullgraph(uniform)
     assert spec._replay_count["n"] == 1
     assert orig_calls == [token_keyed]
+
+
+def test_gmega_capture_plan_miss_is_logged_once(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "1")
+    monkeypatch.setenv("VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH", "1")
+    spec = _mega_spec()
+    spec._nemochonk_mega_graphs = {}
+    spec._nemochonk_fused_multistep_active = True
+    orig_calls: list[object] = []
+    spec.prefill_cudagraph_manager = SimpleNamespace(
+        run_fullgraph=lambda desc: orig_calls.append(desc)
+    )
+    cert2_mod._install_speculator_cg_replay_wrappers(spec, ar_mod=None)
+    desc = SimpleNamespace(
+        num_reqs=2,
+        num_tokens=8,
+        uniform_token_count=4,
+        cg_mode=_full_mode(),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="spark_nemochonk.cert2_lmhead"):
+        spec.prefill_cudagraph_manager.run_fullgraph(desc)
+        spec.prefill_cudagraph_manager.run_fullgraph(desc)
+
+    misses = [r for r in caplog.records if "G_mega miss" in r.getMessage()]
+    assert len(misses) == 1
+    assert "q_prev=4 b_pad=2 K=3" in misses[0].getMessage()
+    assert len(orig_calls) == 2
 
 
 def test_discover_decode_templates_accepts_only_uniform_q1() -> None:

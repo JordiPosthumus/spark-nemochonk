@@ -3306,6 +3306,40 @@ def _install_speculator_cg_replay_wrappers(spec: Any, ar_mod: Any) -> None:
                                 target_k,
                                 exc,
                             )
+                    elif getattr(
+                        spec, "_nemochonk_fused_multistep_active", False
+                    ) and not (
+                        bool(getattr(spec, "_nemochonk_draft_all_greedy", False))
+                        and b_pad > 4
+                    ):
+                        # A pruned capture is only safe if runtime never asks for
+                        # it.  Surface the first miss per key during ring
+                        # qualification instead of silently taking the slower
+                        # 1-step fallback.
+                        miss_key = (
+                            q_prev,
+                            b_pad,
+                            target_k,
+                            bool(getattr(spec, "_nemochonk_draft_all_greedy", False)),
+                        )
+                        logged = getattr(spec, "_nemochonk_mega_miss_logged", None)
+                        if not isinstance(logged, set):
+                            logged = set()
+                            spec._nemochonk_mega_miss_logged = logged
+                        if miss_key not in logged:
+                            logged.add(miss_key)
+                            captured = sorted(
+                                getattr(spec, "_nemochonk_mega_graphs", {}) or {}
+                            )
+                            logger.warning(
+                                "[cert2_lmhead] G_mega miss for q_prev=%d b_pad=%d "
+                                "K=%d greedy=%s; captured keys: %s",
+                                q_prev,
+                                b_pad,
+                                target_k,
+                                miss_key[3],
+                                captured,
+                            )
 
             out = orig_pf_run(desc, *a, **kw)
             if getattr(spec, "_nemochonk_backbone_only_cg", False) and not getattr(

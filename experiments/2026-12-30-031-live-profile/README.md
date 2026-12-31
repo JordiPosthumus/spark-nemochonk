@@ -67,6 +67,29 @@ Acceptance divides into distinct real-workload phases:
 
 Almost half of the active 10-second samples run in a low-acceptance regime (<2.25) with only ~11.4 accepted tok/s, while the top fifth run at ~22.5 accepted tok/s. This variance is a property of the real request mix; optimizing only one synthetic case would miss half of the observed active time. It also shows why acceptance telemetry is a first-class performance metric here.
 
+### Adaptive MTP depth: passive K=3 vs K=2 break-even
+
+Ring 1's `0.1.2` baseline runs `K=3` (`num_speculative_tokens_per_batch_size=[[1,2,3],[3,64,2]]`) and disables the candidate's earned-depth policy. The rolling log gives a direct first-order check of whether shorter `K=2` steps can pay for their lower token yield. For the `K=3` per-position acceptance rates `p0, p1, p2`, expected accepted tokens per step are `1+p0+p1+p2`; if the third draft is omitted they are `1+p0+p1`. Writing `T3` and `T2` for the wall time of a `K=3`/`K=2` step, `K=2` improves accepted throughput iff:
+
+```text
+T2 / T3 < (1 + p0 + p1 + p2) / (1 + p0 + p1)
+```
+
+[`analyze_draft_depth.py`](analyze_draft_depth.py) applies this to every active `K=3` sample in the rolling log (457 samples; `K=2` samples rejected by the `drafted/steps` check). The machine-readable result is [`earned_depth_analysis.json`](earned_depth_analysis.json).
+
+| Passive quantity | Value |
+|---|---:|
+| `K=3` samples | 457 |
+| Weighted mean acceptance length | 2.475 |
+| Median estimated step interval | 83.2 ms |
+| Break-even `T2/T3`, p10 / p25 / median / p75 / p90 | 1.050 / 1.069 / **1.103** / 1.195 / 1.244 |
+| Low-acceptance phase (<2.25), median break-even (223 samples) | 1.068 |
+| High-acceptance phase (>=2.25), median break-even (234 samples) | 1.195 |
+
+Thus a `K=2` step only has to be roughly 5–10% cheaper than `K=3` at the median sample to break even; in the low-acceptance half the median threshold is ~6.8%, while the high-acceptance half needs ~19.5%. At an assumed `T2/T3=0.85`, all 457 samples would favor `K=2` on accepted tokens per step, with a median +6.7% (`mean +4.5%`). At `T2/T3=0.90` the median is only +0.8% and the mean is −1.3%, so the outcome is sensitive to the real step-time ratio. The default earned-depth policy targets exactly the useful split: it keeps `K=3` only after two consecutive full-block acceptances for up to two concurrent requests, and drops to `K=2` otherwise.
+
+**This is not a measured speedup.** The passive logs do not measure `T2`, `K=2` acceptance, or the policy's state distribution. They establish that a drained A/B arm is worth running; only that arm can measure `T2/T3` and end-to-end accepted throughput. Shortening the draft block changes only the proposal length, not target verification math or `0-ULP` rejection sampling, but it still requires the normal qualitative/correctness gates. The runbook below specifies the arm and the `G_mega` capture-plan checks.
+
 **Comparison with candidate `e7261bf`:** the disqualified candidate showed mean acceptance 1.00–1.06 during the full suite and 0–1.9% average draft rate, with decode_short collapsing to 9.51 tok/s. Live `0.1.2` is at weighted mean acceptance 2.47 and median accepted throughput 13.6 tok/s on real traffic. That gap is consistent with the captured-MTP correctness bugs fixed in `bb8c70f`; the live baseline is the recovery target.
 
 ### Host state
@@ -107,6 +130,7 @@ In both captures, all three ranks reported ~96% GPU utilization in almost every 
 - `collect_passive.py` — read-only GET `/health`, GET `/metrics`, and `nvidia-smi`/`/proc/loadavg` sampler; no inference or profiler attach.
 - `analyze_passive.py` — Prometheus + host telemetry summary.
 - `analyze_logs.py` — rolling vLLM engine/SpecDecoding log summary.
+- `analyze_draft_depth.py` / `earned_depth_analysis.json` — passive `K=3` vs `K=2` break-even analysis; no measured `T2/T3`.
 - `make_profile_config.py` — generates an ignored `config/cluster-profile.local.json` with `--profiler-config` for a future drained window; canonical config untouched.
 - `analyze_torch_trace.py` — torch/Chrome trace kernel-time and GPU busy/gap summarizer; tested on a prior PyTorch trace.
 - `capture-1819/`, `capture-1826/` — manifests, summaries, metrics/host JSONL, filtered logs.
