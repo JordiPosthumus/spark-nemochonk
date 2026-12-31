@@ -773,7 +773,7 @@ def test_full_35_patch_stack_dockerfile_8_libs_and_probe_sm121_wave2_selftest(
     assert env["VLLM_HUMMING_BATCH_INVARIANT"] == "1"
     assert env["VLLM_NEMOCHONK_PRETRIM_MOE"] == "1"
     assert env["VLLM_NEMOCHONK_SM121_GDP"] == "1"
-    assert env["VLLM_NEMOCHONK_SM121_INDEXER"] == "1"
+    assert env["VLLM_NEMOCHONK_SM121_INDEXER"] == "0"
     assert env["VLLM_NEMOCHONK_SM121_SPARSE_MQA"] == "1"
     assert env["VLLM_NEMOCHONK_BF12_FAST_UNPACK"] == "1"
     assert env["VLLM_NEMOCHONK_BF12_W2_ZEROSKIP"] == "0"

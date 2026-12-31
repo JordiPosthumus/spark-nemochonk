@@ -35,6 +35,14 @@ RECEIPT="$RAW/receipt_${LABEL}.txt"
   done
 } 2>&1 | tee "$RECEIPT"
 
+echo "ensuring ds41f-ring drained before replacing the production container"
+"$WORKERS" drain ds41f-ring > "$RAW/drain_action_${LABEL}.json" 2>&1 || true
+sleep 2
+if ! "$WORKERS" status | python3 -c 'import json,sys; d=json.load(sys.stdin); w=[x for x in d.get("workers",[]) if x.get("id")=="ds41f-ring"]; sys.exit(0 if w and w[0].get("drained") and w[0].get("gateway_drained") else 1)'; then
+  echo "REFUSING to start candidate: ds41f-ring is not drained" | tee -a "$RECEIPT"
+  exit 2
+fi
+
 echo "starting $LABEL with $CONFIG"
 STARTLOG="$RAW/cluster_start_${LABEL}.log"
 if ! (cd "$REPO" && ./bin/spark --cluster-config "$CONFIG" cluster start --replace --apply) > "$STARTLOG" 2>&1; then

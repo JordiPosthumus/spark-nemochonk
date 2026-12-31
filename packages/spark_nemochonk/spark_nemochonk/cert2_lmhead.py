@@ -3461,8 +3461,18 @@ def _install_speculator_cg_replay_wrappers(spec: Any, ar_mod: Any) -> None:
                             )
 
             out = orig_pf_run(desc, *a, **kw)
-            if getattr(spec, "_nemochonk_backbone_only_cg", False) and not getattr(
-                spec, "_nemochonk_in_cg_capture", False
+            # Pinned vLLM captures `_prefill` (including `sample_draft`) inside
+            # the prefill graph, just as it captures `_decode` in decode graphs.
+            # Replaying the graph executes that sampling; an eager tail here
+            # would overwrite `draft_tokens[:, 0]` using `_nemochonk_sample_hs`,
+            # which is only populated during capture and is stale at replay.
+            # That stale re-sample was the shared-MTP acceptance collapse.
+            if (
+                getattr(spec, "_nemochonk_backbone_only_cg", False)
+                and not getattr(
+                    spec, "_nemochonk_cg_decode_captures_sample", False
+                )
+                and not getattr(spec, "_nemochonk_in_cg_capture", False)
             ):
                 n_r = int(
                     getattr(spec, "_nemochonk_active_num_reqs", 0)

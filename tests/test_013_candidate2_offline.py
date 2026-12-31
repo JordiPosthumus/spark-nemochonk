@@ -1520,7 +1520,7 @@ class TestSparkNemoChonk013Candidate2Offline(unittest.TestCase):
         self.assertEqual(env["VLLM_NEMOCHONK_L2_PREFETCH_WO_MB"], "0")
         self.assertEqual(env["VLLM_NEMOCHONK_EARNED_DRAFT_DEPTH"], "0")
         self.assertEqual(env["VLLM_NEMOCHONK_EOS_DRAFT_STOP"], "0")
-        self.assertEqual(env["VLLM_NEMOCHONK_MTP_SHARED_CERT2"], "1")
+        self.assertEqual(env["VLLM_NEMOCHONK_MTP_SHARED_CERT2"], "0")
         self.assertEqual(env["VLLM_HUMMING_BATCH_INVARIANT"], "1")
 
         # 2. Test `VLLM_NEMOCHONK_MTP_SHARED_CERT2` ("0" keeps "nvfp4"; "1" clears to None in config & EagleSpeculator):

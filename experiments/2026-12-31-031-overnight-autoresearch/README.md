@@ -97,11 +97,15 @@ Hardware window opened at 03:18Z after a fresh 10-minute continuous Ring 1 idle
 proof (611 s; watcher exited 0 at 03:18:02Z). Ring 1 was drained, the
 same-session `0.1.2` reference prelude and ten benchmark runs over eight
 candidate boots were completed, and production `0.1.2` was restored and Ring 1
-readmitted at 05:10:36Z (`raw/restore_012_end_of_window.log`, exit 0; verified
-all three ranks running `spark-nemochonk:0.1.2`, `/health` 200, Ring 1
-`drained=false`/healthy). See `RESULTS.md` for the full arm record and `raw/`
-for manifests/logs. Ring 1 was drained for the whole window; Ring 2 was
-untouched and remained active throughout.
+readmitted at 05:10:36Z (`raw/restore_012_end_of_window.log`, exit 0). A second
+drained window followed after another >10-minute continuous Ring 1 idle period
+(05:21:08Z) and completed five targeted single-flag arms (C2g, I1, I2, L2a,
+L2b); production `0.1.2` was restored again and Ring 1 readmitted at 06:07:47Z
+(`raw/restore_012_after_morning_arms.log`, exit 0). Both restores verified all
+three ranks running `spark-nemochonk:0.1.2`, `/health` 200, Ring 1
+`drained=false`/healthy. See `RESULTS.md` for the full arm record and `raw/`
+for manifests/logs. Ring 1 was drained for the measured part of both windows;
+Ring 2 was untouched and remained active throughout.
 
 Key findings:
 
@@ -112,12 +116,26 @@ Key findings:
 - With MTP shared off, the new persisting-L2 reservation/pinning still causes
   ~20–35% slowdown across cases. `L2_PERSIST_LIMIT_MB=0` + `L2_PIN_STREAMS=0`
   recovers most of it.
-- The custom SM121 indexer paths cause a context-scaling prefill regression
-  (`ctx_128k` TTFT 144.8 s vs 72.3 s for reference). Disabling those paths
-  (I0) restores long-context TTFT to ~74.9 s and puts all canonical cases within
-  ~6% of the same-session `0.1.2` reference (c16 slightly faster). I0 is a
-  repair, not a banked speedup, confirmed across two clean cold boots and a
-  clean on-indexer control.
+- The custom SM121 indexer score kernel causes a context-scaling prefill
+  regression (`ctx_128k` TTFT 145.5 s vs 72.3 s for reference). Morning
+  single-flag arms show it is the scalar-FP32 custom score kernel as a whole,
+  not TMA: `SM121_TMA_INDEXER=0` alone stayed at 141.1 s, while
+  `SM121_INDEXER=0` alone (AOT prologue kept) restored 74.97 s and ctx_32k
+  18.23 s. I0 is a repair, not a banked speedup, confirmed across two clean
+  cold boots, a clean on-indexer control, and the I2 single-flag arm.
+- L2 single-flag arms prove the 18 MiB persisting-L2 reservation alone is the
+  dominant cost: `L2_PERSIST_LIMIT_MB=0` with pinning still enabled recovered
+  L0-level throughput, while `L2_PIN_STREAMS_MAX_M=0` with the 18 MiB
+  reservation kept stayed at M0-level throughput.
+- The shared-MTP defect is not the freed BF16 head, fused graph, greedy
+  `get_top_tokens` path, or CERT=2: `LM_HEAD_CERT2=0` with shared MTP still gave
+  ~0% acceptance and A0-level timings. It is in the shared graph/capture/sample
+  hooks; `MTP_SHARED_CERT2=0` is the workaround.
+- The canonical `config/cluster.json` now sets the three repaired defaults:
+  `MTP_SHARED_CERT2=0`, `L2_PERSIST_LIMIT_MB=0`, `L2_PIN_STREAMS=0`, and
+  `SM121_INDEXER=0` (keeping the AOT prologue, L2 prefetch, and decode TMA
+  paths, and TMA MoE off). Regression tests were added; a rebuilt candidate
+  image and fresh qualification are pending.
 - A harness bug was found and fixed (`fbf0216`): the rank-start EXIT trap called
   `exit` in a login bash, hitting Spark nodes' `~/.bash_logout` `clear_console -q`
   under `set -e` and aborting with `pop_var_context` while leaving the started
@@ -135,5 +153,8 @@ Key findings:
 - [x] I0 boot2 clean cold boot + clean on-indexer L0 fresh control
 - [x] restored `0.1.2` and resumed gateway at 05:10:36Z (verified healthy,
   `drained=false`, all ranks `0.1.2`)
-- [ ] qualification (needles, 0-ULP/quality gates across full suite), freeze and
-  promotion — deliberately not attempted from an overnight screen
+- [x] second idle proof + single-flag isolation arms (C2g, I1, I2, L2a, L2b)
+- [x] restored `0.1.2` and resumed gateway at 06:07:47Z (verified healthy,
+  `drained=false`, all ranks `0.1.2`)
+- [ ] rebuild repaired candidate image and 0-ULP/qualification gates (needles,
+  full suite, two clean cold boots), freeze and promotion — not attempted yet

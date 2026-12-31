@@ -454,6 +454,78 @@ def test_pinned_decode_graph_fallback_does_not_double_sample(
     assert events == ["graph", "sample", "update"]
 
 
+def test_pinned_prefill_graph_replay_does_not_resample_draft0(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pinned prefill graphs capture `sample_draft`; replay must not re-sample it.
+
+    `_nemochonk_sample_hs` is populated only while the graph is captured.  If
+    the post-prefill eager tail runs on replay it overwrites the correctly
+    sampled first draft token with one sampled from stale capture buffers,
+    which collapsed shared-MTP acceptance to ~0% on hardware.
+    """
+    monkeypatch.setenv("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "1")
+    monkeypatch.setenv("VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH", "1")
+
+    events: list[str] = []
+
+    def _make_spec(*, captures_sample: bool) -> SimpleNamespace:
+        spec = SimpleNamespace()
+        spec._nemochonk_active_cert2_eligible = False
+        spec._nemochonk_in_cg_capture = False
+        spec._nemochonk_in_fused_multistep_capture = False
+        spec._nemochonk_backbone_only_cg = True
+        spec._nemochonk_cg_decode_captures_sample = captures_sample
+        spec._nemochonk_exact_upstream_decode = captures_sample
+        spec._nemochonk_active_num_reqs = 1
+        spec._nemochonk_feedback_aliases_sample = True
+        spec._nemochonk_sample_hs = torch.full((1, 4), 9.0, dtype=torch.bfloat16)
+        spec.sample_src_positions = torch.zeros((1,), dtype=torch.int64)
+        spec.idx_mapping = torch.zeros((1,), dtype=torch.int64)
+        spec.temperature = torch.ones((1,), dtype=torch.float32)
+        spec.seeds = torch.zeros((1,), dtype=torch.int64)
+        spec.current_draft_step = torch.zeros((1,), dtype=torch.int64)
+        spec.draft_logits = None
+        spec.draft_tokens = torch.zeros((1, 3), dtype=torch.int64)
+        spec.hidden_states = torch.zeros((1, 4), dtype=torch.bfloat16)
+        spec.input_buffers = SimpleNamespace()
+        spec.max_model_len = 128
+        spec.num_speculative_steps = 3
+        spec.advance_draft_positions = True
+
+        def _graph(desc: object) -> None:
+            del desc
+            events.append("graph")
+            # The captured upstream `_prefill` samples token 0 in the graph.
+            spec.draft_tokens[0, 0] = 7
+
+        def _sample(*args: object, **kwargs: object) -> torch.Tensor:
+            del args, kwargs
+            events.append("sample")
+            return torch.tensor([3], dtype=torch.int64)
+
+        spec.sample_draft = _sample
+        spec.prefill_cudagraph_manager = SimpleNamespace(run_fullgraph=_graph)
+        return spec
+
+    ar_mod = SimpleNamespace(
+        update_draft_inputs=lambda *a, **k: events.append("update")
+    )
+
+    pinned = _make_spec(captures_sample=True)
+    cert2_mod._install_speculator_cg_replay_wrappers(pinned, ar_mod=ar_mod)
+    pinned.prefill_cudagraph_manager.run_fullgraph(SimpleNamespace())
+    assert events == ["graph"]
+    assert int(pinned.draft_tokens[0, 0]) == 7
+
+    events.clear()
+    legacy = _make_spec(captures_sample=False)
+    cert2_mod._install_speculator_cg_replay_wrappers(legacy, ar_mod=ar_mod)
+    legacy.prefill_cudagraph_manager.run_fullgraph(SimpleNamespace())
+    assert events == ["graph", "sample"]
+    assert int(legacy.draft_tokens[0, 0]) == 3
+
+
 def _make_builder_cls(*, kimi: bool) -> type:
     class FakeSparseMQABuilder:
         dcp_size = 1

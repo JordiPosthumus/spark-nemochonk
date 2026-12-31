@@ -19,7 +19,8 @@ static verification:
      `bf12_tc_gemm_m17_128`, `M > 128` -> `fast_unpack` + `F.linear`, and `"0"` toggle).
 
 2. Target 2 — Zero-Copy Shared `BF12+CSR + CERT=2` MTP Draft Head
-   (`VLLM_NEMOCHONK_MTP_SHARED_CERT2="1"` default):
+   (`VLLM_NEMOCHONK_MTP_SHARED_CERT2="1"` helper default; canonical config sets
+   `"0"` after the 2026-12-31 Ring 1 arms found shared-path acceptance collapsed):
    - End-to-end trace of `DraftModelSpeculator` -> `AutoRegressiveSpeculator` ->
      `MTPSpeculator` (`method="mtp"`):
      * Zero-copy `draft_lm_head_quantization -> None` (`draft.lm_head is target.lm_head`),
@@ -467,7 +468,7 @@ def test_mtp_shared_cert2_default_on_zero_copy_and_ab_fallback(
     assert cert2_mod.is_mtp_shared_cert2_enabled() is True
 
     cluster_doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
-    assert cluster_doc["environment"]["VLLM_NEMOCHONK_MTP_SHARED_CERT2"] == "1"
+    assert cluster_doc["environment"]["VLLM_NEMOCHONK_MTP_SHARED_CERT2"] == "0"
 
     params = json.loads((REPO_ROOT / "data" / "flash-params.json").read_text(encoding="utf-8"))
 

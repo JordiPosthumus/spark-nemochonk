@@ -258,3 +258,75 @@ No promotion, freeze, qualification checklist, needle or fresh 0-ULP gate was
 attempted. The four repairs to keep (`MTP_SHARED_CERT2=0`, `L2_PERSIST_LIMIT_MB=0`,
 `L2_PIN_STREAMS=0`, SM121 indexer flags off) remain an unqualified hardware
 finding, not a new production default.
+
+## Morning continuation — MTP shared-path isolation and single-flag root causes
+
+After restoring production at 05:10:36Z, Ring 1 stayed idle until 05:21:08Z
+(>10 minutes) and then a second drained window was opened for five targeted
+arms. Production `0.1.2` was restored again after these arms
+(`raw/restore_012_after_morning_arms.log`).
+
+### C2g — shared MTP with CERT=2 head disabled
+
+`C2g-lmheadoff-0521` kept `MTP_SHARED_CERT2=1` and set only
+`LM_HEAD_CERT2=0` (canonical `tp3-triangle`; manifest
+`raw/manifests/2026-12-31T052444Z-C2g-lmheadoff-0521-tp3-triangle.json`).
+Live rolling logs during the measured cases showed mean acceptance 1.00–1.06
+and 0–2.1% draft acceptance at both T=0 and T=1, and timings matched A0/C2b:
+decode_short 9.83, prefill_8k 7.17, ctx_32k 3.83, ctx_128k 1.04, sampled_c1
+9.68, c4 27.04, c8 36.78, c16 46.19 tok/s; TTFT 0.80/9.82/40.87/219.10 s.
+This rules out the freed BF16 `lm_head` (C2f), fused graph (C2b), `get_top_tokens`
+fast path only, and CERT=2 (`LM_HEAD_CERT2=0`) as the shared-path cause. The
+defect is in the shared-MTP graph/capture/sample hooks themselves and remains
+unfixed; `MTP_SHARED_CERT2=0` is the functional workaround.
+
+### I1 — `SM121_TMA_INDEXER=0` alone
+
+`I1-tmaidxoff-0541` on the L0 base (shared off, L2 persist/pin off; manifest
+`raw/manifests/2026-12-31T054213Z-I1-tmaidxoff-0541-tp3-triangle.json`):
+decode_short 29.41, prefill_8k 19.61, ctx_32k 8.43, ctx_128k 1.73, sampled_c1
+31.04, c4 72.91, c8 106.37, c16 145.92 tok/s; TTFT 0.48/5.20/22.54/141.07 s;
+acceptance mean 2.51 / 53.9%. TMA-off alone did **not** recover long context
+(141.1 s vs L0 145.5 s), so the TMA kernel is not the primary cause.
+
+### I2 — `SM121_INDEXER=0` alone (keep AOT prologue)
+
+`I2-scoreoff-0549` set only `SM121_INDEXER=0` on the L0 base, keeping
+`SM121_INDEXER_PROLOGUE=1` (manifest
+`raw/manifests/2026-12-31T055056Z-I2-scoreoff-0549-tp3-triangle.json`):
+decode_short 29.30, prefill_8k 20.66, ctx_32k 9.68, ctx_128k 3.12, sampled_c1
+31.00, c4 77.44, c8 106.04, c16 144.06 tok/s; TTFT 0.48/4.84/18.23/74.97 s;
+acceptance mean 2.49 / 57.3%. This matches I0 on long context, proving the
+custom scalar-FP32 0-ULP **indexer score kernel as a whole** is responsible for
+the depth-scaling prefill regression. The AOT prologue alone is harmless when
+the score kernel falls back to the legacy Triton path.
+
+### L2a/L2b — the 18 MiB persisting-L2 reservation alone is causal
+
+Both arms ran the diagnostic screen suite on the functional `sharedoff` base:
+
+| Arm | Change on sharedoff | `L2_PERSIST_LIMIT_MB` | `L2_PIN_STREAMS` | `L2_PIN_STREAMS_MAX_M` | decode_short | prefill_8k | sampled_c1 | sampled_c4 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `M0-sharedoff-0400` | none | 18 | 1 | 48 | 24.76 | 13.26 | 27.05 | 55.16 |
+| `L2a-persist0-0557` | reserve off, pin on | 0 | 1 | 48 | 29.32 | 19.83 | 32.28 | 73.15 |
+| `L2b-pinmax0-0601` | reserve on, pin consumers off | 18 | 1 | 0 | 24.89 | 13.39 | 27.05 | 54.70 |
+| `L0-sharedoff-l2pinoff-0431` | both off | 0 | 0 | 48 | 29.24 | 19.89 | 32.38 | 71.59 |
+
+L2a and L2b are complementary single-flag isolations: disabling the reservation
+while leaving the pinning path enabled recovered L0-level throughput, while
+keeping the 18 MiB reservation with all pin consumers disabled (MAX_M=0) stayed
+at M0-level throughput. Acceptance was flat (M0 2.44, L2a 2.45, L2b 2.47;
+L0 2.51); clocks were 2177/2177/2190 MHz; preflight temperatures 43–48 °C. The
+`cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 18 MiB)` request (75% of
+GB10's 24 MiB L2) is therefore the dominant L2 cost, not the per-launch pin
+copies/windows. Both L2 flags off remain the clean repair.
+
+### Process note
+
+While starting C2g, `run_one_arm.sh` assumed Ring 1 was still drained from the
+overnight window; after the 05:10 restore it was not. The candidate booted at
+05:21:21Z with the gateway undrained, but the bench preflight correctly refused
+to measure (exit 1) and Ring 1 never routed traffic (`load=0`; last request
+finished 03:04:06Z). Ring 1 was drained at 05:24:36Z before the arm was
+measured. `run_one_arm.sh` now explicitly drains `ds41f-ring` and aborts before
+replacing the container unless both `drained` and `gateway_drained` are true.

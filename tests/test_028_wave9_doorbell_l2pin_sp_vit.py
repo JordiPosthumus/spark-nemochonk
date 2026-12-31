@@ -510,8 +510,8 @@ def test_wave9_028_standing_invariants_23_patches_immutability_and_probe_selftes
     expected_wave9_env = {
         "VLLM_HUMMING_BATCH_INVARIANT": "1",
         "VLLM_NEMOCHONK_BF12_VIT": "1",
-        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "18",
-        "VLLM_NEMOCHONK_L2_PIN_STREAMS": "1",
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": "0",
         "VLLM_NEMOCHONK_L2_PIN_STREAMS_MAX_M": "48",
         "VLLM_NEMOCHONK_MOE_DOORBELL_FIRST": "1",
         "VLLM_NEMOCHONK_SP_RESIDUAL_MIN_TOKENS": "512",

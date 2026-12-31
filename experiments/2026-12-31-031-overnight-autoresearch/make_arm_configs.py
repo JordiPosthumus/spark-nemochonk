@@ -85,6 +85,35 @@ ARMS: dict[str, dict[str, str]] = {
         "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
         "VLLM_NEMOCHONK_CERT2_MAX_M": "4",
     },
+    # Post-repair arm: keep L2 reservation/pinning and the SM121 score kernel
+    # off, but re-enable the shared target lm_head to validate the prefill-graph
+    # re-sample fix found after the morning window.
+    "repair_sharedon": {
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": "0",
+        "VLLM_NEMOCHONK_SM121_INDEXER": "0",
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "1",
+    },
+    "sharedoff_l2pinoff_scoreoff": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": "0",
+        "VLLM_NEMOCHONK_SM121_INDEXER": "0",
+    },
+    "sharedoff_l2pinoff_tmaidxoff": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": "0",
+        "VLLM_NEMOCHONK_SM121_TMA_INDEXER": "0",
+    },
+    "sharedoff_l2persist0": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
+    },
+    "sharedoff_l2pinmax0": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS_MAX_M": "0",
+    },
     "sharedoff_l2pinoff_indexeroff": {
         "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
         "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
