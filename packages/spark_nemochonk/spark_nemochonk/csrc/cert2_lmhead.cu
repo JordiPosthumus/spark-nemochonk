@@ -942,7 +942,11 @@ __global__ void cert2_prologue_quant_act_kernel(
 
 // Persistent 128-bit `int4` (`4x __dp4a`, 4 groups/warp) outward-rounded screening GEMV (`M <= 4`).
 template <int BM, int MAX_G>
-__global__ __launch_bounds__(256, (BM == 1) ? 6 : ((MAX_G <= 48) ? 4 : 3))
+// `<4, 48>` is the only Wave-13D `wmeta4` instantiation whose register demand
+// exceeds the 64-register cap of a 4-CTA/SM launch bound; it spills 8 B at 256
+// threads.  Its grid is 144 blocks, i.e. one block per SM on GB10, so a
+// 3-CTA/SM bound costs no occupancy and removes the spill.
+__global__ __launch_bounds__(256, (BM == 1) ? 6 : ((BM == 4 || MAX_G > 48) ? 3 : 4))
 void cert2_screen_gemv_v2_kernel(
     const int8_t* __restrict__ q_w,
     const float* __restrict__ s_w,
