@@ -22,6 +22,7 @@ import pytest
 import torch
 
 import spark_nemochonk.cert2_lmhead as cert2_mod
+import spark_nemochonk.draft_depth as dd_mod
 import spark_nemochonk.sm121_dsa as dsa_mod
 
 
@@ -364,9 +365,16 @@ def test_refresh_metadata_dedups_shared_layer_metadata() -> None:
             decode_lens=CountingTensor(torch.zeros(2, dtype=torch.int32)),
         ),
     )
+    class CountingAttnMeta(dict):
+        values_calls: int = 0
+
+        def values(self):
+            CountingAttnMeta.values_calls += 1
+            return super().values()
+
     # 92 layers share one object per attention group; all must collapse to
-    # one refresh.
-    attn_meta = {f"layer_{i}": meta for i in range(92)}
+    # one refresh, and the alias scan should run only once.
+    attn_meta = CountingAttnMeta({f"layer_{i}": meta for i in range(92)})
     spec = SimpleNamespace(
         max_num_reqs=4,
         _nemochonk_dec_meta_by_bpad={3: (attn_meta, None, None, 0)},
@@ -380,6 +388,11 @@ def test_refresh_metadata_dedups_shared_layer_metadata() -> None:
     assert meta.decode.block_table.tolist() == [[5, 6], [7, 8]]
     assert meta.decode.per_req_decode_lens.tolist() == [1, 1]
     assert meta.decode.decode_lens.tolist() == [1, 1]
+
+    CountingTensor.calls.clear()
+    cert2_mod._refresh_spec_draft_metadata_for_replay(spec, 3)
+    assert CountingAttnMeta.values_calls == 1
+    assert CountingTensor.calls == ["copy", "copy", "copy", "fill", "fill"]
 
 
 def test_pinned_decode_graph_fallback_does_not_double_sample(
@@ -575,3 +588,69 @@ def test_indexer_inplace_refresh_and_kimi_slot_recompute(
     assert kwargs["compress_ratio"] == 1
     assert kwargs["out"].data_ptr() == slot_mapping.data_ptr()
     assert kwargs["dcp_world_size"] == 1
+
+
+def test_eos_hook_fast_paths_skip_capture_query_and_eos_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    class FakeAutoRegressiveSpeculator:
+        def propose(self, *args: Any, **kwargs: Any) -> str:
+            calls.append((args, kwargs))
+            return "ok"
+
+        def on_prefill_end(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        def sample_draft(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+    for pkg_name in (
+        "vllm",
+        "vllm.v1",
+        "vllm.v1.worker",
+        "vllm.v1.worker.gpu",
+        "vllm.v1.worker.gpu.spec_decode",
+        "vllm.v1.worker.gpu.spec_decode.autoregressive",
+    ):
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = []  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, pkg_name, pkg)
+    mod = types.ModuleType(
+        "vllm.v1.worker.gpu.spec_decode.autoregressive.speculator"
+    )
+    mod.AutoRegressiveSpeculator = FakeAutoRegressiveSpeculator  # type: ignore[attr-defined]
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.v1.worker.gpu.spec_decode.autoregressive.speculator",
+        mod,
+    )
+    monkeypatch.setattr(dd_mod, "_SPECULATOR_EOS_HOOK_INSTALLED", False)
+    assert dd_mod.install_eos_draft_stop_hook() is True
+
+    def _unexpected_eos_parse(*args: Any, **kwargs: Any) -> tuple[int, ...]:
+        del args, kwargs
+        raise AssertionError("EOS parsing must not run on an inactive fast path")
+
+    monkeypatch.setattr(dd_mod, "_extract_speculator_eos_ids", _unexpected_eos_parse)
+    monkeypatch.setenv("VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH", "1")
+    spec = FakeAutoRegressiveSpeculator()
+    batch = SimpleNamespace(num_reqs=1)
+
+    # Canonical Ring 1 config: EOS stop disabled.
+    monkeypatch.setenv("VLLM_NEMOCHONK_EOS_DRAFT_STOP", "0")
+    spec._nemochonk_fused_multistep_active = False
+    spec._nemochonk_eos_state = {"stale": True}
+    assert spec.propose(batch) == "ok"
+    assert spec._nemochonk_eos_state is None
+    assert calls == [((batch,), {})]
+
+    # EOS enabled, but fused graphs own sampling/advancement.
+    calls.clear()
+    monkeypatch.setenv("VLLM_NEMOCHONK_EOS_DRAFT_STOP", "1")
+    spec._nemochonk_fused_multistep_active = True
+    spec._nemochonk_eos_state = {"stale": True}
+    assert spec.propose(batch) == "ok"
+    assert spec._nemochonk_eos_state is None
+    assert calls == [((batch,), {})]

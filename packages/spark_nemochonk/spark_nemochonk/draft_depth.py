@@ -683,6 +683,15 @@ def install_eos_draft_stop_hook() -> bool:
         return False
 
     def wrapped_propose(self: Any, *args: Any, **kwargs: Any) -> Any:
+        # Disabled EOS stop and fused multi-step graphs both make the predicate
+        # below unconditionally inactive.  Leave before parsing arguments,
+        # querying CUDA capture state, or extracting EOS ids on those hot paths.
+        if not is_eos_draft_stop_enabled() or _is_fused_multistep_graph_active_on_spec(
+            self
+        ):
+            self._nemochonk_eos_state = None
+            return orig_propose(self, *args, **kwargs)
+
         input_batch = args[0] if args else kwargs.get("input_batch")
         num_reqs = int(getattr(input_batch, "num_reqs", 0) or 0)
         target_k = kwargs.get("num_speculative_tokens")

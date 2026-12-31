@@ -3209,13 +3209,33 @@ def _refresh_spec_draft_metadata_for_replay(spec: Any, b_pad: int) -> None:
     # `build_attn_metadata` maps every layer name in an attention group to the
     # same shared metadata object.  NemoChonk has 92 layers but only a few
     # attention groups; refreshing once per object avoids dozens of duplicate
-    # copies/fills on every c1 decode step.
-    seen_metadata: set[int] = set()
-    for meta in attn_meta.values():
-        meta_id = id(meta)
-        if meta_id in seen_metadata:
-            continue
-        seen_metadata.add(meta_id)
+    # copies/fills on every c1 decode step.  Cache the deduplicated tuple so the
+    # hot path does not walk all 92 aliases on every proposal.
+    refresh_cache = getattr(spec, "_nemochonk_refresh_meta_cache", None)
+    if not isinstance(refresh_cache, dict):
+        refresh_cache = {}
+        spec._nemochonk_refresh_meta_cache = refresh_cache
+    cache_key = (b_pad, id(attn_meta))
+    cache_entry = refresh_cache.get(cache_key)
+    unique_meta = (
+        cache_entry[1]
+        if cache_entry is not None and cache_entry[0] is attn_meta
+        else None
+    )
+    if unique_meta is None:
+        seen_metadata: set[int] = set()
+        unique_meta = []
+        for meta in attn_meta.values():
+            meta_id = id(meta)
+            if meta_id in seen_metadata:
+                continue
+            seen_metadata.add(meta_id)
+            unique_meta.append(meta)
+        # Retain the source dict with the tuple so its id cannot be recycled for
+        # a different metadata map and hit a stale cache entry.
+        unique_meta = tuple(unique_meta)
+        refresh_cache[cache_key] = (attn_meta, unique_meta)
+    for meta in unique_meta:
         ttr = getattr(meta, "token_to_req", None)
         if isinstance(ttr, torch.Tensor) and int(ttr.numel()) >= b_pad:
             ttr[:b_pad].copy_(_arange_like(ttr, b_pad))
