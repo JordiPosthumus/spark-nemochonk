@@ -5,7 +5,7 @@ set -uo pipefail
 
 REPO="/Users/jordiposthumus/SparkSetup/nemochonk-lanes/wave13-032-consolidated"
 REF="/Users/jordiposthumus/SparkSetup/nemochonk-lanes/ref-012"
-EXP="$REPO/experiments/2026-12-31-031-overnight-autoresearch"
+EXP="$REPO/experiments/2026-12-31-032-wave13-qualification"
 RAW="$EXP/raw"
 WORKERS="/Users/jordiposthumus/DSG/workers.sh"
 LABEL="${1:-012-ref-night-prelude}"

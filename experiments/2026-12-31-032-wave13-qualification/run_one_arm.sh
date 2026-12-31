@@ -4,7 +4,7 @@
 set -uo pipefail
 
 REPO="/Users/jordiposthumus/SparkSetup/nemochonk-lanes/wave13-032-consolidated"
-EXP="$REPO/experiments/2026-12-31-031-overnight-autoresearch"
+EXP="$REPO/experiments/2026-12-31-032-wave13-qualification"
 RAW="$EXP/raw"
 WORKERS="/Users/jordiposthumus/DSG/workers.sh"
 CONFIG="${1:?usage: run_one_arm.sh <repo-relative-config> <label> <suite>}"

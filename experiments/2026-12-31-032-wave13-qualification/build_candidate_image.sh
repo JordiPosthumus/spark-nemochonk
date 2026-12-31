@@ -4,7 +4,7 @@
 set -euo pipefail
 
 REPO="/Users/jordiposthumus/SparkSetup/nemochonk-lanes/wave13-032-consolidated"
-EXP="$REPO/experiments/2026-12-31-031-overnight-autoresearch"
+EXP="$REPO/experiments/2026-12-31-032-wave13-qualification"
 RAW="$EXP/raw"
 IMAGE="spark-nemochonk:0.3.2"
 BUILD_NODE="Spark6-lan"

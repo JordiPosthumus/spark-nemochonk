@@ -5,7 +5,7 @@ set -uo pipefail
 REPO="/Users/jordiposthumus/SparkSetup/nemochonk-lanes/wave13-032-consolidated"
 REF="/Users/jordiposthumus/SparkSetup/nemochonk-lanes/ref-012"
 WORKERS="/Users/jordiposthumus/DSG/workers.sh"
-OUT="${1:-$REPO/experiments/2026-12-31-031-overnight-autoresearch/raw/restore_012.log}"
+OUT="${1:-$REPO/experiments/2026-12-31-032-wave13-qualification/raw/restore_012.log}"
 
 {
   date -u '+restore_start=%Y-%m-%dT%H:%M:%SZ'
