@@ -93,19 +93,47 @@ offline hardening details, tests, and remaining limitations.
 
 ## Status
 
-As of 03:08Z, production `0.1.2` has been restored and Ring 1 readmitted after
-its existing 2 GiB guard killed the head container at 03:04:08Z during active
-traffic. The outage was not used as an experiment window. No hardware arm has
-run; loaded `0.3.1` remains the old disqualified `e7261bf` build. A fresh
-10-minute continuous Ring 1 idle window is required before experiments.
+Hardware window opened at 03:18Z after a fresh 10-minute continuous Ring 1 idle
+proof (611 s; watcher exited 0 at 03:18:02Z). Ring 1 was drained, the
+same-session `0.1.2` reference prelude and ten benchmark runs over eight
+candidate boots were completed, and production `0.1.2` was restored and Ring 1
+readmitted at 05:10:36Z (`raw/restore_012_end_of_window.log`, exit 0; verified
+all three ranks running `spark-nemochonk:0.1.2`, `/health` 200, Ring 1
+`drained=false`/healthy). See `RESULTS.md` for the full arm record and `raw/`
+for manifests/logs. Ring 1 was drained for the whole window; Ring 2 was
+untouched and remained active throughout.
+
+Key findings:
+
+- The repaired candidate `0.3.1` still has **0% MTP draft acceptance** with
+  `MTP_SHARED_CERT2=1` (mean acceptance length 1.00–1.05). Disabling only the
+  fused graph or retaining the BF16 lm-head does not help; `MTP_SHARED_CERT2=0`
+  restores reference-level acceptance (~2.4 mean, ~51–54%).
+- With MTP shared off, the new persisting-L2 reservation/pinning still causes
+  ~20–35% slowdown across cases. `L2_PERSIST_LIMIT_MB=0` + `L2_PIN_STREAMS=0`
+  recovers most of it.
+- The custom SM121 indexer paths cause a context-scaling prefill regression
+  (`ctx_128k` TTFT 144.8 s vs 72.3 s for reference). Disabling those paths
+  (I0) restores long-context TTFT to ~74.9 s and puts all canonical cases within
+  ~6% of the same-session `0.1.2` reference (c16 slightly faster). I0 is a
+  repair, not a banked speedup, confirmed across two clean cold boots and a
+  clean on-indexer control.
+- A harness bug was found and fixed (`fbf0216`): the rank-start EXIT trap called
+  `exit` in a login bash, hitting Spark nodes' `~/.bash_logout` `clear_console -q`
+  under `set -e` and aborting with `pop_var_context` while leaving the started
+  container behind.
 
 - [x] incident handled: `0.1.2` restored and Ring 1 readmitted after the
   03:04Z head guard kill (see `INCIDENT_2026-12-31_0304_head_guard_kill.md`);
   the outage was not used as an experiment window
-- [ ] gateway idle 10 min (fresh proof required after the 03:07Z restore)
-- [ ] drain + reference prelude
-- [ ] build repaired candidate on all ranks
-- [ ] candidate baseline screen (A0) + acceptance diagnosis
-- [ ] isolate SP / L2 / CERT2 / shared-CERT2 toggles
-- [ ] validate winner with canonical suite and reference
-- [ ] restore 0.1.2 and resume gateway
+- [x] gateway idle 10 min (611 s continuous Ring 1 idle, 03:18:02Z)
+- [x] drain + same-session `0.1.2` reference prelude (all 8 canonical cases)
+- [x] build repaired candidate image on all ranks (metadata-verified; Spark5
+  containerd ID mapping differs)
+- [x] candidate baseline screen (A0) + acceptance diagnosis
+- [x] isolate shared-MTP, L2 and indexer toggles (L0/I0)
+- [x] I0 boot2 clean cold boot + clean on-indexer L0 fresh control
+- [x] restored `0.1.2` and resumed gateway at 05:10:36Z (verified healthy,
+  `drained=false`, all ranks `0.1.2`)
+- [ ] qualification (needles, 0-ULP/quality gates across full suite), freeze and
+  promotion — deliberately not attempted from an overnight screen

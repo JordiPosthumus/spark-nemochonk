@@ -1,0 +1,7 @@
+cluster start plan: shape=tp3-triangle order=['Spark5', 'Spark4', 'Spark6-lan'] container=spark-nemochonk
+[Spark5] starting rank 2
+[Spark4] starting rank 1
+[Spark6-lan] starting rank 0
+waiting up to 3600s for verified API readiness at http://192.168.100.215:8000 (health, expected model, tiny positive-token inference)
+guard readiness verified on all 3 ranks; API healthy and tiny inference succeeded
+cluster READY at http://192.168.100.215:8000

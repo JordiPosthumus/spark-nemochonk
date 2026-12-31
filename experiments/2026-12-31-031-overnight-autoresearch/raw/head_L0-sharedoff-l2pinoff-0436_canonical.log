@@ -1,0 +1,862 @@
+2026-12-31T04:31:08.266700484Z (MainProcess pid=1) INFO 12-31 04:31:08 [config.py:625] Inferred from consolidated*.safetensors files torch.float32 dtype.
+2026-12-31T04:31:08.275191112Z (MainProcess pid=1) INFO 12-31 04:31:08 [model.py:800] Resolved architecture: MistralLarge5ForConditionalGeneration
+2026-12-31T04:31:08.275212392Z (MainProcess pid=1) INFO 12-31 04:31:08 [model.py:2475] Using max model len 1048576
+2026-12-31T04:31:09.579064485Z (MainProcess pid=1) INFO 12-31 04:31:09 [frontend_selection.py:283] Frontend selection: frontend=python mode=auto reason=general-plugin: spark_nemochonk
+2026-12-31T04:31:09.579085365Z (APIServer pid=1) INFO 12-31 04:31:09 [startup.py:38] 
+2026-12-31T04:31:09.579086597Z (APIServer pid=1) INFO 12-31 04:31:09 [startup.py:38]        █     █     █▄   ▄█
+2026-12-31T04:31:09.579088101Z (APIServer pid=1) INFO 12-31 04:31:09 [startup.py:38]  ▄▄ ▄█ █     █     █ ▀▄▀ █  version 0.36.0rc1.dev217+g124544149
+2026-12-31T04:31:09.579089109Z (APIServer pid=1) INFO 12-31 04:31:09 [startup.py:38]   █▄█▀ █     █     █     █  model   /hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29
+2026-12-31T04:31:09.579092293Z (APIServer pid=1) INFO 12-31 04:31:09 [startup.py:38]    ▀▀  ▀▀▀▀▀ ▀▀▀▀▀ ▀     ▀
+2026-12-31T04:31:09.579093365Z (APIServer pid=1) INFO 12-31 04:31:09 [startup.py:38] 
+2026-12-31T04:31:09.582151452Z (APIServer pid=1) INFO 12-31 04:31:09 [startup.py:96] non-default args: {'model_tag': '/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29', 'enable_auto_tool_choice': True, 'tool_call_parser': 'mistral', 'enable_prompt_tokens_details': True, 'host': '0.0.0.0', 'model': '/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29', 'tokenizer_mode': 'mistral', 'dtype': 'bfloat16', 'max_model_len': 1048576, 'served_model_name': ['NemoChonkFlash', 'mistral-5-flash', 'mistralai/NemoChonk-Flash-422B-A24B-Preview'], 'config_format': 'mistral', 'override_generation_config': {'temperature': 1.0, 'top_p': 1.0, 'min_p': 0.005}, 'load_format': 'mistral', 'reasoning_parser': 'mistral', 'distributed_executor_backend': 'mp', 'master_addr': '192.168.100.215', 'master_port': 29500, 'nnodes': 3, 'tensor_parallel_size': 3, 'gpu_memory_utilization': 0.82, 'kv_cache_memory_bytes': 12884901888, 'enable_prefix_caching': True, 'mm_processor_cache_gb': 0.0, 'max_num_batched_tokens': 2048, 'max_num_seqs': 24, 'enable_chunked_prefill': True, 'max_cudagraph_capture_size': 96, 'moe_backend': 'b12x', 'speculative_config': {'method': 'mtp', 'num_speculative_tokens': 3, 'num_speculative_tokens_per_batch_size': [[1, 2, 3], [3, 64, 2]], 'draft_lm_head_quantization': 'nvfp4', 'rejection_sample_method': 'block', 'draft_sample_method': 'probabilistic'}, 'compilation_config': {'mode': None, 'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', 'backend': 'inductor', 'custom_ops': [], 'ir_enable_torch_wrap': None, 'splitting_ops': None, 'compile_mm_encoder': False, 'cudagraph_mm_encoder': False, 'encoder_cudagraph_token_budgets': [], 'encoder_cudagraph_max_token_budget': 5120, 'encoder_cudagraph_max_vision_items_per_batch': 0, 'encoder_cudagraph_max_frames_per_batch': None, 'cudagraph_decoder_replay': True, 'decoder_replay_cudagraph_capture_sizes': [], 'decoder_replay_trim_threshold': 768, 'compile_sizes': None, 'compile_ranges_endpoints': None, 'inductor_compile_config': {'enable_auto_functionalized_v2': False, 'combo_kernels': True, 'benchmark_combo_kernel': True}, 'inductor_passes': {}, 'cudagraph_mode': <CUDAGraphMode.FULL_AND_PIECEWISE: (2, 1)>, 'use_breakable_cudagraph': None, 'cudagraph_num_of_warmups': 0, 'cudagraph_capture_sizes': [1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80, 88, 96], 'prefill_cudagraph_capture_token_sizes': None, 'max_prefill_cudagraph_capture_tokens': None, 'decode_cudagraph_capture_request_sizes': None, 'max_decode_cudagraph_capture_requests': None, 'max_decode_cudagraph_capture_tokens': None, 'cudagraph_copy_inputs': False, 'cudagraph_specialize_lora': True, 'use_inductor_graph_partition': None, 'pass_config': {}, 'max_cudagraph_capture_size': None, 'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>, 'evaluate_guards': False, 'assume_32_bit_indexing': False}, 'local_cache_dir': None, 'fast_moe_cold_start': None, 'static_all_moe_layers': []}}
+2026-12-31T04:31:09.582180588Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_GDP_FUSED_DECODE
+2026-12-31T04:31:09.582182220Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_CHUNK_PROMPT_LOGPROBS
+2026-12-31T04:31:09.582183228Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_EARNED_DRAFT_STREAK
+2026-12-31T04:31:09.582184252Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_FUSED_CLAMPED_RELU2
+2026-12-31T04:31:09.582185244Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_EARNED_DRAFT_MAX_REQS
+2026-12-31T04:31:09.582186220Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_LM_HEAD_BF12
+2026-12-31T04:31:09.582187100Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_SPARSE_MQA
+2026-12-31T04:31:09.582188220Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_CERT2_COUPLED_GUMBEL
+2026-12-31T04:31:09.582189212Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_L2_PIN_STREAMS
+2026-12-31T04:31:09.582190060Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_L2_PREFETCH
+2026-12-31T04:31:09.582191036Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SKIP_PINNED_KV_PROFILE
+2026-12-31T04:31:09.582192012Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_GDP_FUSED_PREP
+2026-12-31T04:31:09.582192988Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_MAX_M
+2026-12-31T04:31:09.582193948Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_DIRECT_SHARD_LOAD
+2026-12-31T04:31:09.582194988Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_MTP_FUSED_ROCE_NORM
+2026-12-31T04:31:09.582195980Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_AOT_GEMV
+2026-12-31T04:31:09.582197644Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_FUSED_ROCE_WIDERESIDUAL
+2026-12-31T04:31:09.582198636Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_MOE_ROUTER
+2026-12-31T04:31:09.582199468Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_TMA_INDEXER
+2026-12-31T04:31:09.582200428Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_DIRECT_IO_THP
+2026-12-31T04:31:09.582201340Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_EOS_DRAFT_STOP
+2026-12-31T04:31:09.582202284Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_FADVISE_DONTNEED
+2026-12-31T04:31:09.582203228Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_ZERO_SKIP_TC_FC2
+2026-12-31T04:31:09.582204156Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_MTP_DRAFT_LMHEAD_BITS
+2026-12-31T04:31:09.582205084Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_FUSED_MOE_GATE_TOPK
+2026-12-31T04:31:09.582205900Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_TMA
+2026-12-31T04:31:09.582206860Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_TRIM_PADDED_MOE
+2026-12-31T04:31:09.582207788Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_ZERO_SKIP_ROWS
+2026-12-31T04:31:09.582208732Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_FUSED_ROCE_DOORBELL_MAX_M
+2026-12-31T04:31:09.582209580Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_DSA_INLINE_PAGE_TRANSLATE
+2026-12-31T04:31:09.582210572Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_INPLACE_DRAFT_META
+2026-12-31T04:31:09.582211404Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_L2_PREFETCH_CTAS
+2026-12-31T04:31:09.582212348Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_L2_PREFETCH_WO_MB
+2026-12-31T04:31:09.582213148Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_AOT_GEMV_STREAM_L2
+2026-12-31T04:31:09.582214076Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_INDEXER
+2026-12-31T04:31:09.582214908Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SP_MOE_OVERLAP
+2026-12-31T04:31:09.582216556Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SP_RESIDUAL_PREFILL
+2026-12-31T04:31:09.582217644Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_CERT2_FUSED_PIPELINE
+2026-12-31T04:31:09.582218524Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_L2_PREFETCH_MAX_TOKENS
+2026-12-31T04:31:09.582219484Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_LM_HEAD_CERT2
+2026-12-31T04:31:09.582220428Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_PRETRIM_MOE
+2026-12-31T04:31:09.582221260Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SP_RS_MODE
+2026-12-31T04:31:09.582222204Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_CERT2_MAX_SURVIVORS
+2026-12-31T04:31:09.582223020Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_DSA_FUSED_FP8_KV_WRITE
+2026-12-31T04:31:09.582223948Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_FUSED_ROCE_DOORBELL
+2026-12-31T04:31:09.582224780Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_GDP_FUSED_DECODE_PREP
+2026-12-31T04:31:09.582225724Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_SKIP_PLAIN_CHAT_GRAMMAR
+2026-12-31T04:31:09.582226668Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_TC_GEMM
+2026-12-31T04:31:09.582227484Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_GDP_B12X_PREFILL
+2026-12-31T04:31:09.582228396Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_FAST_UNPACK
+2026-12-31T04:31:09.582229324Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_TRUNK
+2026-12-31T04:31:09.582230140Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_ROCE_ONESHOT_LOCKED_L2
+2026-12-31T04:31:09.582231164Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_TMA_BF12_TC
+2026-12-31T04:31:09.582231948Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_TMA_MOE_TC
+2026-12-31T04:31:09.582232876Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_OVERLAP_SHARED_EXPERTS
+2026-12-31T04:31:09.582234380Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_VERIFY
+2026-12-31T04:31:09.582235356Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_DEEP_PROMPT_PACING
+2026-12-31T04:31:09.582236300Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_DIRECT_LOADER
+2026-12-31T04:31:09.582237276Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_MOE_DOORBELL_FIRST
+2026-12-31T04:31:09.582238252Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_VIT_TP_WEIGHTS
+2026-12-31T04:31:09.582239212Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_CERT2_SPARSE_RESET
+2026-12-31T04:31:09.582240156Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_ZERO_SKIP_ACTIVE_TILE_MAX_ROWS
+2026-12-31T04:31:09.582241100Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BALANCED_TP
+2026-12-31T04:31:09.582242060Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_L2_PIN_STREAMS_MAX_M
+2026-12-31T04:31:09.582242892Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_CACHE_DIR
+2026-12-31T04:31:09.582243804Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_SPARSE_MQA_WARMUP
+2026-12-31T04:31:09.582244716Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_CERT2_MAX_M
+2026-12-31T04:31:09.582245724Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SHARD_DIRECT_LOADER
+2026-12-31T04:31:09.582246668Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_GDP_INLINE_CONV
+2026-12-31T04:31:09.582251724Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ALLREDUCE_SPARKNET_ROCE
+2026-12-31T04:31:09.582257660Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_EARNED_DRAFT_DEPTH
+2026-12-31T04:31:09.582258940Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_EARNED_DRAFT_SHORT
+2026-12-31T04:31:09.582259996Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH
+2026-12-31T04:31:09.582260940Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_ZERO_SKIP_SHARED_W2_MIN_M
+2026-12-31T04:31:09.582261932Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_SHARE_PYNCCL_COMMS
+2026-12-31T04:31:09.582601293Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_VIT
+2026-12-31T04:31:09.582613949Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_MTP_SHARED_CERT2
+2026-12-31T04:31:09.582615245Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_MTP_FUSED_PROLOGUE
+2026-12-31T04:31:09.582616301Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SP_RS_DOUBLE_SLOT
+2026-12-31T04:31:09.582617229Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_MISTRAL_FUSED_AR_WIDE_RESIDUAL
+2026-12-31T04:31:09.582618285Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_FREE_BF16_LM_HEAD
+2026-12-31T04:31:09.582619277Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_IO_THREADS
+2026-12-31T04:31:09.582620173Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_GDP
+2026-12-31T04:31:09.582621037Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_MTP_DRAFT_LMHEAD_MAX_M
+2026-12-31T04:31:09.582622029Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_W2_ZEROSKIP_MAX_M
+2026-12-31T04:31:09.582622973Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_EARNED_DRAFT_LONG
+2026-12-31T04:31:09.582623917Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_INDEXER_PROLOGUE
+2026-12-31T04:31:09.582624781Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SP_RESIDUAL_MIN_TOKENS
+2026-12-31T04:31:09.582625709Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_HUMMING_BATCH_INVARIANT
+2026-12-31T04:31:09.582627277Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_GDP_B12X_CHECKPOINT
+2026-12-31T04:31:09.582628093Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_FUSED_LATENT_MOE_UP
+2026-12-31T04:31:09.582629037Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_INDEXER_TP_SHARD
+2026-12-31T04:31:09.582629837Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SM121_TMA_SPARSE_MQA
+2026-12-31T04:31:09.582630765Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_SP_DIRECT_RS
+2026-12-31T04:31:09.582631581Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_ML5_LATENT_UP_SHARD
+2026-12-31T04:31:09.582636365Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_BF12_W2_ZEROSKIP
+2026-12-31T04:31:09.582637245Z (APIServer pid=1) WARNING 12-31 04:31:09 [interface.py:1740] Unknown vLLM environment variable detected: VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB
+2026-12-31T04:31:09.652297507Z (APIServer pid=1) INFO 12-31 04:31:09 [model.py:800] Resolved architecture: MistralLarge5ForConditionalGeneration
+2026-12-31T04:31:09.652333459Z (APIServer pid=1) INFO 12-31 04:31:09 [model.py:2475] Using max model len 1048576
+2026-12-31T04:31:09.652777588Z (APIServer pid=1) INFO 12-31 04:31:09 [arg_utils.py:2633] Inferred data_parallel_rank 0 from node_rank 0
+2026-12-31T04:31:09.718476320Z (APIServer pid=1) INFO 12-31 04:31:09 [model.py:800] Resolved architecture: MistralLarge5MTP
+2026-12-31T04:31:09.718507952Z (APIServer pid=1) INFO 12-31 04:31:09 [model.py:2475] Using max model len 1048576
+2026-12-31T04:31:09.718510416Z (APIServer pid=1) WARNING 12-31 04:31:09 [config.py:99] Enabling num_speculative_tokens > 1 will run multiple times of forward on same MTP layer,which may result in lower acceptance rate
+2026-12-31T04:31:09.719853620Z Spark NemoChonk lossless uneven-TP3 geometry active: GDP heads 40->42 (14/rank), DSA Q heads 32->33 (11/rank), MoE width 7168->7680 (2560/rank), MLP width 22528->22656 (7552/rank), MTP eagle_linear 11264->11520 (3840/rank).
+2026-12-31T04:31:09.719938676Z (APIServer pid=1) INFO 12-31 04:31:09 [config.py:2110] MistralLarge5: FlashInfer autotuning disabled (pinned MoE tactics).
+2026-12-31T04:31:09.719958228Z (APIServer pid=1) INFO 12-31 04:31:09 [config.py:2126] Using fp8_ds_mla kv-cache for MistralLarge5 DSA
+2026-12-31T04:31:09.719959476Z (APIServer pid=1) INFO 12-31 04:31:09 [vllm.py:986] Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1. Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to opt out.
+2026-12-31T04:31:09.719960692Z (APIServer pid=1) INFO 12-31 04:31:09 [kernel.py:740] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['triton', 'native'], rotary_embedding=['vllm_c', 'native'], rotary_embedding_query_only=['vllm_c', 'native'])
+2026-12-31T04:31:09.719961844Z (APIServer pid=1) WARNING 12-31 04:31:09 [vllm.py:2733] max_num_scheduled_tokens is set to 2048 based on the speculative decoding settings. This may lead to suboptimal performance. Consider increasing max_num_batched_tokens to accommodate the additional draft token slots, or decrease num_speculative_tokens.
+2026-12-31T04:31:09.719962948Z (APIServer pid=1) WARNING 12-31 04:31:09 [vllm.py:3036] cudagraph_capture_sizes and max_cudagraph_capture_size are deprecated. Set the token counts of prefill CUDA graphs with prefill_cudagraph_capture_token_sizes or max_prefill_cudagraph_capture_tokens, and the request counts of decode CUDA graphs with decode_cudagraph_capture_request_sizes or max_decode_cudagraph_capture_requests.
+2026-12-31T04:31:09.762106536Z (APIServer pid=1) INFO 12-31 04:31:09 [compilation.py:427] Enabled custom fusions: norm_quant, act_quant
+2026-12-31T04:31:09.898310268Z (APIServer pid=1) WARNING 12-31 04:31:09 [encoder_cache_manager.py:534] Raising encoder_cache_size from 2048 to 3025 tokens so one image item fits.
+2026-12-31T04:31:09.907190225Z (APIServer pid=1) INFO 12-31 04:31:09 [numa_utils.py:576] Automatic NUMA binding unavailable on this host; starting unbound. Enable debug logging for the skip reason.
+2026-12-31T04:31:09.982383332Z (APIServer pid=1) INFO 12-31 04:31:09 [base.py:355] Multi-modal warmup completed in 0.073s
+2026-12-31T04:31:14.534772573Z (EngineCore pid=85) INFO 12-31 04:31:14 [gdp.py:648] GDP decode: fused Triton kernel (VLLM_ML5_GDP_FUSED_DECODE=1).
+2026-12-31T04:31:14.534798285Z (EngineCore pid=85) INFO 12-31 04:31:14 [gdp.py:650] GDP decode prep: widened to fused Triton decode (VLLM_ML5_GDP_FUSED_DECODE_PREP=1).
+2026-12-31T04:31:14.534799709Z (EngineCore pid=85) INFO 12-31 04:31:14 [gdp.py:652] GDP prefill: b12x SM12x CuTe-DSL kernel (VLLM_ML5_GDP_B12X_PREFILL=1).
+2026-12-31T04:31:14.633873320Z (EngineCore pid=85) INFO 12-31 04:31:14 [registry.py:216] Registered new attention backend: MISTRAL_SPARSE_MQA -> 
+2026-12-31T04:31:14.952930159Z (EngineCore pid=85) INFO 12-31 04:31:14 [core.py:162] Initializing a V1 LLM engine (v0.36.0rc1.dev217+g124544149) with config: model='/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29', speculative_config=SpeculativeConfig(method='mtp', model='/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29', num_spec_tokens=3), tokenizer='/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29', skip_tokenizer_init=False, tokenizer_mode=mistral, revision=None, tokenizer_revision=None, trust_remote_code=False, dtype=torch.bfloat16, max_seq_len=1048576, download_dir=None, load_format=mistral, tensor_parallel_size=3, pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs, disable_custom_all_reduce=False, quantization=mistral_large5, quantization_config=None, enforce_eager=False, aux_output_config=AuxOutputConfig(enable_return_routed_experts=False, compact_layers=False, enable_return_hidden_states=False, max_bytes=None, object_key_prefix=None, object_store='mooncake', object_store_extra_config={}), kv_cache_dtype=fp8_ds_mla, device_config=cuda, structured_outputs_config=StructuredOutputsConfig(backend='auto', disable_any_whitespace=False, disable_additional_properties=False, reasoning_parser='mistral', reasoning_parser_plugin='', enable_in_reasoning=False), observability_config=ObservabilityConfig(show_hidden_metrics_for_version=None, otlp_traces_endpoint=None, collect_detailed_traces=None, per_request_spec_decode_metrics='none', kv_cache_metrics=False, kv_cache_metrics_sample=0.01, custom_histogram_buckets=None, cudagraph_metrics=False, enable_layerwise_nvtx_tracing=False, enable_mfu_metrics=False, enable_mm_processor_stats=False, enable_logging_iteration_details=False, jit_monitor_mode='warn', jit_monitor_verbose=False), seed=0, served_model_name=NemoChonkFlash, enable_prefix_caching=True, enable_chunked_prefill=True, pooler_config=None, compilation_config={'mode': <CompilationMode.NONE: 0>, 'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', 'backend': 'inductor', 'custom_ops': ['all'], 'ir_enable_torch_wrap': False, 'splitting_ops': [], 'compile_mm_encoder': False, 'cudagraph_mm_encoder': False, 'encoder_cudagraph_token_budgets': [], 'encoder_cudagraph_max_token_budget': 5120, 'encoder_cudagraph_max_vision_items_per_batch': 0, 'encoder_cudagraph_max_frames_per_batch': None, 'cudagraph_decoder_replay': True, 'decoder_replay_cudagraph_capture_sizes': [], 'decoder_replay_trim_threshold': 768, 'compile_sizes': [], 'compile_ranges_endpoints': [2048], 'inductor_compile_config': {'enable_auto_functionalized_v2': False, 'combo_kernels': True, 'benchmark_combo_kernel': True}, 'inductor_passes': {}, 'cudagraph_mode': <CUDAGraphMode.FULL_AND_PIECEWISE: (2, 1)>, 'use_breakable_cudagraph': True, 'cudagraph_num_of_warmups': 1, 'cudagraph_capture_sizes': [1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 14, 15, 16, 18, 20, 21, 24, 28, 30, 32, 33, 36, 40, 42, 48, 54, 56, 57, 60, 64, 66, 72, 80, 88, 96], 'prefill_cudagraph_capture_token_sizes': [1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80, 88, 96], 'max_prefill_cudagraph_capture_tokens': 96, 'decode_cudagraph_capture_request_sizes': [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 16, 18, 19, 20, 22, 24], 'max_decode_cudagraph_capture_requests': 24, 'max_decode_cudagraph_capture_tokens': None, 'cudagraph_copy_inputs': False, 'cudagraph_specialize_lora': True, 'use_inductor_graph_partition': False, 'pass_config': {'fuse_norm_quant': True, 'fuse_act_quant': True, 'fuse_attn_quant': False, 'fuse_allreduce_rms': False, 'enable_qk_norm_rope_fusion': False, 'fuse_rope_kvcache_cat_mla': False, 'fuse_act_padding': False, 'fuse_mla_dual_rms_norm': None, 'fuse_rope_kvcache': None, 'fuse_qk_norm_rope_kvcache': False}, 'max_cudagraph_capture_size': 96, 'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>, 'evaluate_guards': False, 'assume_32_bit_indexing': False}, 'local_cache_dir': None, 'fast_moe_cold_start': False, 'static_all_moe_layers': []}, kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['triton', 'native'], rotary_embedding=['vllm_c', 'native'], rotary_embedding_query_only=['vllm_c', 'native']), enable_flashinfer_autotune=False, enable_flashinfer_mm_encoder_autotune=False, enable_rocm_segmented_attn_autotune=False, enable_rocm_aiter_gemm_warmup=False, enable_cutedsl_warmup=True, enable_jit_warmup=True, deepep_v2_do_expand=False, deepep_v2_do_cpu_sync=False, monokernel=False, monokernel_tp_experts=False, amd_kernels=AmdKernelsConfig(enabled=True, serving_transient_gib=None, disabled_routes=[], indexer_max_ctx=0, ergo_replicated_vocab_table=False, prefill_warmup=True, ergo_attn_proj_dual_weights=False, ergo_ffn_packed_weights=False), moe_backend='b12x', step5_attention_backend='native', sparse_indexer_topk_backend='auto', flashinfer_sparse_mla_kernel='auto', linear_backend='auto', linear_backend_per_quant=None, rdna_hybrid_w4a16_prefill_dequant='disable', b12x_moe_uncompressed_scales=False)
+2026-12-31T04:31:14.952966111Z (EngineCore pid=85) INFO 12-31 04:31:14 [multiproc_executor.py:184] DP group leader: node_rank=0, node_rank_within_dp=0, master_addr=192.168.100.215, mq_connect_ip=192.168.100.215 (local), world_size=3, local_world_size=1
+2026-12-31T04:31:19.563743683Z (VllmWorker-0 pid=107) INFO 12-31 04:31:19 [gdp.py:648] GDP decode: fused Triton kernel (VLLM_ML5_GDP_FUSED_DECODE=1).
+2026-12-31T04:31:19.563766707Z (VllmWorker-0 pid=107) INFO 12-31 04:31:19 [gdp.py:650] GDP decode prep: widened to fused Triton decode (VLLM_ML5_GDP_FUSED_DECODE_PREP=1).
+2026-12-31T04:31:19.563768035Z (VllmWorker-0 pid=107) INFO 12-31 04:31:19 [gdp.py:652] GDP prefill: b12x SM12x CuTe-DSL kernel (VLLM_ML5_GDP_B12X_PREFILL=1).
+2026-12-31T04:31:19.654540203Z (VllmWorker-0 pid=107) INFO 12-31 04:31:19 [registry.py:216] Registered new attention backend: MISTRAL_SPARSE_MQA -> 
+2026-12-31T04:31:20.544730959Z (Worker pid=107) INFO 12-31 04:31:20 [parallel_state.py:2029] world_size=3 rank=0 local_rank=0 distributed_init_method=tcp://192.168.100.215:29500 backend=nccl
+2026-12-31T04:31:23.470701709Z (Worker pid=107) INFO 12-31 04:31:23 [pynccl.py:148] vLLM is using nccl==2.32.3
+2026-12-31T04:31:24.872139537Z (Worker pid=107) INFO 12-31 04:31:24 [b12x_roce_all_reduce.py:80] TP collectives wired to sparknet one-shot RoCE (ranks=[0, 1, 2], all_reduce_max=2097152 B, all_gather_max=4194304 B).
+2026-12-31T04:31:24.872176625Z (Worker pid=107) WARNING 12-31 04:31:24 [symm_mem.py:106] SymmMemCommunicator: Device capability 12.1 not supported, communicator is not available.
+2026-12-31T04:31:24.872178209Z (Worker pid=107) WARNING 12-31 04:31:24 [flashinfer_all_reduce.py:467] FlashInfer All Reduce is disabled because it is not supported for world_size=3.
+2026-12-31T04:31:24.919054992Z (Worker pid=107) WARNING 12-31 04:31:24 [custom_all_reduce.py:222] Custom allreduce is disabled due to an unsupported world size: 3. Supported world sizes: [2, 4, 6, 8, 16]. To silence this warning, specify disable_custom_all_reduce=True explicitly.
+2026-12-31T04:31:24.919074688Z (Worker pid=107) INFO 12-31 04:31:24 [cuda_communicator.py:460] Using ['PYNCCL'] all-reduce backends (in dispatch order) for group 'tp:0' out of potential backends: ['FLASHINFER_PCIE_IPC', 'FLASHINFER', 'NCCL_SYMM_MEM', 'QUICK_REDUCE', 'AITER_CUSTOM', 'CUSTOM', 'SYMM_MEM', 'PYNCCL'].
+2026-12-31T04:31:24.943653307Z (Worker pid=107) INFO 12-31 04:31:24 [cuda_communicator.py:58] Reusing shared PyNCCL communicator for ranks (0, 1, 2)
+2026-12-31T04:31:24.943673371Z (Worker pid=107) INFO 12-31 04:31:24 [cuda_communicator.py:460] Using ['PYNCCL'] all-reduce backends (in dispatch order) for group 'ep:0' out of potential backends: ['FLASHINFER_PCIE_IPC', 'FLASHINFER', 'NCCL_SYMM_MEM', 'QUICK_REDUCE', 'AITER_CUSTOM', 'CUSTOM', 'SYMM_MEM', 'PYNCCL'].
+2026-12-31T04:31:24.943678011Z (Worker pid=107) INFO 12-31 04:31:24 [parallel_state.py:2529] rank 0 in world size 3 is assigned as DP rank 0, PP rank 0, PCP rank 0, TP rank 0, ETP rank 0, EP rank 0, EPLB rank N/A
+2026-12-31T04:31:25.260654310Z (Worker pid=107) INFO 12-31 04:31:25 [cuda.py:240] NVIDIA Confidential Computing not detected via NVML
+2026-12-31T04:31:25.269732592Z (Worker_TP0 pid=107) INFO 12-31 04:31:25 [model_runner.py:441] Loading model from scratch...
+2026-12-31T04:31:28.070548053Z (Worker_TP0 pid=107) INFO 12-31 04:31:28 [sp_residual.py:448] SP residual (gemm_rs) off for MistralLarge5Model: tensor_parallel_size is not in {2, 4, 8, 16}, not an SM100-family CUDA device
+2026-12-31T04:31:28.234061552Z (Worker_TP0 pid=107) INFO 12-31 04:31:28 [base_loader.py:150] Initializing model took 2.964337 seconds
+2026-12-31T04:31:28.234084544Z (Worker_TP0 pid=107) INFO 12-31 04:31:28 [direct.py:116] Direct reload does not support draft_lm_head_quantization: weight updates reload layerwise.
+2026-12-31T04:32:15.456107438Z (Worker_TP0 pid=107) INFO 12-31 04:32:15 [default_loader.py:581] Loading weights took 47.19 seconds
+2026-12-31T04:32:15.499970174Z (Worker_TP0 pid=107) INFO 12-31 04:32:15 [base.py:396] Using MoEPrepareAndFinalizeNoDPEPModular
+2026-12-31T04:32:30.830080896Z (Worker_TP0 pid=107) INFO 12-31 04:32:30 [utils.py:486] Backends selected for MistralLarge5ForConditionalGeneration (/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29):
+2026-12-31T04:32:30.830117216Z (Worker_TP0 pid=107) INFO 12-31 04:32:30 [utils.py:486]   layer     | count | backend                                  | modules
+2026-12-31T04:32:30.830120656Z (Worker_TP0 pid=107) INFO 12-31 04:32:30 [utils.py:486]   attention |    40 | GDN_ATTN                                 | language_model.model.layers.[0-51 (40)].self_attn
+2026-12-31T04:32:30.830123440Z (Worker_TP0 pid=107) INFO 12-31 04:32:30 [utils.py:486]   attention |    12 | DEEPSEEK_V32_INDEXER                     | language_model.model.layers.[3-48 (12)].self_attn.indexer.k_cache
+2026-12-31T04:32:30.830129632Z (Worker_TP0 pid=107) INFO 12-31 04:32:30 [utils.py:486]   attention |    12 | MISTRAL_SPARSE_MQA [kv_cache=fp8_ds_mla] | language_model.model.layers.[3-48 (12)].self_attn.attn
+2026-12-31T04:32:30.830131680Z (Worker_TP0 pid=107) INFO 12-31 04:32:30 [utils.py:486]   attention |    30 | FLASH_ATTN                               | vision_encoder.transformer.layers.[0-29].attention.attn
+2026-12-31T04:32:30.830133760Z (Worker_TP0 pid=107) INFO 12-31 04:32:30 [utils.py:486]   linear    |   130 | unquantized [w=bfloat16]                 | language_model.model.embed_tokens, language_model.model.layers.[0-51 (40)].self_attn.{w_decay_beta,conv1d}, language_model.model.layers.[3-49 (36)].mlp.gate, language_model.model.layers.[3-48 (12)].self_attn.indexer.wk_weights_proj, language_model.lm_head
+2026-12-31T04:32:30.830137008Z (Worker_TP0 pid=107) INFO 12-31 04:32:30 [utils.py:486]   linear    |   391 | _BF12QuantMethodProxy                    | language_model.model.layers.[0-1, 50-51].mlp.{w1,w2}, language_model.model.layers.[0-51 (40)].self_attn.wqkv_gate, language_model.model.layers.[0-51].self_attn.o_proj, language_model.model.layers.[3-49 (36)].mlp.{routed_expert_down_proj,routed_expert_up_proj}, language_model.model.layers.[3-49 (36)].mlp.shared_experts.{w1,w2}, language_model.model.layers.[3-48 (12)].self_attn.qkv_proj, language_model.model.layers.[3-48 (12)].self_attn.indexer.wq_b, vision_encoder.transformer.layers.[0-29].attention.{qkv_proj,o_proj}, vision_encoder.transformer.layers.[0-29].feed_forward.{gate_up_proj,down_proj}, patch_merger.merging_layer, vision_language_adapter.{w_in,w_out}
+2026-12-31T04:32:30.830140240Z (Worker_TP0 pid=107) INFO 12-31 04:32:30 [utils.py:486]   moe       |    36 | B12xExperts [w=mxfp4, a=mxfp8]           | language_model.model.layers.[3-49 (36)].mlp.experts.routed_experts
+2026-12-31T04:32:30.962053119Z (Worker_TP0 pid=107) INFO 12-31 04:32:30 [base_loader.py:150] Initializing model took 0.123122 seconds
+2026-12-31T04:32:32.287119414Z (Worker_TP0 pid=107) INFO 12-31 04:32:32 [default_loader.py:581] Loading weights took 1.29 seconds
+2026-12-31T04:32:34.041360732Z (Worker_TP0 pid=107) WARNING 12-31 04:32:34 [marlin.py:41] Your GPU does not have native support for FP4 computation but FP4 quantization is being used. Weight-only FP4 compression will be used leveraging the Marlin kernel. This may degrade performance for compute-heavy workloads.
+2026-12-31T04:32:34.132774566Z (Worker_TP0 pid=107) INFO 12-31 04:32:34 [lm_head.py:340] Quantized a copy of the lm_head (87424 x 5632 per rank) to nvfp4 with Nvfp4WeightOnlyOnlineLinearMethod.
+2026-12-31T04:32:34.133623608Z (Worker_TP0 pid=107) INFO 12-31 04:32:34 [utils.py:486] Backends selected for MistralLarge5MTP (/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/5941d164b2d55751022d52304750b9878eafac29):
+2026-12-31T04:32:34.133645240Z (Worker_TP0 pid=107) INFO 12-31 04:32:34 [utils.py:486]   layer     | count | backend                                  | modules
+2026-12-31T04:32:34.133646616Z (Worker_TP0 pid=107) INFO 12-31 04:32:34 [utils.py:486]   attention |     1 | DEEPSEEK_V32_INDEXER                     | model.layers.[52].self_attn.indexer.k_cache
+2026-12-31T04:32:34.133647672Z (Worker_TP0 pid=107) INFO 12-31 04:32:34 [utils.py:486]   attention |     1 | MISTRAL_SPARSE_MQA [kv_cache=fp8_ds_mla] | model.layers.[52].self_attn.attn
+2026-12-31T04:32:34.133652536Z (Worker_TP0 pid=107) INFO 12-31 04:32:34 [utils.py:486]   linear    |     8 | _BF12QuantMethodProxy                    | model.eagle_linear, model.layers.[52].self_attn.{qkv_proj,o_proj}, model.layers.[52].self_attn.indexer.wq_b, model.layers.[52].mlp.{routed_expert_down_proj,routed_expert_up_proj}, model.layers.[52].mlp.shared_experts.{w1,w2}
+2026-12-31T04:32:34.133653992Z (Worker_TP0 pid=107) INFO 12-31 04:32:34 [utils.py:486]   linear    |     3 | unquantized [w=bfloat16]                 | model.layers.[52].self_attn.indexer.wk_weights_proj, model.layers.[52].mlp.gate, model.embed_tokens
+2026-12-31T04:32:34.133655096Z (Worker_TP0 pid=107) INFO 12-31 04:32:34 [utils.py:486]   linear    |     1 | MarlinNvFp4LinearKernel                  | lm_head
+2026-12-31T04:32:34.133656216Z (Worker_TP0 pid=107) INFO 12-31 04:32:34 [utils.py:486]   moe       |     1 | B12xExperts [w=mxfp4, a=mxfp8]           | model.layers.[52].mlp.experts.routed_experts
+2026-12-31T04:32:34.191876881Z (Worker_TP0 pid=107) INFO 12-31 04:32:34 [model_runner.py:481] Model loading took 83.28 GiB memory and 68.922595 seconds
+2026-12-31T04:32:34.213577856Z (Worker_TP0 pid=107) INFO 12-31 04:32:34 [topk_topp_sampler.py:132] Using FlashInfer for top-p & top-k sampling.
+2026-12-31T04:32:34.213600688Z (Worker_TP0 pid=107) WARNING 12-31 04:32:34 [torch_utils.py:290] OMP_NUM_THREADS=4 is set; leaving Torch threads at 4 for serving. Multi-threaded torch CPU ops during serving can degrade performance through spin-wait contention and cgroup CPU-quota throttling.
+2026-12-31T04:32:34.214851764Z (Worker_TP0 pid=107) INFO 12-31 04:32:34 [interface.py:1231] Setting attention block size to 704 tokens to ensure that attention page size is >= mamba page size.
+2026-12-31T04:32:34.229068909Z (EngineCore pid=85) WARNING 12-31 04:32:34 [torch_utils.py:290] OMP_NUM_THREADS=4 is set; leaving Torch threads at 4 for serving. Multi-threaded torch CPU ops during serving can degrade performance through spin-wait contention and cgroup CPU-quota throttling.
+2026-12-31T04:32:34.239172107Z (EngineCore pid=85) INFO 12-31 04:32:34 [utils.py:496] Using BLHNC KV cache layout.
+2026-12-31T04:32:34.315218951Z (Worker_TP0 pid=107) INFO 12-31 04:32:34 [config.py:625] Inferred from consolidated*.safetensors files torch.float32 dtype.
+2026-12-31T04:32:35.332678050Z (Worker_TP0 pid=107) WARNING 12-31 04:32:35 [encoder_cache_manager.py:534] Raising encoder_cache_size from 2048 to 3025 tokens so one image item fits.
+2026-12-31T04:32:35.388485316Z (Worker_TP0 pid=107) INFO 12-31 04:32:35 [encoder_runner.py:133] Encoder cache will be initialized with a budget of 3025 tokens, and profiled with 1 image items.
+2026-12-31T04:32:36.082785028Z (Worker_TP0 pid=107) INFO 12-31 04:32:36 [encoder_runner.py:176] Encoder cache can hold 3025 tokens of image embeddings across requests (0.03 GiB, taken from the KV cache).
+2026-12-31T04:32:40.371014648Z (Worker_TP0 pid=107) INFO 12-31 04:32:40 [logits_processor.py:235] Packed lm_head (87424 x 5632) to bit-exact BF12+CSR (outliers=101242, cert2=True, freed_bf16=True).
+2026-12-31T04:32:40.436396837Z (Worker_TP0 pid=107) INFO 12-31 04:32:40 [gpu_worker.py:804] Initial free memory 112.31 GiB, reserved 12.0 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and skipped memory profiling. This does not respect the gpu_memory_utilization config. Only use kv_cache_memory_bytes config when you want manual control of KV cache memory size. If OOM'ed, check the difference of initial free memory between the current run and the previous run where kv_cache_memory_bytes is suggested and update it correspondingly.
+2026-12-31T04:32:40.465957419Z (EngineCore pid=85) INFO 12-31 04:32:40 [kv_cache_utils.py:1200] GPU KV cache size: 1,477,287 tokens, Maximum concurrency for 1,048,576 tokens per request: 1.41x
+2026-12-31T04:32:40.465977979Z (EngineCore pid=85) INFO 12-31 04:32:40 [kv_cache_utils.py:907] kv cache group sizes (704, 704, 704, 704, 704)
+2026-12-31T04:32:40.465979323Z (EngineCore pid=85) INFO 12-31 04:32:40 [kv_cache_utils.py:908] kv lcm block sizes 704
+2026-12-31T04:32:40.486323718Z (Worker_TP0 pid=107) INFO 12-31 04:32:40 [indexer.py:1099] DSA indexer decode path: use_flattening=True supports_varlen=False (next_n=4, use_fp4_cache=False)
+2026-12-31T04:32:40.912952301Z (Worker_TP0 pid=107) INFO 12-31 04:32:40 [kernel_warmup.py:376] JIT kernel warmup starting.
+2026-12-31T04:32:40.949008982Z (Worker_TP0 pid=107) INFO 12-31 04:32:40 [kernel_warmup.py:387] JIT kernel warmup finished in 0.04s.
+2026-12-31T04:32:40.974787361Z (Worker_TP0 pid=107) INFO 12-31 04:32:40 [kernel_warmup.py:170] Warming up ll_bf16 router GEMM kernels for shapes: ((5632, 512),).
+2026-12-31T04:32:41.764286069Z (Worker_TP0 pid=107) INFO 12-31 04:32:41 [b12x_warmup.py:85] Warmed up 2 b12x MoE kernel signature(s).
+2026-12-31T04:32:41.766186491Z (Worker_TP0 pid=107) INFO 12-31 04:32:41 [kernel_warmup.py:368] Warmed up MistralLarge5 sparse-MQA Triton split kernels.
+2026-12-31T04:32:41.766216939Z (Worker_TP0 pid=107) INFO 12-31 04:32:41 [kernel_warmup.py:491] Skipping FlashInfer autotune because it is disabled.
+2026-12-31T04:32:41.810547708Z (Worker_TP0 pid=107) INFO 12-31 04:32:41 [gdp.py:1013] GDP prefill emits align-mode checkpoints on a 64-token grid
+2026-12-31T04:32:42.372809692Z (Worker_TP0 pid=107) INFO 12-31 04:32:42 [deep_gemm.py:274] deep_gemm not found in site-packages, trying vendored vllm.third_party.deep_gemm
+2026-12-31T04:32:42.384409614Z (Worker_TP0 pid=107) INFO 12-31 04:32:42 [deep_gemm.py:301] DeepGEMM PDL enabled on vllm.third_party.deep_gemm.
+2026-12-31T04:32:44.403951398Z (Worker_TP0 pid=107) INFO 12-31 04:32:44 [indexer_topk.py:542] Sparse indexer decode top-k backend: persistent
+2026-12-31T04:32:48.080419033Z (Worker_TP0 pid=107) INFO 12-31 04:32:48 [breakable_cudagraph.py:302] Breakable CUDA graph enabled
+2026-12-31T04:32:53.164890245Z (Worker_TP0 pid=107) INFO 12-31 04:32:53 [speculator.py:119] Capturing autoregressive speculator...
+2026-12-31T04:32:54.200801989Z (Worker_TP0 pid=107) INFO 12-31 04:32:54 [model_runner.py:1317] Graph capturing finished in 6 secs, took 0.83 GiB
+2026-12-31T04:32:54.226635360Z (Worker_TP0 pid=107) INFO 12-31 04:32:54 [startup_timing.py:227] Worker startup took 99.3s: load model 67.4s, JIT warmup 0.0s, CUDA graphs 6.2s. Kernel work (summed): Triton cache load 0.4s (92x), FlashInfer JIT not recorded.
+2026-12-31T04:32:54.227308722Z (Worker_TP0 pid=107) INFO 12-31 04:32:54 [jit_monitor.py:87] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+2026-12-31T04:32:54.606299422Z (EngineCore pid=85) INFO 12-31 04:32:54 [core.py:440] init engine (profile, create kv cache, warmup model) took 20.38 s
+2026-12-31T04:32:54.949224242Z (EngineCore pid=85) INFO 12-31 04:32:54 [config.py:625] Inferred from consolidated*.safetensors files torch.float32 dtype.
+2026-12-31T04:32:55.997091509Z (EngineCore pid=85) WARNING 12-31 04:32:55 [encoder_cache_manager.py:534] Raising encoder_cache_size from 2048 to 3025 tokens so one image item fits.
+2026-12-31T04:32:56.278094069Z (EngineCore pid=85) INFO 12-31 04:32:56 [vllm.py:986] Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1. Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to opt out.
+2026-12-31T04:32:40.948972902Z JIT kernel warmup (9 compile keys):   0%|          | 0/5 [00:00<?, ?kernel/s]JIT kernel warmup (9 compile keys): 100%|██████████| 5/5 [00:00<00:00, 429.35kernel/s, LayerNormFwdKernel (5 keys)]
+2026-12-31T04:32:42.153179246Z sequence.gdp_prefill: GdpPrefillQuery (max_tokens=16384, max_seqs=64, heads=14, num_householder=3, null_state_index=0, a_dtype=bfloat16, b_dtype=bfloat16, a_log_dtype=float32, ...) was not prepared before its first use; preparing its default configuration. Repeated matching declarations are logged at DEBUG.
+2026-12-31T04:32:50.957230171Z Capturing CUDA graphs (PIECEWISE):   0%|          | 0/20 [00:00<?, ?it/s]Capturing CUDA graphs (PIECEWISE):   5%|▌         | 1/20 [00:00<00:02,  6.35it/s]Capturing CUDA graphs (PIECEWISE):  10%|█         | 2/20 [00:00<00:02,  6.94it/s]Capturing CUDA graphs (PIECEWISE):  15%|█▌        | 3/20 [00:00<00:02,  7.56it/s]Capturing CUDA graphs (PIECEWISE):  20%|██        | 4/20 [00:00<00:01,  8.03it/s]Capturing CUDA graphs (PIECEWISE):  25%|██▌       | 5/20 [00:01<00:05,  2.81it/s]Capturing CUDA graphs (PIECEWISE):  30%|███       | 6/20 [00:01<00:03,  3.60it/s]Capturing CUDA graphs (PIECEWISE):  35%|███▌      | 7/20 [00:01<00:02,  4.51it/s]Capturing CUDA graphs (PIECEWISE):  40%|████      | 8/20 [00:01<00:02,  5.29it/s]Capturing CUDA graphs (PIECEWISE):  45%|████▌     | 9/20 [00:01<00:01,  6.03it/s]Capturing CUDA graphs (PIECEWISE):  50%|█████     | 10/20 [00:01<00:01,  6.79it/s]Capturing CUDA graphs (PIECEWISE):  55%|█████▌    | 11/20 [00:01<00:01,  7.49it/s]Capturing CUDA graphs (PIECEWISE):  60%|██████    | 12/20 [00:02<00:00,  8.07it/s]Capturing CUDA graphs (PIECEWISE):  65%|██████▌   | 13/20 [00:02<00:00,  8.43it/s]Capturing CUDA graphs (PIECEWISE):  70%|███████   | 14/20 [00:02<00:00,  8.78it/s]Capturing CUDA graphs (PIECEWISE):  75%|███████▌  | 15/20 [00:02<00:00,  9.04it/s]Capturing CUDA graphs (PIECEWISE):  80%|████████  | 16/20 [00:02<00:00,  9.27it/s]Capturing CUDA graphs (PIECEWISE):  90%|█████████ | 18/20 [00:02<00:00,  9.57it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 20/20 [00:02<00:00,  9.83it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 20/20 [00:02<00:00,  6.95it/s]
+2026-12-31T04:32:53.164921253Z Capturing CUDA graphs (FULL):   0%|          | 0/20 [00:00<?, ?it/s]Capturing CUDA graphs (FULL):   5%|▌         | 1/20 [00:00<00:02,  7.35it/s]Capturing CUDA graphs (FULL):  10%|█         | 2/20 [00:00<00:02,  7.50it/s]Capturing CUDA graphs (FULL):  15%|█▌        | 3/20 [00:00<00:02,  7.74it/s]Capturing CUDA graphs (FULL):  20%|██        | 4/20 [00:00<00:02,  7.91it/s]Capturing CUDA graphs (FULL):  25%|██▌       | 5/20 [00:00<00:01,  8.02it/s]Capturing CUDA graphs (FULL):  30%|███       | 6/20 [00:00<00:01,  8.17it/s]Capturing CUDA graphs (FULL):  35%|███▌      | 7/20 [00:00<00:01,  8.26it/s]Capturing CUDA graphs (FULL):  40%|████      | 8/20 [00:00<00:01,  8.38it/s]Capturing CUDA graphs (FULL):  45%|████▌     | 9/20 [00:01<00:01,  8.52it/s]Capturing CUDA graphs (FULL):  50%|█████     | 10/20 [00:01<00:01,  8.71it/s]Capturing CUDA graphs (FULL):  55%|█████▌    | 11/20 [00:01<00:01,  8.93it/s]Capturing CUDA graphs (FULL):  60%|██████    | 12/20 [00:01<00:00,  9.07it/s]Capturing CUDA graphs (FULL):  65%|██████▌   | 13/20 [00:01<00:00,  9.20it/s]Capturing CUDA graphs (FULL):  70%|███████   | 14/20 [00:01<00:00,  9.29it/s]Capturing CUDA graphs (FULL):  80%|████████  | 16/20 [00:01<00:00,  9.58it/s]Capturing CUDA graphs (FULL):  90%|█████████ | 18/20 [00:02<00:00,  9.94it/s]Capturing CUDA graphs (FULL): 100%|██████████| 20/20 [00:02<00:00, 10.25it/s]Capturing CUDA graphs (FULL): 100%|██████████| 20/20 [00:02<00:00,  9.06it/s]
+2026-12-31T04:32:53.296332163Z Capturing prefill CUDA graphs (PIECEWISE):   0%|          | 0/20 [00:00<?, ?it/s]Capturing prefill CUDA graphs (PIECEWISE):  70%|███████   | 14/20 [00:00<00:00, 138.21it/s]Capturing prefill CUDA graphs (PIECEWISE): 100%|██████████| 20/20 [00:00<00:00, 152.58it/s]
+2026-12-31T04:32:53.596520890Z Capturing prefill CUDA graphs (FULL):   0%|          | 0/20 [00:00<?, ?it/s]Capturing prefill CUDA graphs (FULL):  20%|██        | 4/20 [00:00<00:00, 37.11it/s]Capturing prefill CUDA graphs (FULL):  55%|█████▌    | 11/20 [00:00<00:00, 54.60it/s]Capturing prefill CUDA graphs (FULL): 100%|██████████| 20/20 [00:00<00:00, 66.70it/s]
+2026-12-31T04:32:53.864767989Z Capturing decode CUDA graphs (FULL):   0%|          | 0/26 [00:00<?, ?it/s]Capturing decode CUDA graphs (FULL):  31%|███       | 8/26 [00:00<00:00, 73.70it/s]Capturing decode CUDA graphs (FULL):  69%|██████▉   | 18/26 [00:00<00:00, 87.37it/s]Capturing decode CUDA graphs (FULL): 100%|██████████| 26/26 [00:00<00:00, 97.14it/s]
+2026-12-31T04:32:56.278135221Z (EngineCore pid=85) INFO 12-31 04:32:56 [kernel.py:740] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['triton', 'native'], rotary_embedding=['vllm_c', 'native'], rotary_embedding_query_only=['vllm_c', 'native'])
+2026-12-31T04:32:56.278138581Z (EngineCore pid=85) WARNING 12-31 04:32:56 [vllm.py:2733] max_num_scheduled_tokens is set to 2048 based on the speculative decoding settings. This may lead to suboptimal performance. Consider increasing max_num_batched_tokens to accommodate the additional draft token slots, or decrease num_speculative_tokens.
+2026-12-31T04:32:56.278141029Z (EngineCore pid=85) INFO 12-31 04:32:56 [compilation.py:427] Enabled custom fusions: norm_quant, act_quant
+2026-12-31T04:32:56.289101221Z (APIServer pid=1) INFO 12-31 04:32:56 [entry.py:135] Supported tasks: ['generate']
+2026-12-31T04:32:56.360570404Z (APIServer pid=1) INFO 12-31 04:32:56 [factories.py:109] Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them.
+2026-12-31T04:32:56.444083383Z (APIServer pid=1) INFO 12-31 04:32:56 [parser_manager.py:36] "auto" tool choice has been enabled.
+2026-12-31T04:32:56.584414254Z (APIServer pid=1) WARNING 12-31 04:32:56 [model.py:2202] Default vLLM sampling parameters have been overridden by the model's `generation_config.json`: `{'temperature': 1.0, 'top_p': 1.0, 'min_p': 0.005}`. If this is not intended, please relaunch vLLM instance with `--generation-config vllm`.
+2026-12-31T04:32:57.149845864Z (APIServer pid=1) WARNING 12-31 04:32:57 [serving.py:338] The chat template requires system-first ordering, so inline system messages in /v1/messages requests (e.g. Claude Code's per-turn reminders) are merged into the leading system prompt. Each new one changes the prompt prefix, so the rest of the conversation misses the prefix cache.
+2026-12-31T04:32:57.277775772Z (APIServer pid=1) INFO 12-31 04:32:57 [entry.py:139] Starting vLLM server on http://0.0.0.0:8000
+2026-12-31T04:32:57.277807356Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:210] Available routes are:
+2026-12-31T04:32:57.277809964Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /openapi.json, Methods: HEAD, GET
+2026-12-31T04:32:57.277812012Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /docs, Methods: HEAD, GET
+2026-12-31T04:32:57.277813900Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /docs/oauth2-redirect, Methods: HEAD, GET
+2026-12-31T04:32:57.277815708Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /redoc, Methods: HEAD, GET
+2026-12-31T04:32:57.277817388Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /load, Methods: GET
+2026-12-31T04:32:57.277819148Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /version, Methods: GET
+2026-12-31T04:32:57.277820748Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /kv_event_sources, Methods: GET
+2026-12-31T04:32:57.277822460Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /health, Methods: GET
+2026-12-31T04:32:57.277824220Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /health_generate, Methods: GET
+2026-12-31T04:32:57.277825916Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /metrics, Methods: GET
+2026-12-31T04:32:57.277827532Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /tokenize, Methods: POST
+2026-12-31T04:32:57.277829100Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /detokenize, Methods: POST
+2026-12-31T04:32:57.277830764Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/models, Methods: GET
+2026-12-31T04:32:57.277832620Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/systemone, Methods: POST
+2026-12-31T04:32:57.277834380Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/decisions, Methods: POST
+2026-12-31T04:32:57.277835996Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /ping, Methods: GET
+2026-12-31T04:32:57.277837564Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /ping, Methods: POST
+2026-12-31T04:32:57.277839244Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /invocations, Methods: POST
+2026-12-31T04:32:57.277840924Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/chat/completions, Methods: POST
+2026-12-31T04:32:57.277842604Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/chat/completions/batch, Methods: POST
+2026-12-31T04:32:57.277867836Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/responses, Methods: POST
+2026-12-31T04:32:57.277869980Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/responses/{response_id}, Methods: GET
+2026-12-31T04:32:57.277871628Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/responses/{response_id}/cancel, Methods: POST
+2026-12-31T04:32:57.277873228Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/completions, Methods: POST
+2026-12-31T04:32:57.277874716Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/messages, Methods: POST
+2026-12-31T04:32:57.277876204Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/messages/count_tokens, Methods: POST
+2026-12-31T04:32:57.277877708Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /generative_scoring, Methods: POST
+2026-12-31T04:32:57.277879148Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /scale_elastic_ep, Methods: POST
+2026-12-31T04:32:57.277880572Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /is_scaling_elastic_ep, Methods: POST
+2026-12-31T04:32:57.277882060Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /inference/v1/render_fingerprint, Methods: GET (disabled)
+2026-12-31T04:32:57.277898028Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/chat/completions/render, Methods: POST (disabled)
+2026-12-31T04:32:57.277914220Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/messages/render, Methods: POST (disabled)
+2026-12-31T04:32:57.277916588Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/completions/render, Methods: POST (disabled)
+2026-12-31T04:32:57.277918524Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/responses/render, Methods: POST (disabled)
+2026-12-31T04:32:57.277920300Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/chat/completions/derender, Methods: POST (disabled)
+2026-12-31T04:32:57.277922012Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /v1/completions/derender, Methods: POST (disabled)
+2026-12-31T04:32:57.277923676Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /inference/v1/generate, Methods: POST (disabled)
+2026-12-31T04:32:57.277925308Z (APIServer pid=1) INFO 12-31 04:32:57 [launcher.py:220] Route: /inference/v1/abort_requests, Methods: POST (disabled)
+2026-12-31T04:32:58.427211909Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:32:59.227705289Z INFO:     192.168.100.219:53048 - "GET /health HTTP/1.1" 200 OK
+2026-12-31T04:32:59.245277996Z INFO:     192.168.100.219:53049 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:32:59.283870476Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:32:59.743746131Z INFO:     192.168.100.219:53050 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:33:00.474222140Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:00.497140783Z INFO:     192.168.100.219:53053 - "GET /health HTTP/1.1" 200 OK
+2026-12-31T04:33:00.510645510Z INFO:     192.168.100.219:53054 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:01.083211717Z INFO:     192.168.100.219:53055 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:33:01.704967618Z INFO:     192.168.100.219:53060 - "GET /health HTTP/1.1" 200 OK
+2026-12-31T04:33:02.285205271Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:02.365989457Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:03.697742589Z INFO:     192.168.100.219:53072 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:04.467542088Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:05.285645167Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:05.429787426Z INFO:     192.168.100.219:53078 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:05.471331146Z INFO:     192.168.100.219:53079 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:33:06.401977705Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:07.573924532Z (APIServer pid=1) INFO 12-31 04:33:07 [loggers.py:346] Engine 000: Avg prompt throughput: 31.6 tokens/s, Avg generation throughput: 9.5 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 2 reqs, GPU KV cache usage: 0.8%, Prefix cache hit rate: 0.0%
+2026-12-31T04:33:07.574295189Z (APIServer pid=1) INFO 12-31 04:33:07 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 3.09, Accepted throughput: 6.29 tokens/s, Drafted throughput: 9.03 tokens/s, Accepted: 71 tokens, Drafted: 102 tokens, Verified: 102 tokens, Per-position acceptance rate: 0.824, 0.676, 0.588, Avg Draft acceptance rate: 69.6%
+2026-12-31T04:33:08.285266085Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:08.446768122Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:10.375159625Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:11.285403741Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:12.420596045Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:14.285044659Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:14.379584661Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:16.442979885Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:17.283749446Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:17.575861094Z (APIServer pid=1) INFO 12-31 04:33:17 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 26.3 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.8%, Prefix cache hit rate: 0.0%
+2026-12-31T04:33:17.576137399Z (APIServer pid=1) INFO 12-31 04:33:17 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 1.98, Accepted throughput: 13.00 tokens/s, Drafted throughput: 39.89 tokens/s, Accepted: 130 tokens, Drafted: 399 tokens, Verified: 399 tokens, Per-position acceptance rate: 0.564, 0.256, 0.158, Avg Draft acceptance rate: 32.6%
+2026-12-31T04:33:18.507219991Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:20.283830301Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:20.394438638Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:22.477787952Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:23.086107990Z INFO:     192.168.100.219:53115 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:33:23.090926276Z (Worker_TP0 pid=107) WARNING 12-31 04:33:23 [jit_monitor.py:143] Triton kernel JIT compilation during inference: BuildPrefillChunkMetadataKernel.kernel. This causes a latency spike; consider extending warmup to cover this shape/config.
+2026-12-31T04:33:23.285515065Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:24.448907675Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:26.287772087Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:26.475289671Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:27.356376774Z (Worker_TP0 pid=107) WARNING 12-31 04:33:27 [jit_monitor.py:143] Triton kernel JIT compilation during inference: store_cache_checkpoints_kernel. This causes a latency spike; consider extending warmup to cover this shape/config.
+2026-12-31T04:33:27.575867459Z (APIServer pid=1) INFO 12-31 04:33:27 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 17.4 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 1 reqs, GPU KV cache usage: 1.6%, Prefix cache hit rate: 0.0%
+2026-12-31T04:33:27.576069524Z (APIServer pid=1) INFO 12-31 04:33:27 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.45, Accepted throughput: 10.30 tokens/s, Drafted throughput: 21.30 tokens/s, Accepted: 103 tokens, Drafted: 213 tokens, Verified: 213 tokens, Per-position acceptance rate: 0.662, 0.465, 0.324, Avg Draft acceptance rate: 48.4%
+2026-12-31T04:33:28.412875569Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:29.285423607Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:30.454945851Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:32.286781346Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:32.484219759Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:34.410810410Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:35.284037889Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:36.032376510Z INFO:     192.168.100.219:53144 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:33:36.402665537Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:37.576717523Z (APIServer pid=1) INFO 12-31 04:33:37 [loggers.py:346] Engine 000: Avg prompt throughput: 715.5 tokens/s, Avg generation throughput: 29.9 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 1 reqs, GPU KV cache usage: 1.0%, Prefix cache hit rate: 0.0%
+2026-12-31T04:33:37.577045155Z (APIServer pid=1) INFO 12-31 04:33:37 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.64, Accepted throughput: 18.50 tokens/s, Drafted throughput: 33.90 tokens/s, Accepted: 185 tokens, Drafted: 339 tokens, Verified: 339 tokens, Per-position acceptance rate: 0.761, 0.531, 0.345, Avg Draft acceptance rate: 54.6%
+2026-12-31T04:33:38.286987585Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:38.483662780Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:40.359832276Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:41.284877954Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:42.456627484Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:44.284904121Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:44.396675710Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:46.422086263Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:47.283685373Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:47.576866080Z (APIServer pid=1) INFO 12-31 04:33:47 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 33.3 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 1.0%, Prefix cache hit rate: 0.0%
+2026-12-31T04:33:47.577186033Z (APIServer pid=1) INFO 12-31 04:33:47 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.50, Accepted throughput: 20.00 tokens/s, Drafted throughput: 39.90 tokens/s, Accepted: 200 tokens, Drafted: 399 tokens, Verified: 399 tokens, Per-position acceptance rate: 0.737, 0.444, 0.323, Avg Draft acceptance rate: 50.1%
+2026-12-31T04:33:48.484036906Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:50.286055339Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:50.401678090Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:51.937641670Z INFO:     192.168.100.219:53175 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:33:51.939203115Z INFO:     192.168.100.219:53174 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:33:51.941154816Z INFO:     192.168.100.219:53173 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:33:51.941887299Z INFO:     192.168.100.219:53176 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:33:52.387499360Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:53.181632754Z (Worker_TP0 pid=107) WARNING 12-31 04:33:53 [jit_monitor.py:143] Triton kernel JIT compilation during inference: fused_recurrent_gdp_decode_kernel. This causes a latency spike; consider extending warmup to cover this shape/config.
+2026-12-31T04:33:53.187096098Z (Worker_TP0 pid=107) WARNING 12-31 04:33:53 [jit_monitor.py:143] Triton kernel JIT compilation during inference: _causal_conv1d_fwd_kernel. This causes a latency spike; consider extending warmup to cover this shape/config.
+2026-12-31T04:33:53.286479347Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:54.450171398Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:56.285306327Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:33:56.482981493Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:57.578558754Z (APIServer pid=1) INFO 12-31 04:33:57 [loggers.py:346] Engine 000: Avg prompt throughput: 539.1 tokens/s, Avg generation throughput: 21.1 tokens/s, Running: 4 reqs, Waiting: 0 reqs, Finished: 1 reqs, GPU KV cache usage: 3.4%, Prefix cache hit rate: 0.0%
+2026-12-31T04:33:57.578831218Z (APIServer pid=1) INFO 12-31 04:33:57 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.39, Accepted throughput: 12.10 tokens/s, Drafted throughput: 23.40 tokens/s, Accepted: 121 tokens, Drafted: 234 tokens, Verified: 234 tokens, Per-position acceptance rate: 0.667, 0.506, 0.317, Avg Draft acceptance rate: 51.7%
+2026-12-31T04:33:58.415934609Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:33:59.285072733Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:00.453380237Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:02.284991988Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:02.405241793Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:04.453394588Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:05.285494012Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:06.394582785Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:07.579411089Z (APIServer pid=1) INFO 12-31 04:34:07 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 89.1 tokens/s, Running: 4 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 4.3%, Prefix cache hit rate: 0.0%
+2026-12-31T04:34:07.579461409Z (APIServer pid=1) INFO 12-31 04:34:07 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.12, Accepted throughput: 47.10 tokens/s, Drafted throughput: 83.99 tokens/s, Accepted: 471 tokens, Drafted: 840 tokens, Verified: 840 tokens, Per-position acceptance rate: 0.693, 0.429, nan, Avg Draft acceptance rate: 56.1%
+2026-12-31T04:34:08.285627332Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:08.435092278Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:10.404061611Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:11.284771640Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:12.439728274Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:14.284471007Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:14.339780783Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:16.422915056Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:17.285262424Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:17.581101315Z (APIServer pid=1) INFO 12-31 04:34:17 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 84.8 tokens/s, Running: 4 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 4.3%, Prefix cache hit rate: 0.0%
+2026-12-31T04:34:17.581127187Z (APIServer pid=1) INFO 12-31 04:34:17 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.08, Accepted throughput: 43.99 tokens/s, Drafted throughput: 81.59 tokens/s, Accepted: 440 tokens, Drafted: 816 tokens, Verified: 816 tokens, Per-position acceptance rate: 0.667, 0.412, nan, Avg Draft acceptance rate: 53.9%
+2026-12-31T04:34:18.471788797Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:20.285397999Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:20.354796537Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:22.495725778Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:23.287616493Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:24.426734616Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:26.285793933Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:26.486200035Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:27.583177188Z (APIServer pid=1) INFO 12-31 04:34:27 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 23.4 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 4 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 0.0%
+2026-12-31T04:34:27.583200420Z (APIServer pid=1) INFO 12-31 04:34:27 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.31, Accepted throughput: 13.60 tokens/s, Drafted throughput: 21.60 tokens/s, Accepted: 136 tokens, Drafted: 216 tokens, Verified: 216 tokens, Per-position acceptance rate: 0.721, 0.558, 0.375, Avg Draft acceptance rate: 63.0%
+2026-12-31T04:34:28.358540430Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:29.286379492Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:30.469268718Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:32.287877055Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:32.433681719Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:34.399243825Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:35.290866397Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:36.424213254Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:37.585829923Z (APIServer pid=1) INFO 12-31 04:34:37 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 0.0%
+2026-12-31T04:34:38.286221028Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:38.463055093Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:40.411832079Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:41.289936661Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:42.448027191Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:44.286439697Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:44.362767327Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:46.448652856Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:47.287328747Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:48.423305980Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:50.288737110Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:50.359028514Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:52.392026417Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:53.286444405Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:54.366457094Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:56.283267571Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:34:56.343851475Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:58.369505773Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:34:59.286751797Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:00.396747884Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:02.285347112Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:02.362863241Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:04.424277433Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:04.626741445Z INFO:     192.168.100.219:53344 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:05.287088339Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:06.354267117Z INFO:     192.168.100.219:53348 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:06.392198347Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:06.396988089Z INFO:     192.168.100.219:53349 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:35:07.587447066Z (APIServer pid=1) INFO 12-31 04:35:07 [loggers.py:346] Engine 000: Avg prompt throughput: 31.3 tokens/s, Avg generation throughput: 3.9 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.8%, Prefix cache hit rate: 0.0%
+2026-12-31T04:35:07.587496570Z (APIServer pid=1) INFO 12-31 04:35:07 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 3.80, Accepted throughput: 2.80 tokens/s, Drafted throughput: 3.00 tokens/s, Accepted: 28 tokens, Drafted: 30 tokens, Verified: 30 tokens, Per-position acceptance rate: 1.000, 0.900, 0.900, Avg Draft acceptance rate: 93.3%
+2026-12-31T04:35:08.285677606Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:08.438477633Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:10.380547032Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:11.285607804Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:12.381287002Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:14.287408409Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:14.392676666Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:16.384420466Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:17.285996172Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:17.588310714Z (APIServer pid=1) INFO 12-31 04:35:17 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 27.9 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.8%, Prefix cache hit rate: 0.0%
+2026-12-31T04:35:17.588558154Z (APIServer pid=1) INFO 12-31 04:35:17 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.08, Accepted throughput: 14.50 tokens/s, Drafted throughput: 40.20 tokens/s, Accepted: 145 tokens, Drafted: 402 tokens, Verified: 402 tokens, Per-position acceptance rate: 0.590, 0.299, 0.194, Avg Draft acceptance rate: 36.1%
+2026-12-31T04:35:18.360203995Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:20.286797653Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:20.368903892Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:22.415490474Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:23.284690838Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:23.911980291Z INFO:     192.168.100.219:53387 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:35:24.469542631Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:26.285639776Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:26.504056506Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:27.588746264Z (APIServer pid=1) INFO 12-31 04:35:27 [loggers.py:346] Engine 000: Avg prompt throughput: 13.1 tokens/s, Avg generation throughput: 30.8 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 1 reqs, GPU KV cache usage: 1.2%, Prefix cache hit rate: 32.2%
+2026-12-31T04:35:27.588958264Z (APIServer pid=1) INFO 12-31 04:35:27 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.42, Accepted throughput: 18.00 tokens/s, Drafted throughput: 38.10 tokens/s, Accepted: 180 tokens, Drafted: 381 tokens, Verified: 381 tokens, Per-position acceptance rate: 0.677, 0.441, 0.299, Avg Draft acceptance rate: 47.2%
+2026-12-31T04:35:28.455527821Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:29.285322214Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:30.481470055Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:32.287987877Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:32.428616269Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:32.584319665Z INFO:     192.168.100.219:53406 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:35:34.474084625Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:35.283973376Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:36.432527527Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:37.588910421Z (APIServer pid=1) INFO 12-31 04:35:37 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 14.2 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 1 reqs, GPU KV cache usage: 1.6%, Prefix cache hit rate: 14.3%
+2026-12-31T04:35:37.588938085Z (APIServer pid=1) INFO 12-31 04:35:37 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.30, Accepted throughput: 8.20 tokens/s, Drafted throughput: 18.90 tokens/s, Accepted: 82 tokens, Drafted: 189 tokens, Verified: 189 tokens, Per-position acceptance rate: 0.698, 0.381, 0.222, Avg Draft acceptance rate: 43.4%
+2026-12-31T04:35:38.287091184Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:38.489063227Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:40.410950935Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:41.289563279Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:42.457939311Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:44.285346490Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:44.400024678Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:46.485856831Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:47.287674103Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:47.589123091Z (APIServer pid=1) INFO 12-31 04:35:47 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 2.4%, Prefix cache hit rate: 14.3%
+2026-12-31T04:35:48.411922536Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:50.286644155Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:50.451313242Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:52.359109485Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:53.288248151Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:54.427883204Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:56.285865367Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:35:56.476555521Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:57.588987215Z (APIServer pid=1) INFO 12-31 04:35:57 [loggers.py:346] Engine 000: Avg prompt throughput: 2476.2 tokens/s, Avg generation throughput: 8.4 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 2.4%, Prefix cache hit rate: 14.3%
+2026-12-31T04:35:57.589040671Z (APIServer pid=1) INFO 12-31 04:35:57 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.59, Accepted throughput: 5.10 tokens/s, Drafted throughput: 9.60 tokens/s, Accepted: 51 tokens, Drafted: 96 tokens, Verified: 96 tokens, Per-position acceptance rate: 0.781, 0.500, 0.312, Avg Draft acceptance rate: 53.1%
+2026-12-31T04:35:58.388280096Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:35:59.285637582Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:00.374221383Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:02.288484205Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:02.442669501Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:03.602343700Z INFO:     192.168.100.219:53468 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:36:04.513735499Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:05.283967015Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:06.464737612Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:07.589402013Z (APIServer pid=1) INFO 12-31 04:36:07 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 17.2 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 1 reqs, GPU KV cache usage: 1.5%, Prefix cache hit rate: 4.5%
+2026-12-31T04:36:07.589428877Z (APIServer pid=1) INFO 12-31 04:36:07 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.29, Accepted throughput: 9.70 tokens/s, Drafted throughput: 22.50 tokens/s, Accepted: 97 tokens, Drafted: 225 tokens, Verified: 225 tokens, Per-position acceptance rate: 0.707, 0.373, 0.213, Avg Draft acceptance rate: 43.1%
+2026-12-31T04:36:08.286019092Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:08.465566845Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:10.426043738Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:11.285417465Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:12.463178933Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:14.286521172Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:14.354885946Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:16.371741483Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:17.286473147Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:17.589788251Z (APIServer pid=1) INFO 12-31 04:36:17 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 2.3%, Prefix cache hit rate: 4.5%
+2026-12-31T04:36:18.425120661Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:19.147147221Z INFO:     192.168.100.219:53499 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:20.286536658Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:20.397704933Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:22.378801613Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:23.284534291Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:24.363444448Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:26.285167612Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:26.407930641Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:28.398472676Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:29.283912992Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:30.360832567Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:32.285591259Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:32.354740676Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:34.346527660Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:35.285136369Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:36.482098357Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:38.285808698Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:38.486182000Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:40.460245876Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:41.289582060Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:42.465131890Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:44.286805307Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:44.394974101Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:46.440217400Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:47.287029843Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:48.387787055Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:50.285090597Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:50.348861886Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:52.371542783Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:53.286022350Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:54.479592200Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:56.285415652Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:36:56.406184338Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:58.393666925Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:36:59.289620327Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:00.491565945Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:02.287543048Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:02.432899278Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:04.497667530Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:05.286155339Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:06.452577030Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:08.283305626Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:08.481619370Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:10.451923731Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:11.288769969Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:12.494912415Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:14.287388196Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:14.439902159Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:16.459936328Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:17.286822073Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:18.419720819Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:20.286943281Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:20.373703901Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:22.410057190Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:23.285755828Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:24.441036047Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:26.287701537Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:26.396532013Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:28.457848959Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:29.286020995Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:30.522438265Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:32.286200619Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:32.477715159Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:34.483950248Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:35.284722446Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:36.396269241Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:38.285825496Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:38.495240728Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:40.423551815Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:41.286301728Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:42.482850371Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:44.287357099Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:44.438793122Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:46.497389132Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:32:57.290951298Z INFO:     Started server process [1]
+2026-12-31T04:32:57.290981586Z INFO:     Waiting for application startup.
+2026-12-31T04:32:57.573409350Z INFO:     Application startup complete.
+2026-12-31T04:37:47.283987944Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:48.458316842Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:50.286195589Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:50.382925870Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:51.510738153Z INFO:     192.168.100.219:53700 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:52.354314043Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:53.285153001Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:54.431697131Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:56.284921536Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:37:56.383619214Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:58.338145770Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:37:59.284343973Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:00.366799804Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:02.287183909Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:02.415285320Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:04.466976046Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:05.283557025Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:06.483368909Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:08.285941695Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:08.502355955Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:10.493865098Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:11.288639726Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:12.500996702Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:14.285272763Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:14.429551950Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:16.466800858Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:17.286664518Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:18.474293199Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:20.285888827Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:20.371038403Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:22.394475750Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:23.284864335Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:24.468708477Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:26.287957311Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:26.423874922Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:28.354973249Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:29.286996036Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:30.421489618Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:32.286884859Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:32.451472888Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:34.377684145Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:35.286112943Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:36.339943331Z INFO:     192.168.100.219:53801 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:38:36.421060399Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:37.593969997Z (APIServer pid=1) INFO 12-31 04:38:37 [loggers.py:346] Engine 000: Avg prompt throughput: 9781.1 tokens/s, Avg generation throughput: 27.8 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 1 reqs, GPU KV cache usage: 1.0%, Prefix cache hit rate: 4.5%
+2026-12-31T04:38:37.594273742Z (APIServer pid=1) INFO 12-31 04:38:37 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.49, Accepted throughput: 16.50 tokens/s, Drafted throughput: 33.30 tokens/s, Accepted: 165 tokens, Drafted: 333 tokens, Verified: 333 tokens, Per-position acceptance rate: 0.748, 0.477, 0.261, Avg Draft acceptance rate: 49.5%
+2026-12-31T04:38:38.287459930Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:38.478497109Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:40.349737486Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:41.284616313Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:42.428376818Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:44.286893079Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:44.468230485Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:46.490248389Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:47.286996558Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:47.595147069Z (APIServer pid=1) INFO 12-31 04:38:47 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 32.4 tokens/s, Running: 1 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 1.0%, Prefix cache hit rate: 4.5%
+2026-12-31T04:38:47.595233709Z (APIServer pid=1) INFO 12-31 04:38:47 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.44, Accepted throughput: 19.10 tokens/s, Drafted throughput: 39.90 tokens/s, Accepted: 191 tokens, Drafted: 399 tokens, Verified: 399 tokens, Per-position acceptance rate: 0.729, 0.444, 0.263, Avg Draft acceptance rate: 47.9%
+2026-12-31T04:38:48.362592849Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:50.287029589Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:50.440557843Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:52.390805586Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:52.973107549Z INFO:     192.168.100.219:53835 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:38:52.975146451Z INFO:     192.168.100.219:53836 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:38:52.977510970Z INFO:     192.168.100.219:53837 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:38:52.978321900Z INFO:     192.168.100.219:53838 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:38:53.290407062Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:54.476346266Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:56.286354034Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:56.407062512Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:57.596469326Z (APIServer pid=1) INFO 12-31 04:38:57 [loggers.py:346] Engine 000: Avg prompt throughput: 257.6 tokens/s, Avg generation throughput: 45.4 tokens/s, Running: 4 reqs, Waiting: 0 reqs, Finished: 1 reqs, GPU KV cache usage: 4.3%, Prefix cache hit rate: 6.2%
+2026-12-31T04:38:57.596766511Z (APIServer pid=1) INFO 12-31 04:38:57 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.44, Accepted throughput: 26.70 tokens/s, Drafted throughput: 44.30 tokens/s, Accepted: 267 tokens, Drafted: 443 tokens, Verified: 443 tokens, Per-position acceptance rate: 0.789, 0.551, 0.260, Avg Draft acceptance rate: 60.3%
+2026-12-31T04:38:58.351403486Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:38:59.287283371Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:38:59.638726504Z INFO:     192.168.100.219:53852 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:00.339600331Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:02.288405942Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:02.343720822Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:04.353852099Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:05.283913440Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:06.360190997Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:07.597690894Z (APIServer pid=1) INFO 12-31 04:39:07 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 87.5 tokens/s, Running: 4 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 4.3%, Prefix cache hit rate: 6.2%
+2026-12-31T04:39:07.598043999Z (APIServer pid=1) INFO 12-31 04:39:07 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.10, Accepted throughput: 45.90 tokens/s, Drafted throughput: 83.19 tokens/s, Accepted: 459 tokens, Drafted: 832 tokens, Verified: 832 tokens, Per-position acceptance rate: 0.692, 0.411, nan, Avg Draft acceptance rate: 55.2%
+2026-12-31T04:39:08.287245552Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:08.365917781Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:10.422910570Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:11.284750272Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:12.481932677Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:14.287360015Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:14.436245967Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:16.484525035Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:17.286642276Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:17.598587086Z (APIServer pid=1) INFO 12-31 04:39:17 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 86.3 tokens/s, Running: 2 reqs, Waiting: 0 reqs, Finished: 2 reqs, GPU KV cache usage: 2.2%, Prefix cache hit rate: 6.2%
+2026-12-31T04:39:17.598911743Z (APIServer pid=1) INFO 12-31 04:39:17 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.15, Accepted throughput: 46.20 tokens/s, Drafted throughput: 80.99 tokens/s, Accepted: 462 tokens, Drafted: 810 tokens, Verified: 810 tokens, Per-position acceptance rate: 0.687, 0.457, 0.250, Avg Draft acceptance rate: 57.0%
+2026-12-31T04:39:18.070533736Z INFO:     192.168.100.219:53897 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:18.084032623Z INFO:     192.168.100.219:53895 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:18.085449507Z INFO:     192.168.100.219:53896 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:18.086038069Z INFO:     192.168.100.219:53894 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:18.086305174Z INFO:     192.168.100.219:53900 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:18.086658743Z INFO:     192.168.100.219:53899 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:18.087361497Z INFO:     192.168.100.219:53901 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:18.087585354Z INFO:     192.168.100.219:53898 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:18.455934983Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:20.289464803Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:20.359419086Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:22.416802708Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:23.289367898Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:24.467703256Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:26.285649494Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:26.410220912Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:27.599987535Z (APIServer pid=1) INFO 12-31 04:39:27 [loggers.py:346] Engine 000: Avg prompt throughput: 1078.2 tokens/s, Avg generation throughput: 33.4 tokens/s, Running: 8 reqs, Waiting: 0 reqs, Finished: 2 reqs, GPU KV cache usage: 6.8%, Prefix cache hit rate: 5.8%
+2026-12-31T04:39:27.600243728Z (APIServer pid=1) INFO 12-31 04:39:27 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.47, Accepted throughput: 19.50 tokens/s, Drafted throughput: 27.80 tokens/s, Accepted: 195 tokens, Drafted: 278 tokens, Verified: 278 tokens, Per-position acceptance rate: 0.805, 0.602, 0.667, Avg Draft acceptance rate: 70.1%
+2026-12-31T04:39:28.437963232Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:29.286338287Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:30.433911028Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:32.287703642Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:32.455765762Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:34.417576355Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:35.286510254Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:36.443136733Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:37.601773857Z (APIServer pid=1) INFO 12-31 04:39:37 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 137.2 tokens/s, Running: 8 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 8.6%, Prefix cache hit rate: 5.8%
+2026-12-31T04:39:37.601815361Z (APIServer pid=1) INFO 12-31 04:39:37 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.17, Accepted throughput: 73.99 tokens/s, Drafted throughput: 126.38 tokens/s, Accepted: 740 tokens, Drafted: 1264 tokens, Verified: 1264 tokens, Per-position acceptance rate: 0.714, 0.457, nan, Avg Draft acceptance rate: 58.5%
+2026-12-31T04:39:38.287839833Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:38.492800524Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:40.455363055Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:41.287216846Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:42.564028954Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:44.286396819Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:44.450209135Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:46.542548522Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:47.288521904Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:47.603809876Z (APIServer pid=1) INFO 12-31 04:39:47 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 128.0 tokens/s, Running: 8 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 8.6%, Prefix cache hit rate: 5.8%
+2026-12-31T04:39:47.603862292Z (APIServer pid=1) INFO 12-31 04:39:47 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.08, Accepted throughput: 66.39 tokens/s, Drafted throughput: 123.18 tokens/s, Accepted: 664 tokens, Drafted: 1232 tokens, Verified: 1232 tokens, Per-position acceptance rate: 0.669, 0.409, nan, Avg Draft acceptance rate: 53.9%
+2026-12-31T04:39:48.457411762Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:50.287171363Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:50.362558638Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:52.352090591Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:53.286323848Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:54.448499863Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:56.287443634Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:39:56.383179416Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:56.988032805Z INFO:     192.168.100.219:53987 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:56.990961245Z INFO:     192.168.100.219:53984 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:56.994473463Z INFO:     192.168.100.219:53988 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:56.996155020Z INFO:     192.168.100.219:53985 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:56.997505792Z INFO:     192.168.100.219:53994 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:56.998096370Z INFO:     192.168.100.219:53986 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:56.999702486Z INFO:     192.168.100.219:53989 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:57.000763098Z INFO:     192.168.100.219:53991 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:57.001304315Z INFO:     192.168.100.219:53990 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:57.003284753Z INFO:     192.168.100.219:53995 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:57.003935331Z INFO:     192.168.100.219:53999 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:57.005277111Z INFO:     192.168.100.219:53993 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:57.005867144Z INFO:     192.168.100.219:53997 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:57.007322989Z INFO:     192.168.100.219:53996 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:57.008024287Z INFO:     192.168.100.219:53992 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:57.008531824Z INFO:     192.168.100.219:53998 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-31T04:39:57.603995921Z (APIServer pid=1) INFO 12-31 04:39:57 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 113.2 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 8 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 5.8%
+2026-12-31T04:39:57.604197138Z (APIServer pid=1) INFO 12-31 04:39:57 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.18, Accepted throughput: 61.60 tokens/s, Drafted throughput: 105.40 tokens/s, Accepted: 616 tokens, Drafted: 1054 tokens, Verified: 1054 tokens, Per-position acceptance rate: 0.708, 0.462, 0.500, Avg Draft acceptance rate: 58.4%
+2026-12-31T04:39:58.394949482Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:39:59.284821458Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:00.426076164Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:02.285638907Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:02.458073600Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:04.404353555Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:05.286882710Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:06.504877454Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:07.604333509Z (APIServer pid=1) INFO 12-31 04:40:07 [loggers.py:346] Engine 000: Avg prompt throughput: 1457.5 tokens/s, Avg generation throughput: 13.3 tokens/s, Running: 12 reqs, Waiting: 4 reqs, Finished: 0 reqs, GPU KV cache usage: 10.1%, Prefix cache hit rate: 5.2%
+2026-12-31T04:40:07.604384582Z (APIServer pid=1) INFO 12-31 04:40:07 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.60, Accepted throughput: 7.50 tokens/s, Drafted throughput: 9.60 tokens/s, Accepted: 75 tokens, Drafted: 96 tokens, Verified: 96 tokens, Per-position acceptance rate: 0.872, 0.702, 0.500, Avg Draft acceptance rate: 78.1%
+2026-12-31T04:40:08.286654713Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:08.399936595Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:10.395880102Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:11.288048054Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:12.562101736Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:14.285531226Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:14.473679797Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:16.499518845Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:17.286071654Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:17.606514439Z (APIServer pid=1) INFO 12-31 04:40:17 [loggers.py:346] Engine 000: Avg prompt throughput: 662.4 tokens/s, Avg generation throughput: 130.0 tokens/s, Running: 16 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 16.6%, Prefix cache hit rate: 5.1%
+2026-12-31T04:40:17.606558519Z (APIServer pid=1) INFO 12-31 04:40:17 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.38, Accepted throughput: 74.98 tokens/s, Drafted throughput: 108.98 tokens/s, Accepted: 750 tokens, Drafted: 1090 tokens, Verified: 1090 tokens, Per-position acceptance rate: 0.782, 0.594, nan, Avg Draft acceptance rate: 68.8%
+2026-12-31T04:40:18.428611011Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:20.288555318Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:20.364451160Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:22.442019866Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:23.287578973Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:24.497976074Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:26.287919032Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:26.415647876Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:27.607230053Z (APIServer pid=1) INFO 12-31 04:40:27 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 195.9 tokens/s, Running: 16 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 17.3%, Prefix cache hit rate: 5.1%
+2026-12-31T04:40:27.607501845Z (APIServer pid=1) INFO 12-31 04:40:27 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.15, Accepted throughput: 104.69 tokens/s, Drafted throughput: 182.39 tokens/s, Accepted: 1047 tokens, Drafted: 1824 tokens, Verified: 1824 tokens, Per-position acceptance rate: 0.703, 0.445, nan, Avg Draft acceptance rate: 57.4%
+2026-12-31T04:40:28.463348097Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:29.290240200Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:30.498221215Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:32.288319325Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:32.571094550Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:34.855579726Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:35.286140594Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:36.653847488Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:37.608642452Z (APIServer pid=1) INFO 12-31 04:40:37 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 190.9 tokens/s, Running: 16 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 17.3%, Prefix cache hit rate: 5.1%
+2026-12-31T04:40:37.608917349Z (APIServer pid=1) INFO 12-31 04:40:37 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.13, Accepted throughput: 101.29 tokens/s, Drafted throughput: 179.18 tokens/s, Accepted: 1013 tokens, Drafted: 1792 tokens, Verified: 1792 tokens, Per-position acceptance rate: 0.684, 0.446, nan, Avg Draft acceptance rate: 56.5%
+2026-12-31T04:40:38.287556560Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:38.484097709Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:40.636443263Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:41.287169161Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:41.504025830Z INFO:     192.168.100.219:54093 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:43.010372650Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:44.283927019Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:44.665475964Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:46.717465154Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:47.287117452Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:47.608546320Z (APIServer pid=1) INFO 12-31 04:40:47 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 194.7 tokens/s, Running: 16 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 17.3%, Prefix cache hit rate: 5.1%
+2026-12-31T04:40:47.608654480Z (APIServer pid=1) INFO 12-31 04:40:47 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.17, Accepted throughput: 105.10 tokens/s, Drafted throughput: 179.20 tokens/s, Accepted: 1051 tokens, Drafted: 1792 tokens, Verified: 1792 tokens, Per-position acceptance rate: 0.708, 0.465, nan, Avg Draft acceptance rate: 58.6%
+2026-12-31T04:40:48.520560399Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:50.288003305Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:50.353687475Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:52.916201097Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:53.284337514Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:54.581298018Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:56.287209834Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:40:56.686194116Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:57.608349994Z (APIServer pid=1) INFO 12-31 04:40:57 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 94.4 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 16 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 5.1%
+2026-12-31T04:40:57.608371834Z (APIServer pid=1) INFO 12-31 04:40:57 [metrics.py:149] SpecDecoding metrics: Mean acceptance length: 2.23, Accepted throughput: 52.80 tokens/s, Drafted throughput: 86.51 tokens/s, Accepted: 528 tokens, Drafted: 865 tokens, Verified: 865 tokens, Per-position acceptance rate: 0.733, 0.490, 0.333, Avg Draft acceptance rate: 61.0%
+2026-12-31T04:40:58.389418614Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:40:59.286908019Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:00.423395105Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:02.304072229Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:02.519824385Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:04.616953057Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:05.288617195Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:06.492783049Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:07.609635353Z (APIServer pid=1) INFO 12-31 04:41:07 [loggers.py:346] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 5.1%
+2026-12-31T04:41:08.287316482Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:08.434141516Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:10.460217798Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:11.286656492Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:12.405513410Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:14.288577194Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:14.543811586Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:16.680945184Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:17.289052950Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:18.573939825Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:20.288033038Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:20.627378748Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:22.391431437Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:23.287320199Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:24.466991995Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:26.292096924Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:26.499632309Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:28.671230419Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:29.287941437Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:30.873904491Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:32.290864206Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:32.472504089Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:34.448308220Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:35.287716113Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:36.513802866Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:38.291733604Z INFO:     127.0.0.1:56422 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:38.712109521Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:41.021184868Z INFO:     127.0.0.1:56422 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:41.392973070Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:42.902675050Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:44.289568965Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:44.375343294Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:46.343157007Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:47.284274211Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:48.368937720Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:50.286545266Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:50.326502288Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:52.338547704Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:53.284536470Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:54.348538395Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:56.289879485Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:41:56.355750679Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:58.386564172Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:41:59.289378741Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:42:00.337445715Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:42:02.287842363Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:42:02.366157187Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:42:04.340449091Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:42:05.288133446Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:42:06.328509443Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:42:08.291679561Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:42:08.339588265Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:42:10.343585726Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:42:11.288454603Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:42:12.327863766Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:42:14.289106711Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:42:14.316734232Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:42:16.364330403Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:42:17.287074986Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:42:18.341383880Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:42:20.288668920Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:42:20.340162929Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:42:22.334271776Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-31T04:42:23.289078691Z INFO:     127.0.0.1:56978 - "GET /v1/models HTTP/1.1" 200 OK
+2026-12-31T04:42:24.320776411Z INFO:     127.0.0.1:56978 - "GET /metrics HTTP/1.1" 200 OK

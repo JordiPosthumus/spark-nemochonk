@@ -88,6 +88,242 @@
         }
       }
     },
+    "fusedoff": {
+      "config": "config/arm-fusedoff.local.json",
+      "sha256": "357c18712917c5c2225a416bfc7620778e2a22339c654e3e31c5fe289c1c2320",
+      "overrides": {
+        "VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH": {
+          "canonical": "1",
+          "arm": "0"
+        }
+      }
+    },
+    "inplaceoff": {
+      "config": "config/arm-inplaceoff.local.json",
+      "sha256": "f5fa2328162ff9dd6e43a1ff66d9c2d1d15d51c3e60b2d1c48345a6bf0da7205",
+      "overrides": {
+        "VLLM_NEMOCHONK_INPLACE_DRAFT_META": {
+          "canonical": "1",
+          "arm": "0"
+        }
+      }
+    },
+    "prologueoff": {
+      "config": "config/arm-prologueoff.local.json",
+      "sha256": "aaf1cbb82145e06a2f2ba538725e6e74cfa6ea010dccc6a7c626334a7121731b",
+      "overrides": {
+        "VLLM_NEMOCHONK_MTP_FUSED_PROLOGUE": {
+          "canonical": "1",
+          "arm": "0"
+        }
+      }
+    },
+    "mtpalloff": {
+      "config": "config/arm-mtpalloff.local.json",
+      "sha256": "64a9b2a3c5e2d979c8610e190dbb2728d6d10e118671334dfb354ac07a25f125",
+      "overrides": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_INPLACE_DRAFT_META": {
+          "canonical": "1",
+          "arm": "0"
+        }
+      }
+    },
+    "shared_freeoff": {
+      "config": "config/arm-shared_freeoff.local.json",
+      "sha256": "02c26d716b8de5777647fefa18dc0c127c75a4168b4b0f66d911fc5a4a22f428",
+      "overrides": {
+        "VLLM_NEMOCHONK_FREE_BF16_LM_HEAD": {
+          "canonical": "1",
+          "arm": "0"
+        }
+      }
+    },
+    "shared_lmheadoff": {
+      "config": "config/arm-shared_lmheadoff.local.json",
+      "sha256": "5e3574b79afba55772de6887a7465a67462736e09009bc59a42a348d5408596c",
+      "overrides": {
+        "VLLM_NEMOCHONK_LM_HEAD_CERT2": {
+          "canonical": "1",
+          "arm": "0"
+        }
+      }
+    },
+    "sharedoff_spoff": {
+      "config": "config/arm-sharedoff_spoff.local.json",
+      "sha256": "fff9e9d0f9fa0d8605d1dc67a3459a1fe2e897ebde1b096db76e09bc51a61d53",
+      "overrides": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_SP_RESIDUAL_PREFILL": {
+          "canonical": "1",
+          "arm": "0"
+        }
+      }
+    },
+    "sharedoff_l2pinoff": {
+      "config": "config/arm-sharedoff_l2pinoff.local.json",
+      "sha256": "b96f1698d5fc73b601a590e8829ff4643026e1d469c25370b77469a12a3bd2b2",
+      "overrides": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": {
+          "canonical": "18",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": {
+          "canonical": "1",
+          "arm": "0"
+        }
+      }
+    },
+    "sharedoff_l2off": {
+      "config": "config/arm-sharedoff_l2off.local.json",
+      "sha256": "ebd8e2048f4944806afbf61bfc4d98bb3af5a1f729c73985ec3e006cf4a66ed4",
+      "overrides": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": {
+          "canonical": "18",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_L2_PREFETCH": {
+          "canonical": "1",
+          "arm": "0"
+        }
+      }
+    },
+    "sharedoff_cert2m4": {
+      "config": "config/arm-sharedoff_cert2m4.local.json",
+      "sha256": "a9d63f9bc1dfe10efc6ac23aa98a7a111f72b4b1c4ce49b6e695b58a67785c4d",
+      "overrides": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_CERT2_MAX_M": {
+          "canonical": "64",
+          "arm": "4"
+        }
+      }
+    },
+    "sharedoff_l2pinoff_indexeroff": {
+      "config": "config/arm-sharedoff_l2pinoff_indexeroff.local.json",
+      "sha256": "36d00832737a667e16de92a904bcd1d4fdb4f8f2aa3c942322ac9cb273147c79",
+      "overrides": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": {
+          "canonical": "18",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_SM121_INDEXER": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_SM121_INDEXER_PROLOGUE": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_SM121_INDEXER_TP_SHARD": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_SM121_TMA_INDEXER": {
+          "canonical": "1",
+          "arm": "0"
+        }
+      }
+    },
+    "sharedoff_l2pinoff_cert2m4": {
+      "config": "config/arm-sharedoff_l2pinoff_cert2m4.local.json",
+      "sha256": "3541145966b890f022b4865d059b7760c3659d080f217b901037800d417113b9",
+      "overrides": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": {
+          "canonical": "18",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_CERT2_MAX_M": {
+          "canonical": "64",
+          "arm": "4"
+        }
+      }
+    },
+    "sharedoff_l2pinoff_spoff": {
+      "config": "config/arm-sharedoff_l2pinoff_spoff.local.json",
+      "sha256": "54b626293cbe1713787155708aaba1acc00a122e0080fbb18f9d634beedb96b5",
+      "overrides": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": {
+          "canonical": "18",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_SP_RESIDUAL_PREFILL": {
+          "canonical": "1",
+          "arm": "0"
+        }
+      }
+    },
+    "sharedoff_spoff_l2pinoff": {
+      "config": "config/arm-sharedoff_spoff_l2pinoff.local.json",
+      "sha256": "54b626293cbe1713787155708aaba1acc00a122e0080fbb18f9d634beedb96b5",
+      "overrides": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_SP_RESIDUAL_PREFILL": {
+          "canonical": "1",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": {
+          "canonical": "18",
+          "arm": "0"
+        },
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": {
+          "canonical": "1",
+          "arm": "0"
+        }
+      }
+    },
     "spoff_l2pinoff": {
       "config": "config/arm-spoff_l2pinoff.local.json",
       "sha256": "e09427cf0ca78134a4e8d9661c36c50a254a1d6832dde3679e49875d3d059f2a",

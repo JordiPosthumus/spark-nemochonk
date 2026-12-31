@@ -41,6 +41,77 @@ ARMS: dict[str, dict[str, str]] = {
     "sharedoff": {
         "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
     },
+    # Diagnostic matrix (shared MTP path split). See the 0.3.1 root-cause plan.
+    "fusedoff": {
+        "VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH": "0",
+    },
+    "inplaceoff": {
+        "VLLM_NEMOCHONK_INPLACE_DRAFT_META": "0",
+    },
+    "prologueoff": {
+        "VLLM_NEMOCHONK_MTP_FUSED_PROLOGUE": "0",
+    },
+    "mtpalloff": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
+        "VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH": "0",
+        "VLLM_NEMOCHONK_INPLACE_DRAFT_META": "0",
+    },
+    # Performance-isolation arms on the MTP-shared-disabled base (functional).
+    # Shared path kept on, but refuse to free the BF16 lm_head duplicate. Tests
+    # whether draft sampling is reading the freed BF16 weight instead of the
+    # packed BF12+CERT2 head.
+    "shared_freeoff": {
+        "VLLM_NEMOCHONK_FREE_BF16_LM_HEAD": "0",
+    },
+    "shared_lmheadoff": {
+        "VLLM_NEMOCHONK_LM_HEAD_CERT2": "0",
+    },
+    "sharedoff_spoff": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
+        "VLLM_NEMOCHONK_SP_RESIDUAL_PREFILL": "0",
+    },
+    "sharedoff_l2pinoff": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": "0",
+    },
+    "sharedoff_l2off": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": "0",
+        "VLLM_NEMOCHONK_L2_PREFETCH": "0",
+    },
+    "sharedoff_cert2m4": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
+        "VLLM_NEMOCHONK_CERT2_MAX_M": "4",
+    },
+    "sharedoff_l2pinoff_indexeroff": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": "0",
+        "VLLM_NEMOCHONK_SM121_INDEXER": "0",
+        "VLLM_NEMOCHONK_SM121_INDEXER_PROLOGUE": "0",
+        "VLLM_NEMOCHONK_SM121_INDEXER_TP_SHARD": "0",
+        "VLLM_NEMOCHONK_SM121_TMA_INDEXER": "0",
+    },
+    "sharedoff_l2pinoff_cert2m4": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": "0",
+        "VLLM_NEMOCHONK_CERT2_MAX_M": "4",
+    },
+    "sharedoff_l2pinoff_spoff": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": "0",
+        "VLLM_NEMOCHONK_SP_RESIDUAL_PREFILL": "0",
+    },
+    "sharedoff_spoff_l2pinoff": {
+        "VLLM_NEMOCHONK_MTP_SHARED_CERT2": "0",
+        "VLLM_NEMOCHONK_SP_RESIDUAL_PREFILL": "0",
+        "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
+        "VLLM_NEMOCHONK_L2_PIN_STREAMS": "0",
+    },
     "spoff_l2pinoff": {
         "VLLM_NEMOCHONK_SP_RESIDUAL_PREFILL": "0",
         "VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB": "0",
