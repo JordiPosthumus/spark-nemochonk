@@ -1919,7 +1919,9 @@ class TestCand6SM121DsaAndIndexer(unittest.TestCase):
         self.assertIn("install_sm121_dsa_hooks", plugin_txt)
 
         cluster_doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
-        self.assertEqual(cluster_doc["environment"]["VLLM_NEMOCHONK_SM121_INDEXER"], "1")
+        # Canonical default disabled the custom scalar-FP32 score kernel after
+        # the 2026-12-31 Ring 1 arms isolated its depth-scaling prefill cost.
+        self.assertEqual(cluster_doc["environment"]["VLLM_NEMOCHONK_SM121_INDEXER"], "0")
         self.assertEqual(cluster_doc["environment"]["VLLM_NEMOCHONK_SM121_SPARSE_MQA"], "1")
 
         # 2) Env gate toggles (`VLLM_NEMOCHONK_SM121_INDEXER` and `VLLM_NEMOCHONK_SM121_SPARSE_MQA`):

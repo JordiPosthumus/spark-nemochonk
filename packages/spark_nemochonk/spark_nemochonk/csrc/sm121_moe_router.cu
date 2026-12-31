@@ -881,26 +881,35 @@ void sm121_bf16_gate_sigmoid_bias_topk_kernel(
             float w_f[8];
             rtr_unpack_bf16x8_f32(w_pack, w_f);
 
-            for (int m = 0; m < num_tokens; ++m) {
-                const uint32_t* xp = &smem.x_tile[m][lane * 4];
-                float x_f[8];
-                rtr_unpack_bf16x8_f32(xp, x_f);
-                float acc = lane_acc[m];
-                RTR_UNROLL
-                for (int j = 0; j < 8; ++j) {
-                    acc = rtr_fadd_rn(acc, rtr_fmul_rn(x_f[j], w_f[j]));
+            // Unroll over the compile-time `MAX_M` and predicate on `num_tokens`
+            // so `lane_acc` stays in registers; a runtime-bounded loop makes
+            // `lane_acc[m]` dynamically indexed and spills to local stack.
+            RTR_UNROLL
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < num_tokens) {
+                    const uint32_t* xp = &smem.x_tile[m][lane * 4];
+                    float x_f[8];
+                    rtr_unpack_bf16x8_f32(xp, x_f);
+                    float acc = lane_acc[m];
+                    RTR_UNROLL
+                    for (int j = 0; j < 8; ++j) {
+                        acc = rtr_fadd_rn(acc, rtr_fmul_rn(x_f[j], w_f[j]));
+                    }
+                    lane_acc[m] = acc;
                 }
-                lane_acc[m] = acc;
             }
         }
         __syncthreads();
     }
 
     if (expert < num_experts) {
-        for (int m = 0; m < num_tokens; ++m) {
-            const float sum_f = rtr_warp_reduce_sum_32(lane_acc[m]);
-            if (lane == 0) {
-                logits_scratch[static_cast<int64_t>(m) * num_experts + expert] = sum_f;
+        RTR_UNROLL
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < num_tokens) {
+                const float sum_f = rtr_warp_reduce_sum_32(lane_acc[m]);
+                if (lane == 0) {
+                    logits_scratch[static_cast<int64_t>(m) * num_experts + expert] = sum_f;
+                }
             }
         }
     }
