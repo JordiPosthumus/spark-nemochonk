@@ -18,6 +18,15 @@ if str(ROOT) not in sys.path:
 
 from spark_nemochonk_cli.config import remote_shell  # noqa: E402
 
+HOST_SCRIPT = (
+    "nvidia-smi --query-gpu=timestamp,utilization.gpu,utilization.memory,"
+    "memory.used,memory.total,power.draw,power.limit,temperature.gpu,"
+    "clocks.sm,clocks.mem --format=csv,noheader,nounits 2>&1; "
+    "echo LOADAVG $(cat /proc/loadavg); "
+    "grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|Shmem|"
+    "SReclaimable|SUnreclaim|AnonPages|Mapped):' /proc/meminfo"
+)
+
 
 def utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -59,9 +68,21 @@ def main() -> int:
         "ssh_interval_s": args.ssh_interval,
         "base_url": base,
         "read_only": True,
-        "notes": "Passive GET /health, GET /metrics, and read-only nvidia-smi via SSH only. No inference requests.",
+        "notes": "Passive GET /health, GET /metrics, and read-only nvidia-smi + /proc/meminfo via SSH only. No inference requests.",
         "samples": [],
     }
+    # Record the guard lines in force for this capture so later analysis can
+    # count warning/kill crossings without guessing from a newer config.
+    try:
+        cluster_cfg = json.loads((ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
+        host_cfg = cluster_cfg.get("host", {})
+        manifest["memguard"] = {
+            "kill_gib": float(host_cfg.get("memguard_gib", 2)),
+            "warn_gib": float(host_cfg.get("memguard_warn_gib", 3)),
+            "source": "config/cluster.json",
+        }
+    except Exception:  # noqa: BLE001
+        manifest["memguard"] = None
     with (raw / "metrics.jsonl").open("a", encoding="utf-8") as metrics_fh, (
         raw / "host.jsonl"
     ).open("a", encoding="utf-8") as host_fh:
@@ -86,14 +107,8 @@ def main() -> int:
             if now >= next_ssh:
                 next_ssh = now + args.ssh_interval
                 for node in ordered:
-                    script = (
-                        "nvidia-smi --query-gpu=timestamp,utilization.gpu,utilization.memory,"
-                        "memory.used,memory.total,power.draw,power.limit,temperature.gpu,"
-                        "clocks.sm,clocks.mem --format=csv,noheader,nounits 2>&1; "
-                        "echo LOADAVG $(cat /proc/loadavg)"
-                    )
                     try:
-                        res = remote_shell(nodes, node, script)
+                        res = remote_shell(nodes, node, HOST_SCRIPT)
                         host_entry = {
                             "t_mono": round(time.monotonic() - started, 3),
                             "utc": utc_stamp(),

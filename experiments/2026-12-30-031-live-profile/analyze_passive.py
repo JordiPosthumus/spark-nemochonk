@@ -9,10 +9,41 @@ import json
 import math
 import re
 from pathlib import Path
-from statistics import mean
+from statistics import mean, median
 
 
 LINE_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|NaN|[+-]?Inf)$")
+MEM_FIELDS = {
+    "MemTotal",
+    "MemFree",
+    "MemAvailable",
+    "Buffers",
+    "Cached",
+    "Shmem",
+    "SReclaimable",
+    "SUnreclaim",
+    "AnonPages",
+    "Mapped",
+}
+
+
+def parse_meminfo(stdout: str) -> dict[str, float]:
+    """Parse selected `/proc/meminfo` lines from a host telemetry record (kB -> GiB)."""
+    out: dict[str, float] = {}
+    for line in stdout.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        if key not in MEM_FIELDS:
+            continue
+        parts = rest.split()
+        if not parts:
+            continue
+        try:
+            out[key] = float(parts[0]) / (1024.0 * 1024.0)
+        except ValueError:
+            pass
+    return out
 
 
 def parse_prom(text: str) -> dict[str, dict[str, object]]:
@@ -248,6 +279,18 @@ def main() -> int:
         "accepted_tokens_per_generated_token": (session_accepted / session_gen) if session_gen else None,
     }
 
+    kill_gib: float | None = None
+    warn_gib: float | None = None
+    manifest_path = args.capture / "manifest.json"
+    if manifest_path.exists():
+        try:
+            memguard = json.loads(manifest_path.read_text(encoding="utf-8")).get("memguard")
+            if isinstance(memguard, dict):
+                kill_gib = float(memguard["kill_gib"])
+                warn_gib = float(memguard["warn_gib"])
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
+
     host_rows = []
     hp = raw / "host.jsonl"
     if hp.exists():
@@ -283,6 +326,43 @@ def main() -> int:
                             pass
         def col(key: str) -> list[float]:
             return [g[key] for g in gpus if g.get(key) is not None]
+        memory_samples: list[dict[str, float]] = []
+        for r in nr:
+            sample_mem = parse_meminfo(str(r["stdout"]))
+            if sample_mem:
+                memory_samples.append(sample_mem)
+
+        mem_summary: dict[str, object] | None = None
+        if memory_samples:
+            def mem_col(key: str) -> list[float]:
+                return [m[key] for m in memory_samples if key in m]
+
+            avail = mem_col("MemAvailable")
+            mem_summary = {
+                "samples": len(avail),
+                "available_gib_min": min(avail) if avail else None,
+                "available_gib_median": median(avail) if avail else None,
+                "available_gib_mean": mean(avail) if avail else None,
+                "available_gib_first": avail[0] if avail else None,
+                "available_gib_last": avail[-1] if avail else None,
+                "free_gib_min": min(mem_col("MemFree")) if mem_col("MemFree") else None,
+                "cached_gib_max": max(mem_col("Cached")) if mem_col("Cached") else None,
+                "shmem_gib_max": max(mem_col("Shmem")) if mem_col("Shmem") else None,
+                "sreclaimable_gib_min": (
+                    min(mem_col("SReclaimable")) if mem_col("SReclaimable") else None
+                ),
+                "available_gib_by_sample": avail,
+            }
+            if kill_gib is not None:
+                mem_summary["kill_line_gib"] = kill_gib
+                mem_summary["samples_below_kill"] = sum(v < kill_gib for v in avail)
+                mem_summary["min_headroom_over_kill_gib"] = (
+                    min(avail) - kill_gib if avail else None
+                )
+            if warn_gib is not None:
+                mem_summary["warn_line_gib"] = warn_gib
+                mem_summary["samples_below_warn"] = sum(v < warn_gib for v in avail)
+
         host_summary[str(node)] = {
             "samples": len(nr),
             "gpu_util_mean": mean(col("util_gpu")) if col("util_gpu") else None,
@@ -292,6 +372,7 @@ def main() -> int:
             "temp_max": max(col("temp_c")) if col("temp_c") else None,
             "sm_mhz_mean": mean(col("sm_mhz")) if col("sm_mhz") else None,
             "loadavg_max": max(loadavgs) if loadavgs else None,
+            "memory": mem_summary,
         }
 
     summary = {
