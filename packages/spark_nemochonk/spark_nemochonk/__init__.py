@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from functools import cache
 
-__version__ = "0.1.2"
+__version__ = "0.3.2"
 
 
 @cache

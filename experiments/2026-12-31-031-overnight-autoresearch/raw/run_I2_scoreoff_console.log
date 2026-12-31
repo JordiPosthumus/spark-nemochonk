@@ -1,0 +1,37 @@
+started_utc=2026-12-31T05:48:38Z
+config=config/arm-sharedoff_l2pinoff_scoreoff.local.json sha256=36938c2e0c50f8d1668635589c5b30b72dc31302b934ec05a5a4de8faabf9806
+suite=config/suites/tp3-triangle.json sha256=f383b92ecc56e9d3115a58d1342e07f60d6cd7984c0e25c23e6cab1cac66028a
+git_head=9cd811e9a27fc1f2b413c0eadeaf928c53945a70
+gateway_status:
+[{'id': 'ds41f-ring2', 'drained': False, 'gateway_drained': False, 'queued': 0, 'load': 0, 'is_healthy': True}, {'id': 'ds41f-ring', 'drained': True, 'gateway_drained': True, 'queued': 0, 'load': 0, 'is_healthy': True}]
+external_tcp_8000=0
+pre_boot_thermals_mC:
+Spark6-lan=47800
+Spark4=45700
+Spark5=45100
+loaded_images_before:
+Spark6-lan=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark4=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark5=sha256:91bdcb49e8a49ac9b56bf8b075363e904ff7a60078b22d8d5e62d81932b64318 0.3.1
+ensuring ds41f-ring drained before replacing the production container
+starting I2-scoreoff-0549 with config/arm-sharedoff_l2pinoff_scoreoff.local.json
+capturing startup log
+startup_health=200
+loaded_images_after:
+Spark6-lan=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark4=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark5=sha256:91bdcb49e8a49ac9b56bf8b075363e904ff7a60078b22d8d5e62d81932b64318 0.3.1
+bench I2-scoreoff-0549 suite=config/suites/tp3-triangle.json
+bench_exit=0
+finished_utc=2026-12-31T05:55:33Z
+running suite config/suites/tp3-triangle.json (sha256=f383b92ecc56, label=I2-scoreoff-0549) against http://192.168.100.215:8000 (model=NemoChonkFlash, shape=tp3-triangle)
+  decode_short: c=1 temp=0.0 ttft=482.6ms out=512 tok (reas=511) in 17.472s -> 29.3 tok/s agg (30.08 tok/s/stream decode)
+  prefill_8k: c=1 temp=0.0 ttft=4838.6ms out=256 tok (reas=255) in 12.392s -> 20.66 tok/s agg (33.77 tok/s/stream decode)
+  ctx_32k: c=1 temp=0.0 ttft=18227.86ms out=256 tok (reas=255) in 26.443s -> 9.68 tok/s agg (31.05 tok/s/stream decode)
+  ctx_128k: c=1 temp=0.0 ttft=74973.9ms out=256 tok (reas=255) in 82.001s -> 3.12 tok/s agg (36.3 tok/s/stream decode)
+  sampled_c1: c=1 temp=1.0 ttft=695.64ms out=512 tok (reas=511) in 16.517s -> 31.0 tok/s agg (32.3 tok/s/stream decode)
+  sampled_c4: c=4 temp=1.0 ttft=3506.43ms out=2048 tok (reas=2008) in 26.447s -> 77.44 tok/s agg (22.62 tok/s/stream decode)
+  sampled_c8: c=8 temp=1.0 ttft=5529.41ms out=4096 tok (reas=4056) in 38.626s -> 106.04 tok/s agg (15.77 tok/s/stream decode)
+  sampled_c16: c=16 temp=1.0 ttft=9076.85ms out=8192 tok (reas=7820) in 56.865s -> 144.06 tok/s agg (11.15 tok/s/stream decode)
+wrote benchmark manifest: experiments/2026-12-31-031-overnight-autoresearch/raw/manifests/2026-12-31T055056Z-I2-scoreoff-0549-tp3-triangle.json
+exit=0

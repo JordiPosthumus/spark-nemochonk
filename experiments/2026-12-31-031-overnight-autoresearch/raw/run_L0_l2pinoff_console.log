@@ -1,0 +1,32 @@
+started_utc=2026-12-31T04:30:54Z
+config=config/arm-sharedoff_l2pinoff.local.json sha256=b96f1698d5fc73b601a590e8829ff4643026e1d469c25370b77469a12a3bd2b2
+suite=experiments/2026-12-31-031-overnight-autoresearch/screen-suite.json sha256=a7a10f7bfc8b7b203bb063eb4c4afedb2eb9b9569fa7e2de62d2770a0dfeb42c
+git_head=fbf02164a145b5d04364c97ccda384c922ff6af2
+gateway_status:
+[{'id': 'ds41f-ring2', 'drained': False, 'gateway_drained': False, 'queued': 0, 'load': 1, 'is_healthy': True}, {'id': 'ds41f-ring', 'drained': True, 'gateway_drained': True, 'queued': 0, 'load': 0, 'is_healthy': True}]
+external_tcp_8000=0
+pre_boot_thermals_mC:
+Spark6-lan=45800
+Spark4=42800
+Spark5=42800
+loaded_images_before:
+Spark6-lan=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark4=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark5=sha256:91bdcb49e8a49ac9b56bf8b075363e904ff7a60078b22d8d5e62d81932b64318 0.3.1
+starting L0-sharedoff-l2pinoff-0431 with config/arm-sharedoff_l2pinoff.local.json
+capturing startup log
+startup_health=200
+loaded_images_after:
+Spark6-lan=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark4=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark5=sha256:91bdcb49e8a49ac9b56bf8b075363e904ff7a60078b22d8d5e62d81932b64318 0.3.1
+bench L0-sharedoff-l2pinoff-0431 suite=experiments/2026-12-31-031-overnight-autoresearch/screen-suite.json
+bench_exit=0
+finished_utc=2026-12-31T04:34:21Z
+running suite experiments/2026-12-31-031-overnight-autoresearch/screen-suite.json (sha256=a7a10f7bfc8b, label=L0-sharedoff-l2pinoff-0431) against http://192.168.100.215:8000 (model=NemoChonkFlash, shape=tp3-triangle)
+  decode_short: c=1 temp=0.0 ttft=481.7ms out=512 tok (reas=511) in 17.51s -> 29.24 tok/s agg (30.01 tok/s/stream decode)
+  prefill_8k: c=1 temp=0.0 ttft=5133.3ms out=256 tok (reas=255) in 12.871s -> 19.89 tok/s agg (32.96 tok/s/stream decode)
+  sampled_c1: c=1 temp=0.0 ttft=698.02ms out=512 tok (reas=511) in 15.813s -> 32.38 tok/s agg (33.81 tok/s/stream decode)
+  sampled_c4: c=4 temp=0.0 ttft=4558.92ms out=2048 tok (reas=1947) in 28.606s -> 71.59 tok/s agg (21.79 tok/s/stream decode)
+wrote benchmark manifest: experiments/2026-12-31-031-overnight-autoresearch/raw/manifests/2026-12-31T043305Z-L0-sharedoff-l2pinoff-0431-screen-suite.json
+exit=0

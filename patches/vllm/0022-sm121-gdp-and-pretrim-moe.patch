@@ -1,0 +1,86 @@
+# Wire AoT SM121 40-layer GDP decode/spec-verify + fused RMSNormGated hook
+# (`spark_nemochonk.sm121_gdp`) and construction-time pre-trimmed uneven-TP
+# MoE shard sizing (`spark_nemochonk.pretrim_moe`, saving 4.88-5.32 GiB/rank).
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp.py b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+index 4706329..0f601b9 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+@@ -1857,3 +1857,14 @@ def _ll_bf16_linear(
+ 
+         return ll_bf16_gemm(x.contiguous(), weight, torch.bfloat16)
+     return torch.mm(x, weight.T)
++
++
++MistralLarge5GatedDeltaProduct = MistralGDPAttention
++try:
++    from spark_nemochonk.sm121_gdp import (
++        install_sm121_gdp_hook as _install_sm121_gdp_hook,
++    )
++
++    _install_sm121_gdp_hook()
++except ImportError:
++    pass
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mistral/mistral_large5/nvidia/model.py
+index e307eeb..76a799e 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -740,7 +740,9 @@ def prepare_ml5_weights(
+ 
+         cfg = getattr(root, "config", None)
+         if cfg is not None:
+-            tensor = pad_and_permute_nemochonk_weight(mapped_name, tensor, cfg)
++            tensor = pad_and_permute_nemochonk_weight(
++                mapped_name, tensor, cfg, root=root
++            )
+         layer, _, leaf = mapped_name.rpartition(".")
+         if layer not in mxfp8_layers:
+             yield mapped_name, tensor
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/moe.py b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+index 752b062..f621d2c 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -262,6 +262,8 @@ def sigmoid_bias_routing(
+ class MistralLatentMoE(nn.Module):
+     """Shortcut latent MoE with clamped squared-ReLU routed & shared experts."""
+ 
++    _has_native_pretrim_moe = True
++
+     def __init__(
+         self,
+         *,
+@@ -355,11 +357,25 @@ class MistralLatentMoE(nn.Module):
+             assert bias_space == "score", f"{bias_space=} needs sigmoid scores"
+             score_bias, routing_function = self.router_biases, None
+ 
++        layer_moe_inter = config.moe_intermediate_size
++        if tp_size > 1:
++            try:
++                from spark_nemochonk.pretrim_moe import (
++                    resolve_layer_moe_intermediate_size,
++                )
++                from vllm.distributed import get_tensor_model_parallel_rank
++
++                layer_moe_inter = resolve_layer_moe_intermediate_size(
++                    config, prefix, tp_size, get_tensor_model_parallel_rank()
++                )
++            except ImportError:
++                pass
++
+         self.experts = FusedMoEFactory(
+             num_experts=num_experts,
+             top_k=config.num_experts_per_tok,
+             hidden_size=latent_size,
+-            intermediate_size=config.moe_intermediate_size,
++            intermediate_size=layer_moe_inter,
+             renormalize=getattr(config, "norm_topk_prob", True),
+             quant_config=quant_config,
+             prefix=f"{prefix}.experts",
+@@ -376,7 +392,7 @@ class MistralLatentMoE(nn.Module):
+         )
+         self.shared_experts = ClampedReLU2FeedForward(
+             hidden_size=hidden_size,
+-            intermediate_size=config.moe_intermediate_size * num_shared,
++            intermediate_size=layer_moe_inter * num_shared,
+             clamp_scale=clamp_scale,
+             quant_config=quant_config,
+             prefix=f"{prefix}.shared_experts",

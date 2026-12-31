@@ -82,7 +82,9 @@ def test_tp3_nemochonk_trunk_and_lm_head_shapes_are_bf12_eligible() -> None:
     assert is_eligible_bf12_shape(lm_head_n_tp3, 5632)
 
     assert not is_eligible_bf12_shape(14 * 4, 5632)  # GDP w_decay_beta (56 < 256)
-    assert not is_eligible_bf12_shape(5632, 1536 // 4)  # TP=4 latent_up (K=384 < 512)
+    assert is_eligible_bf12_shape(5632, 1536 // 4)   # TP=4 latent_up (K=384 >= 128)
+    assert is_eligible_bf12_shape(5632, 1536 // 6)   # TP=6 latent_up (K=256 >= 128)
+    assert not is_eligible_bf12_shape(5632, 64)      # K=64 < min_k=128
 
 
 def test_install_bf12_trunk_hooks_skips_vision_and_gates() -> None:

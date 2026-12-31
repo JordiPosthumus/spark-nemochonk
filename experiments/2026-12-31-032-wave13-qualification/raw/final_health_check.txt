@@ -1,0 +1,15 @@
+checked_utc=2026-12-31T09:32:43Z
+health=200
+workers=[["ds41f-ring2", false, false, true, "deepseek-v4.1-flash-ultra", 0, "2026-12-31T09:32:43.936793+00:00"], ["ds41f-ring", false, false, true, "NemoChonkFlash", 0, "2026-12-31T03:04:06.921472+00:00"]]
+Spark6-lan=state=running image=sha256:877bee454aa277b718b7a64621cb2e71cbea4156cb3c5d28cd057b09a599aad0 tag=spark-nemochonk:0.1.2
+  rank_labels=sha256:877bee454aa277b718b7a64621cb2e71cbea4156cb3c5d28cd057b09a599aad0 version=0.1.2
+  gdm3=masked
+  clocks_temp=2177 MHz, 40
+Spark4=state=running image=sha256:877bee454aa277b718b7a64621cb2e71cbea4156cb3c5d28cd057b09a599aad0 tag=spark-nemochonk:0.1.2
+  rank_labels=sha256:877bee454aa277b718b7a64621cb2e71cbea4156cb3c5d28cd057b09a599aad0 version=0.1.2
+  gdm3=masked
+  clocks_temp=2177 MHz, 39
+Spark5=state=running image=sha256:5985dc7c0759315f189581e22bd82f4f13713b575bee224070112030ddeeb261 tag=spark-nemochonk:0.1.2
+  rank_labels=sha256:5985dc7c0759315f189581e22bd82f4f13713b575bee224070112030ddeeb261 version=0.1.2
+  gdm3=masked
+  clocks_temp=2190 MHz, 39

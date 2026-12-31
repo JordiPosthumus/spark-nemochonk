@@ -3,3 +3,11 @@
 63e5c683558848e2d53dc12f7a4c5f89383f2d27447763d8dd6508b29eddc3b5  0003-ring4-inline-cutthrough-and-poll-opt.patch
 cec11f4583fd20ef5671d42731d02597045156c935ccaf6f355b27ea780d5e9a  0004-lockless-cx7-thread-domain.patch
 6086b9a2b7cff6db1c2525c1a9d963fb251d9546c54b3ac05094c87e8c41add8  0005-direct-rdma-single-sys-fence-and-poll-backoff.patch
+3815c4af05f59ba5aecfd954a2eb5652d30296828c0e91fedd079b0bf0485c6a  0006-Honor-SPARKNET_ROCE_TIMEOUT_MS-in-DirectMesh-and-vLL.patch
+804765444090656c7e0e3554f3668771a1c958e5f1b133901ef78c983b569693  0007-Keep-the-ring4-DirectMesh-relay-on-a-bounded-idle-wa.patch
+741f29643977454694304b07816b6470c3889dfbd1bf7edbfb1e7886a86bb22f  0008-Keep-a-split-gather-s-chunks-from-overlapping.patch
+9994e0bc691323650b956946b8c9e02c1f6dc319f326639436ff6691ed7bf8d0  0009-Release-every-GPU-wait-when-the-DirectMesh-worker-fa.patch
+61f56852ec3af3c06524ffaf738dbde8c03538024efec87c0579a4177b0702b8  0010-Compare-every-collective-routing-setting-across-rank.patch
+e5e47973a9017a019e6cd2518ffa76b2d034d0aedf58ff84d0c58c7ccf19d289  0011-Remove-four-switches-that-never-leave-their-value.patch
+8ca791aceea8b29935bbabb89c8032c59c7977e4b3620c9cd22ed95f1eefab8e  0012-Release-the-DirectMesh-region-when-its-setup-fails.patch
+d518ce411429b62d4c20dca732800fbf74f3d3ace333820d3c6f3945af614856  0013-Lock-the-host-memory-that-kernels-read.patch

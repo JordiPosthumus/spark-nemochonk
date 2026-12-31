@@ -1,0 +1,6 @@
+checked_utc=2026-12-31T14:14:32Z
+Spark6-lan=true|spark-nemochonk:0.1.2|sha256:877bee454aa277b718b7a64621cb2e71cbea4156cb3c5d28cd057b09a599aad0|0.1.2
+Spark4=true|spark-nemochonk:0.1.2|sha256:877bee454aa277b718b7a64621cb2e71cbea4156cb3c5d28cd057b09a599aad0|0.1.2
+Spark5=true|spark-nemochonk:0.1.2|sha256:5985dc7c0759315f189581e22bd82f4f13713b575bee224070112030ddeeb261|0.1.2
+ring1={'drained': False, 'gateway_drained': False, 'load': 0, 'is_healthy': True, 'served_model': 'NemoChonkFlash'}
+ring2={'drained': False, 'gateway_drained': False, 'load': 0, 'is_healthy': True, 'served_model': 'deepseek-v4.1-flash-ultra'}

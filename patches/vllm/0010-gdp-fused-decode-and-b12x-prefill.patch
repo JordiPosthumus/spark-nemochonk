@@ -5,7 +5,7 @@ diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp.py b/vllm/models/mist
 index 813bce3..4706329 100644
 --- a/vllm/models/mistral/mistral_large5/nvidia/gdp.py
 +++ b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
-@@ -628,6 +628,182 @@ def _warmup_prefill_shapes(
+@@ -628,6 +628,223 @@ def _warmup_prefill_shapes(
      return shapes
  
  
@@ -39,6 +39,39 @@ index 813bce3..4706329 100644
 +)
 +
 +_B12X_GDP_PREFILL_CACHE: dict[tuple, tuple] = {}
++_B12X_GDP_INT32_IOTA: dict[torch.device, torch.Tensor] = {}
++
++
++def _b12x_gdp_row_contiguous(
++    t: torch.Tensor, *, align_16b: bool = False
++) -> torch.Tensor:
++    """Return t zero-copy when row-contiguous (and 16B-aligned for cp.async), else contiguous."""
++    if t.ndim >= 2:
++        row_elems = 1
++        inner_ok = True
++        for dim_i in range(t.ndim - 1, 0, -1):
++            if int(t.stride(dim_i)) != row_elems:
++                inner_ok = False
++                break
++            row_elems *= int(t.shape[dim_i])
++        if inner_ok and int(t.stride(0)) >= row_elems:
++            if not align_16b or (
++                (int(t.data_ptr()) & 15) == 0 and (int(t.stride(0)) & 7) == 0
++            ):
++                return t
++    return t.contiguous()
++
++
++def _b12x_gdp_scalar_i32(device: torch.device, value: int) -> torch.Tensor:
++    """Return a cached 1-element int32 device view [value] with 0 H2D syncs."""
++    if value < 0:
++        return torch.tensor([value], dtype=torch.int32, device=device)
++    iota = _B12X_GDP_INT32_IOTA.get(device)
++    need = max(16385, value + 1)
++    if iota is None or int(iota.numel()) < need:
++        iota = torch.arange(need, dtype=torch.int32, device=device)
++        _B12X_GDP_INT32_IOTA[device] = iota
++    return iota[value : value + 1]
 +
 +
 +def _run_b12x_gdp_prefill(
@@ -62,23 +95,31 @@ index 813bce3..4706329 100644
 +    from b12x.preparation.types import PreparedCall
 +    from b12x.sequence import gdp_prefill
 +
-+    q_c = q.contiguous()
-+    k_c = k.contiguous()
-+    v_c = v.contiguous()
-+    a_c = decay.contiguous()
-+    b_c = beta_logits.contiguous()
-+    cu_seqlens = prefill_starts.to(torch.int32).contiguous()
-+    final_idx = prefill_indices.to(torch.int32).contiguous()
++    q_c = _b12x_gdp_row_contiguous(q, align_16b=True)
++    k_c = _b12x_gdp_row_contiguous(k, align_16b=True)
++    v_c = _b12x_gdp_row_contiguous(v, align_16b=True)
++    a_c = _b12x_gdp_row_contiguous(decay)
++    b_c = _b12x_gdp_row_contiguous(beta_logits)
++    cu_seqlens = (
++        prefill_starts
++        if (prefill_starts.dtype == torch.int32 and prefill_starts.is_contiguous())
++        else prefill_starts.to(torch.int32).contiguous()
++    )
++    final_idx = (
++        prefill_indices
++        if (prefill_indices.dtype == torch.int32 and prefill_indices.is_contiguous())
++        else prefill_indices.to(torch.int32).contiguous()
++    )
 +    null_slot = int(NULL_BLOCK_ID)
-+    init_idx = torch.where(
-+        prefill_has_state, final_idx, torch.full_like(final_idx, null_slot)
-+    ).contiguous()
++    init_idx = torch.where(prefill_has_state, final_idx, null_slot)
++    if not init_idx.is_contiguous():
++        init_idx = init_idx.contiguous()
 +    num_tokens_i = int(q_c.shape[0])
 +    num_seqs_i = int(cu_seqlens.numel()) - 1
 +    device = q_c.device
-+    num_seqs_t = torch.tensor([num_seqs_i], dtype=torch.int32, device=device)
-+    num_tokens_t = torch.tensor([num_tokens_i], dtype=torch.int32, device=device)
-+    out_c = output if output.is_contiguous() else output.contiguous()
++    num_seqs_t = _b12x_gdp_scalar_i32(device, num_seqs_i)
++    num_tokens_t = _b12x_gdp_scalar_i32(device, num_tokens_i)
++    out_c = _b12x_gdp_row_contiguous(output, align_16b=True)
 +
 +    max_tokens = max(16384, num_tokens_i)
 +    max_seqs = max(64, num_seqs_i)
@@ -188,7 +229,7 @@ index 813bce3..4706329 100644
  def compute_log_decay(
      a_log: torch.Tensor,
      decay: torch.Tensor,
-@@ -674,7 +850,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+@@ -674,7 +891,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
          }
          self.vllm_config = vllm_config
          self._checkpoint_alignment = gdp_prefill_checkpoint_alignment(
@@ -197,7 +238,7 @@ index 813bce3..4706329 100644
          )
          self._checkpoint_exporter = MambaPrefillCheckpointExporter(
              state_len=self.conv_kernel_size - 1
-@@ -1059,7 +1235,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+@@ -1059,7 +1276,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
              return False
          return (
              self.conv_kernel_size == 4
@@ -209,7 +250,7 @@ index 813bce3..4706329 100644
              and self.local_v_heads * (1 + self.num_householder) <= MAX_NUM_LOGITS
              and not isinstance(self.w_decay_beta, BaseLayerWithLoRA)
              and not envs.VLLM_BATCH_INVARIANT
-@@ -1315,6 +1494,24 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+@@ -1315,6 +1535,24 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                  output,
              )
              return
@@ -234,7 +275,7 @@ index 813bce3..4706329 100644
          g, beta = self._gates(decay, beta_logits)
          output.copy_(
              gated_delta_net_decode(
-@@ -1442,6 +1639,55 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+@@ -1442,6 +1680,55 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                          ),
                      )
                  return

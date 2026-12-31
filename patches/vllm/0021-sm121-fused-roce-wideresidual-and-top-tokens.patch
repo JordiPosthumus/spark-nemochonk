@@ -1,0 +1,110 @@
+# Wire SM121 fused SparknetDirectHandle RoCE all_reduce + 3-stream FP32 WideResidual
+# + dual RMSNorm (`spark_nemochonk.fused_roce_wideresidual`) and expose `get_top_tokens`
+# on `MistralLarge5ForCausalLM` / `MistralLarge5ForConditionalGeneration` so greedy
+# steps dispatch directly to GPU-only `cert2_packet_argmax`.
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/all_reduce_wide_residual.py b/vllm/models/mistral/mistral_large5/nvidia/all_reduce_wide_residual.py
+index 6fc8019..46e4f97 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/all_reduce_wide_residual.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/all_reduce_wide_residual.py
+@@ -136,6 +136,17 @@ def is_fused_allreduce_wide_residual_enabled(
+ 
+     It is on for TP2 to TP8 without DCP or with DCP equal to TP.
+     """
++    try:
++        from spark_nemochonk.fused_roce_wideresidual import (
++            is_fused_roce_wideresidual_active,
++        )
++
++        if is_fused_roce_wideresidual_active(
++            hidden_size, tp_size=tp_size, dcp_size=dcp_size
++        ):
++            return True
++    except ImportError:
++        pass
+     if tp_size is not None:
+         if tp_size <= 1 or tp_size > 8:
+             return False
+@@ -211,6 +222,17 @@ def warmup_fused_allreduce_wide_residual(
+ ) -> bool:
+     """Eagerly allocate the symmetric-memory workspace and compile CuTe DSL
+     variants before vLLM starts CUDA graph capture."""
++    try:
++        from spark_nemochonk.fused_roce_wideresidual import (
++            warmup_fused_roce_wideresidual,
++        )
++
++        if warmup_fused_roce_wideresidual(
++            hidden_size=hidden_size, num_streams=num_streams
++        ):
++            return True
++    except ImportError:
++        pass
+     op = _get_or_create_workspace(hidden_size, num_streams)
+     if op is None:
+         return False
+@@ -284,9 +306,41 @@ def _fused_allreduce_wide_write_read_rms_norm(
+             quantize2,
+         )
+ 
++    try:
++        from spark_nemochonk.fused_roce_wideresidual import (
++            try_fused_roce_wide_write_read_rms_norm,
++        )
++
++        roce_outputs = try_fused_roce_wide_write_read_rms_norm(
++            streams=streams,
++            update=update,
++            extra_update=extra_update,
++            write_logit=write_logit,
++            retention_logit=retention_logit,
++            max_forget=max_forget,
++            read_logit=read_logit,
++            weight=weight,
++            eps=eps,
++            store_normed=store_normed,
++            quantize=quantize,
++            read_logit2=read_logit2,
++            weight2=weight2,
++            eps2=eps2,
++            store_normed2=store_normed2,
++            quantize2=quantize2,
++            alloc_outputs_fn=_fused_wide_write_read_rms_norm_fake,
++        )
++        if roce_outputs is not None:
++            return roce_outputs
++    except ImportError:
++        pass
++
+     op = (
+         _get_or_create_workspace(hidden_size, num_streams)
+         if (
++            torch.cuda.is_available()
++            and torch.cuda.get_device_capability()[0] == 10
++            and
+             streams.dtype == torch.float32
+             and update.dtype == torch.bfloat16
+             and weight.dtype == torch.bfloat16
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mistral/mistral_large5/nvidia/model.py
+index 899fd3d..e307eeb 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -894,6 +894,9 @@ class MistralLarge5ForCausalLM(
+     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
++    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
++
+     def _packed_weights_mapper(self) -> WeightsMapper:
+         stacked: dict[str, tuple[str, int | str]] = {}
+         for idx, spec in enumerate(self.model.layer_specs):
+@@ -1018,6 +1021,9 @@ class MistralLarge5ForConditionalGeneration(
+         )
+         self._sync_moe_metadata_from_language_model()
+ 
++    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return self.language_model.get_top_tokens(hidden_states)
++
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         from spark_nemochonk.tp_padding import pad_and_permute_nemochonk_vision_weights
+ 

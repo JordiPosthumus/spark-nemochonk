@@ -1,0 +1,4 @@
+bench_start=2026-12-31T07:46:51Z
+label=012-ref-wave13-a1 suite=tp3-triangle image_tag=spark-nemochonk:0.1.2 sha256:877bee454aa277b718b7a64621cb2e71cbea4156cb3c5d28cd057b09a599aad0
+bench_exit=0
+bench_end=2026-12-31T07:51:22Z

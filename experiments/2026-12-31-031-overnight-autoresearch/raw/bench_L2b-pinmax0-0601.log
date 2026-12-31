@@ -1,0 +1,6 @@
+running suite experiments/2026-12-31-031-overnight-autoresearch/screen-suite.json (sha256=a7a10f7bfc8b, label=L2b-pinmax0-0601) against http://192.168.100.215:8000 (model=NemoChonkFlash, shape=tp3-triangle)
+  decode_short: c=1 temp=0.0 ttft=781.14ms out=512 tok (reas=511) in 20.567s -> 24.89 tok/s agg (25.83 tok/s/stream decode)
+  prefill_8k: c=1 temp=0.0 ttft=9824.8ms out=256 tok (reas=255) in 19.114s -> 13.39 tok/s agg (27.45 tok/s/stream decode)
+  sampled_c1: c=1 temp=0.0 ttft=1280.01ms out=512 tok (reas=511) in 18.928s -> 27.05 tok/s agg (28.96 tok/s/stream decode)
+  sampled_c4: c=4 temp=0.0 ttft=7774.63ms out=2048 tok (reas=1917) in 37.441s -> 54.7 tok/s agg (17.26 tok/s/stream decode)
+wrote benchmark manifest: experiments/2026-12-31-031-overnight-autoresearch/raw/manifests/2026-12-31T060250Z-L2b-pinmax0-0601-screen-suite.json

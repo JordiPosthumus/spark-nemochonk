@@ -1,0 +1,18 @@
+started_utc=2026-12-31T13:16:14Z
+config=config/arm-012ref.local.json sha256=29086cdbb9da86d26a87b83bff52bca49d7ff442631ff907c25e9d6928cc006b
+shasum: /Users/jordiposthumus/SparkSetup/nemochonk-lanes/wave13-032-consolidated/tp3-triangle: No such file or directory
+suite=tp3-triangle sha256=
+git_head=4f3cfab2908170a675506508a10643dddd95b58f
+running_image=spark-nemochonk:0.1.2 sha256:877bee454aa277b718b7a64621cb2e71cbea4156cb3c5d28cd057b09a599aad0 label=0.1.2
+pre_bench_thermals_mC:
+Spark6-lan=39800
+Spark4=37800
+Spark5=38600
+pre_bench_clocks_and_temps:
+Spark6-lan=2177, [N/A], 37, 8.06
+Spark4=2177, [N/A], 36, 9.22
+Spark5=2190, [N/A], 36, 7.11
+bench_start=2026-12-31T13:16:23Z
+label=A0-ref-034 suite=tp3-triangle
+bench_exit=0
+finished_utc=2026-12-31T13:20:55Z

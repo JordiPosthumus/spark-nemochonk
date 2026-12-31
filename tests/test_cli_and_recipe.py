@@ -53,11 +53,63 @@ def test_all_recipe_shapes_resolve_with_zero_offline_problems() -> None:
         idx = args.index("--limit-mm-per-prompt")
         assert args[idx + 1] == "{}"
 
-        # Enforce spark_nemochonk plugin activation & lossless env invariants.
+        # Enforce spark_nemochonk 0.3.2 Wave-12 image, plugin activation & lossless env invariants.
+        assert cluster["container"]["image"] == "spark-nemochonk:0.3.2"
+        assert (
+            cluster["container"]["expected_labels"][
+                "local.spark-nemochonk.spark_nemochonk.version"
+            ]
+            == "0.3.2"
+        )
+        assert (
+            cluster["container"]["expected_labels"][
+                "local.spark-nemochonk.sparknet.tree"
+            ]
+            == "b0b7e7af830412b30c07bb52340aed065f59792f"
+        )
         env0 = expected_environment(cluster, nodes["nodes"][0])
         assert env0["VLLM_PLUGINS"] == "spark_nemochonk"
+        assert env0["VLLM_HUMMING_BATCH_INVARIANT"] == "1"
         assert env0["VLLM_NEMOCHONK_BF12_TRUNK"] == "1"
         assert env0["VLLM_NEMOCHONK_BF12_VERIFY"] == "1"
+        assert env0["VLLM_NEMOCHONK_BF12_AOT_GEMV"] == "1"
+        assert env0["VLLM_NEMOCHONK_BF12_AOT_GEMV_STREAM_L2"] == "1"
+        assert env0["VLLM_NEMOCHONK_BF12_TC_GEMM"] == "1"
+        assert env0["VLLM_NEMOCHONK_FUSED_ROCE_WIDERESIDUAL"] == "1"
+        assert env0["VLLM_NEMOCHONK_L2_PREFETCH_MAX_TOKENS"] == "16"
+        assert env0["VLLM_NEMOCHONK_CERT2_MAX_M"] == "64"
+        assert env0["VLLM_NEMOCHONK_EARNED_DRAFT_DEPTH"] == "0"
+        assert env0["VLLM_NEMOCHONK_EOS_DRAFT_STOP"] == "0"
+        assert env0["VLLM_NEMOCHONK_BF12_W2_ZEROSKIP"] == "0"
+        assert env0["VLLM_NEMOCHONK_L2_PREFETCH_WO_MB"] == "0"
+        assert env0["VLLM_NEMOCHONK_FUSED_LATENT_MOE_UP"] == "1"
+        assert env0["VLLM_NEMOCHONK_SM121_INDEXER_PROLOGUE"] == "1"
+        assert env0["VLLM_NEMOCHONK_SM121_INDEXER_TP_SHARD"] == "1"
+        assert env0["VLLM_NEMOCHONK_ZERO_SKIP_ACTIVE_TILE_MAX_ROWS"] == "256"
+        # Wave-13 13B crossover: the real cluster-loaded config must keep the SIMT
+        # threshold at 16 so M=17..48 dispatches to the TMA Tensor-Core path, not 48.
+        assert env0["VLLM_NEMOCHONK_ZERO_SKIP_ROWS"] == "16"
+        assert env0["VLLM_NEMOCHONK_ZERO_SKIP_TC_FC2"] == "1"
+        assert raw_recipe["environment"]["VLLM_NEMOCHONK_ZERO_SKIP_ROWS"] == "16"
+        # Wave-13 13A/13D flags that previously defaulted to 1 only in code must be explicit:
+        assert env0["VLLM_NEMOCHONK_AOT_LOCAL_WIDERESIDUAL"] == "1"
+        assert env0["VLLM_NEMOCHONK_FUSED_TRUNK_PROLOGUE"] == "1"
+        assert env0["VLLM_NEMOCHONK_CERT2_LOCAL_ARGMAX"] == "1"
+        assert env0["VLLM_NEMOCHONK_SM121_TMA_CERT2"] == "1"
+        assert env0["VLLM_NEMOCHONK_CERT2_SPARSE_RESET"] == "1"
+        assert env0["VLLM_NEMOCHONK_INPLACE_DRAFT_META"] == "1"
+        assert env0["VLLM_NEMOCHONK_MTP_SHARED_CERT2"] == "0"
+        assert env0["VLLM_NEMOCHONK_DEEP_PROMPT_PACING"] == "1"
+        assert env0["VLLM_NEMOCHONK_TRIM_PADDED_MOE"] == "1"
+        assert env0["VLLM_NEMOCHONK_DIRECT_SHARD_LOAD"] == "1"
+        assert env0["VLLM_NEMOCHONK_BF12_VIT"] == "1"
+        assert env0["VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB"] == "0"
+        assert env0["VLLM_NEMOCHONK_L2_PIN_STREAMS"] == "0"
+        assert env0["VLLM_NEMOCHONK_L2_PIN_STREAMS_MAX_M"] == "48"
+        assert env0["VLLM_NEMOCHONK_MOE_DOORBELL_FIRST"] == "1"
+        assert env0["VLLM_NEMOCHONK_SP_RESIDUAL_MIN_TOKENS"] == "512"
+        assert env0["VLLM_NEMOCHONK_SP_RESIDUAL_PREFILL"] == "1"
+        assert env0["VLLM_NEMOCHONK_SP_RS_MODE"] == "sparknet_0ulp"
         assert "VLLM_ML5_TRUNK" not in env0  # Never enable lossy MXFP8 trunk!
         assert "VLLM_ML5_DENSE_DECODE_BITS" not in env0  # Never enable lossy 6-bit shadow trunk!
 
@@ -84,9 +136,32 @@ def test_tp3_triangle_sparknet_roce_rendering_and_worker_headless() -> None:
 
 
 def test_kv_capacity_tp3_exceeds_one_million_tokens() -> None:
-    cap = kv_capacity.estimate_capacity(9663676416, tp_size=3, max_num_seqs=16)
-    assert cap["approx_token_capacity"] > 1_048_576
-    assert cap["full_max_len_contexts"] >= 1.0
+    raw_recipe = json.loads((ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
+    tri_sizing = recipe.resolve(raw_recipe, "tp3-triangle")["sizing"]
+    assert tri_sizing["kv_cache_memory_bytes"] == 12884901888
+    assert tri_sizing["max_num_seqs"] == 24
+    assert tri_sizing["max_model_len"] == 1048576
+
+    cap_tri = kv_capacity.estimate_capacity(
+        tri_sizing["kv_cache_memory_bytes"],
+        tp_size=3,
+        max_num_seqs=tri_sizing["max_num_seqs"],
+        max_model_len=tri_sizing["max_model_len"],
+    )
+    assert cap_tri["approx_token_capacity"] > 1_048_576
+    assert cap_tri["full_max_len_contexts"] >= 1.30
+
+    tri_4k_sizing = recipe.resolve(raw_recipe, "tp3-triangle-4k")["sizing"]
+    assert tri_4k_sizing["kv_cache_memory_bytes"] == 11274289152
+    assert tri_4k_sizing["max_model_len"] == 1048576
+    cap_4k = kv_capacity.estimate_capacity(
+        tri_4k_sizing["kv_cache_memory_bytes"],
+        tp_size=3,
+        max_num_seqs=tri_4k_sizing["max_num_seqs"],
+        max_model_len=tri_4k_sizing["max_model_len"],
+    )
+    assert cap_4k["approx_token_capacity"] > 1_048_576
+    assert cap_4k["full_max_len_contexts"] >= 1.15
 
 
 def test_bin_spark_cli_commands(capsys: pytest.CaptureFixture[str]) -> None:
@@ -100,12 +175,16 @@ def test_bin_spark_cli_commands(capsys: pytest.CaptureFixture[str]) -> None:
     assert "shape=tp4-ring" in out_tp4
     assert "doctor OK" in out_tp4
 
-    assert spark_main(["render", "dgx1"]) == 0
+    ns = type("Args", (), {"cluster_config": None, "shape": "tp3-triangle", "nodes_config": None})()
+    _, nodes, _ = configuration(ns)
+    by_rank = {n["rank"]: n for n in nodes["nodes"]}
+
+    assert spark_main(["render", by_rank[0]["name"]]) == 0
     rendered_head = capsys.readouterr().out
     assert "docker run -d --name spark-nemochonk" in rendered_head
     assert "--tensor-parallel-size 3" in rendered_head
 
-    assert spark_main(["render", "dgx2"]) == 0
+    assert spark_main(["render", by_rank[1]["name"]]) == 0
     rendered_worker = capsys.readouterr().out
     assert "--headless" in rendered_worker
 

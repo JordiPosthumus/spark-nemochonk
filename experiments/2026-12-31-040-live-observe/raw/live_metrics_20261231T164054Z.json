@@ -1,0 +1,714 @@
+{
+  "rows": [
+    {
+      "t": "2026-12-31T16:39:33+00:00",
+      "interval_s": 10.0,
+      "prompt_tokens_total": 0.0,
+      "generation_tokens_total": 265.0,
+      "prompt_tokens_cached_total": 0.0,
+      "request_success_total": 0.0,
+      "spec_decode_num_drafts_total": 121.0,
+      "spec_decode_num_draft_tokens_total": 363.0,
+      "spec_decode_num_accepted_tokens_total": 144.0,
+      "spec_decode_num_accepted_tokens_per_pos_total": 144.0,
+      "running": 1.0,
+      "waiting": 0.0,
+      "kv_cache_perc": 0.7571801566579635
+    },
+    {
+      "t": "2026-12-31T16:39:43+00:00",
+      "interval_s": 10.0,
+      "prompt_tokens_total": 0.0,
+      "generation_tokens_total": 390.0,
+      "prompt_tokens_cached_total": 0.0,
+      "request_success_total": 0.0,
+      "spec_decode_num_drafts_total": 120.0,
+      "spec_decode_num_draft_tokens_total": 360.0,
+      "spec_decode_num_accepted_tokens_total": 270.0,
+      "spec_decode_num_accepted_tokens_per_pos_total": 270.0,
+      "running": 1.0,
+      "waiting": 0.0,
+      "kv_cache_perc": 0.7571801566579635
+    },
+    {
+      "t": "2026-12-31T16:39:54+00:00",
+      "interval_s": 10.0,
+      "prompt_tokens_total": 0.0,
+      "generation_tokens_total": 410.0,
+      "prompt_tokens_cached_total": 0.0,
+      "request_success_total": 0.0,
+      "spec_decode_num_drafts_total": 120.0,
+      "spec_decode_num_draft_tokens_total": 360.0,
+      "spec_decode_num_accepted_tokens_total": 290.0,
+      "spec_decode_num_accepted_tokens_per_pos_total": 290.0,
+      "running": 1.0,
+      "waiting": 0.0,
+      "kv_cache_perc": 0.7578328981723238
+    },
+    {
+      "t": "2026-12-31T16:40:04+00:00",
+      "interval_s": 10.0,
+      "prompt_tokens_total": 0.0,
+      "generation_tokens_total": 62.0,
+      "prompt_tokens_cached_total": 0.0,
+      "request_success_total": 1.0,
+      "spec_decode_num_drafts_total": 18.0,
+      "spec_decode_num_draft_tokens_total": 54.0,
+      "spec_decode_num_accepted_tokens_total": 44.0,
+      "spec_decode_num_accepted_tokens_per_pos_total": 44.0,
+      "running": 0.0,
+      "waiting": 0.0,
+      "kv_cache_perc": 0.0
+    },
+    {
+      "t": "2026-12-31T16:40:14+00:00",
+      "interval_s": 10.0,
+      "prompt_tokens_total": 0.0,
+      "generation_tokens_total": 0.0,
+      "prompt_tokens_cached_total": 0.0,
+      "request_success_total": 0.0,
+      "spec_decode_num_drafts_total": 0.0,
+      "spec_decode_num_draft_tokens_total": 0.0,
+      "spec_decode_num_accepted_tokens_total": 0.0,
+      "spec_decode_num_accepted_tokens_per_pos_total": 0.0,
+      "running": 1.0,
+      "waiting": 0.0,
+      "kv_cache_perc": 0.7610966057441253
+    },
+    {
+      "t": "2026-12-31T16:40:24+00:00",
+      "interval_s": 10.0,
+      "prompt_tokens_total": 803361.0,
+      "generation_tokens_total": 226.0,
+      "prompt_tokens_cached_total": 801152.0,
+      "request_success_total": 0.0,
+      "spec_decode_num_drafts_total": 120.0,
+      "spec_decode_num_draft_tokens_total": 360.0,
+      "spec_decode_num_accepted_tokens_total": 105.0,
+      "spec_decode_num_accepted_tokens_per_pos_total": 105.0,
+      "running": 1.0,
+      "waiting": 0.0,
+      "kv_cache_perc": 0.7558746736292428
+    },
+    {
+      "t": "2026-12-31T16:40:34+00:00",
+      "interval_s": 10.0,
+      "prompt_tokens_total": 0.0,
+      "generation_tokens_total": 267.0,
+      "prompt_tokens_cached_total": 0.0,
+      "request_success_total": 0.0,
+      "spec_decode_num_drafts_total": 120.0,
+      "spec_decode_num_draft_tokens_total": 360.0,
+      "spec_decode_num_accepted_tokens_total": 147.0,
+      "spec_decode_num_accepted_tokens_per_pos_total": 147.0,
+      "running": 1.0,
+      "waiting": 0.0,
+      "kv_cache_perc": 0.7558746736292428
+    },
+    {
+      "t": "2026-12-31T16:40:44+00:00",
+      "interval_s": 10.0,
+      "prompt_tokens_total": 0.0,
+      "generation_tokens_total": 232.0,
+      "prompt_tokens_cached_total": 0.0,
+      "request_success_total": 0.0,
+      "spec_decode_num_drafts_total": 120.0,
+      "spec_decode_num_draft_tokens_total": 360.0,
+      "spec_decode_num_accepted_tokens_total": 112.0,
+      "spec_decode_num_accepted_tokens_per_pos_total": 112.0,
+      "running": 1.0,
+      "waiting": 0.0,
+      "kv_cache_perc": 0.7591383812010444
+    },
+    {
+      "t": "2026-12-31T16:40:54+00:00",
+      "interval_s": 10.0,
+      "prompt_tokens_total": 0.0,
+      "generation_tokens_total": 271.0,
+      "prompt_tokens_cached_total": 0.0,
+      "request_success_total": 0.0,
+      "spec_decode_num_drafts_total": 120.0,
+      "spec_decode_num_draft_tokens_total": 360.0,
+      "spec_decode_num_accepted_tokens_total": 151.0,
+      "spec_decode_num_accepted_tokens_per_pos_total": 151.0,
+      "running": 1.0,
+      "waiting": 0.0,
+      "kv_cache_perc": 0.7591383812010444
+    }
+  ],
+  "totals": {
+    "prompt_tokens_total": 803361.0,
+    "generation_tokens_total": 2123.0,
+    "prompt_tokens_cached_total": 801152.0,
+    "request_success_total": 1.0,
+    "spec_decode_num_drafts_total": 859.0,
+    "spec_decode_num_draft_tokens_total": 2577.0,
+    "spec_decode_num_accepted_tokens_total": 1263.0,
+    "spec_decode_num_accepted_tokens_per_pos_total": 1263.0
+  },
+  "accept_rate": 0.490104772991851,
+  "accepted_per_draft": 1.470314318975553,
+  "cache_hit_fraction": 0.9972503021680166,
+  "generation_tokens": 2123.0,
+  "lifetime_per_position_acceptance": {
+    "0": 0.659,
+    "1": 0.407,
+    "2": 0.242
+  },
+  "histograms": {
+    "request_prompt_tokens": {
+      "count": 12.0,
+      "sum": 9449986.0,
+      "p50": 1000000.0,
+      "p90": 1000000.0,
+      "p99": 1000000.0,
+      "buckets": [
+        [
+          "1.0",
+          0.0
+        ],
+        [
+          "2.0",
+          0.0
+        ],
+        [
+          "5.0",
+          0.0
+        ],
+        [
+          "10.0",
+          0.0
+        ],
+        [
+          "20.0",
+          0.0
+        ],
+        [
+          "50.0",
+          0.0
+        ],
+        [
+          "100.0",
+          0.0
+        ],
+        [
+          "200.0",
+          0.0
+        ],
+        [
+          "500.0",
+          0.0
+        ],
+        [
+          "1000.0",
+          0.0
+        ],
+        [
+          "2000.0",
+          0.0
+        ],
+        [
+          "5000.0",
+          0.0
+        ],
+        [
+          "10000.0",
+          0.0
+        ],
+        [
+          "20000.0",
+          0.0
+        ],
+        [
+          "50000.0",
+          0.0
+        ],
+        [
+          "100000.0",
+          0.0
+        ],
+        [
+          "200000.0",
+          0.0
+        ],
+        [
+          "500000.0",
+          0.0
+        ],
+        [
+          "1e+06",
+          12.0
+        ],
+        [
+          "+Inf",
+          12.0
+        ]
+      ]
+    },
+    "request_generation_tokens": {
+      "count": 12.0,
+      "sum": 13712.0,
+      "p50": 2000.0,
+      "p90": 2000.0,
+      "p99": 5000.0,
+      "buckets": [
+        [
+          "1.0",
+          0.0
+        ],
+        [
+          "2.0",
+          0.0
+        ],
+        [
+          "5.0",
+          0.0
+        ],
+        [
+          "10.0",
+          0.0
+        ],
+        [
+          "20.0",
+          0.0
+        ],
+        [
+          "50.0",
+          0.0
+        ],
+        [
+          "100.0",
+          0.0
+        ],
+        [
+          "200.0",
+          1.0
+        ],
+        [
+          "500.0",
+          1.0
+        ],
+        [
+          "1000.0",
+          5.0
+        ],
+        [
+          "2000.0",
+          11.0
+        ],
+        [
+          "5000.0",
+          12.0
+        ],
+        [
+          "10000.0",
+          12.0
+        ],
+        [
+          "20000.0",
+          12.0
+        ],
+        [
+          "50000.0",
+          12.0
+        ],
+        [
+          "100000.0",
+          12.0
+        ],
+        [
+          "200000.0",
+          12.0
+        ],
+        [
+          "500000.0",
+          12.0
+        ],
+        [
+          "1e+06",
+          12.0
+        ],
+        [
+          "+Inf",
+          12.0
+        ]
+      ]
+    },
+    "time_to_first_token_seconds": {
+      "count": 13.0,
+      "sum": 1121.7982904911041,
+      "p50": 5.0,
+      "p90": 40.0,
+      "p99": 2560.0,
+      "buckets": [
+        [
+          "0.001",
+          0.0
+        ],
+        [
+          "0.005",
+          0.0
+        ],
+        [
+          "0.01",
+          0.0
+        ],
+        [
+          "0.02",
+          0.0
+        ],
+        [
+          "0.04",
+          0.0
+        ],
+        [
+          "0.06",
+          0.0
+        ],
+        [
+          "0.08",
+          0.0
+        ],
+        [
+          "0.1",
+          0.0
+        ],
+        [
+          "0.25",
+          0.0
+        ],
+        [
+          "0.5",
+          0.0
+        ],
+        [
+          "0.75",
+          0.0
+        ],
+        [
+          "1.0",
+          0.0
+        ],
+        [
+          "2.5",
+          0.0
+        ],
+        [
+          "5.0",
+          7.0
+        ],
+        [
+          "7.5",
+          10.0
+        ],
+        [
+          "10.0",
+          10.0
+        ],
+        [
+          "20.0",
+          11.0
+        ],
+        [
+          "40.0",
+          12.0
+        ],
+        [
+          "80.0",
+          12.0
+        ],
+        [
+          "160.0",
+          12.0
+        ],
+        [
+          "640.0",
+          12.0
+        ],
+        [
+          "2560.0",
+          13.0
+        ],
+        [
+          "+Inf",
+          13.0
+        ]
+      ]
+    },
+    "inter_token_latency_seconds": {
+      "count": 6369.0,
+      "sum": 532.9136783179711,
+      "p50": 0.1,
+      "p90": 0.1,
+      "p99": 0.1,
+      "buckets": [
+        [
+          "0.01",
+          0.0
+        ],
+        [
+          "0.025",
+          0.0
+        ],
+        [
+          "0.05",
+          0.0
+        ],
+        [
+          "0.075",
+          0.0
+        ],
+        [
+          "0.1",
+          6328.0
+        ],
+        [
+          "0.15",
+          6357.0
+        ],
+        [
+          "0.2",
+          6364.0
+        ],
+        [
+          "0.3",
+          6369.0
+        ],
+        [
+          "0.4",
+          6369.0
+        ],
+        [
+          "0.5",
+          6369.0
+        ],
+        [
+          "0.75",
+          6369.0
+        ],
+        [
+          "1.0",
+          6369.0
+        ],
+        [
+          "2.5",
+          6369.0
+        ],
+        [
+          "5.0",
+          6369.0
+        ],
+        [
+          "7.5",
+          6369.0
+        ],
+        [
+          "10.0",
+          6369.0
+        ],
+        [
+          "20.0",
+          6369.0
+        ],
+        [
+          "40.0",
+          6369.0
+        ],
+        [
+          "80.0",
+          6369.0
+        ],
+        [
+          "+Inf",
+          6369.0
+        ]
+      ]
+    },
+    "e2e_request_latency_seconds": {
+      "count": 12.0,
+      "sum": 1606.58465051651,
+      "p50": 50.0,
+      "p90": 120.0,
+      "p99": 1920.0,
+      "buckets": [
+        [
+          "0.3",
+          0.0
+        ],
+        [
+          "0.5",
+          0.0
+        ],
+        [
+          "0.8",
+          0.0
+        ],
+        [
+          "1.0",
+          0.0
+        ],
+        [
+          "1.5",
+          0.0
+        ],
+        [
+          "2.0",
+          0.0
+        ],
+        [
+          "2.5",
+          0.0
+        ],
+        [
+          "5.0",
+          0.0
+        ],
+        [
+          "10.0",
+          1.0
+        ],
+        [
+          "15.0",
+          1.0
+        ],
+        [
+          "20.0",
+          1.0
+        ],
+        [
+          "30.0",
+          3.0
+        ],
+        [
+          "40.0",
+          5.0
+        ],
+        [
+          "50.0",
+          6.0
+        ],
+        [
+          "60.0",
+          8.0
+        ],
+        [
+          "120.0",
+          11.0
+        ],
+        [
+          "240.0",
+          11.0
+        ],
+        [
+          "480.0",
+          11.0
+        ],
+        [
+          "960.0",
+          11.0
+        ],
+        [
+          "1920.0",
+          12.0
+        ],
+        [
+          "7680.0",
+          12.0
+        ],
+        [
+          "+Inf",
+          12.0
+        ]
+      ]
+    },
+    "request_time_per_output_token_seconds": {
+      "count": 12.0,
+      "sum": 0.41714297943061623,
+      "p50": 0.05,
+      "p90": 0.05,
+      "p99": 0.05,
+      "buckets": [
+        [
+          "0.01",
+          0.0
+        ],
+        [
+          "0.025",
+          0.0
+        ],
+        [
+          "0.05",
+          12.0
+        ],
+        [
+          "0.075",
+          12.0
+        ],
+        [
+          "0.1",
+          12.0
+        ],
+        [
+          "0.15",
+          12.0
+        ],
+        [
+          "0.2",
+          12.0
+        ],
+        [
+          "0.3",
+          12.0
+        ],
+        [
+          "0.4",
+          12.0
+        ],
+        [
+          "0.5",
+          12.0
+        ],
+        [
+          "0.75",
+          12.0
+        ],
+        [
+          "1.0",
+          12.0
+        ],
+        [
+          "2.5",
+          12.0
+        ],
+        [
+          "5.0",
+          12.0
+        ],
+        [
+          "7.5",
+          12.0
+        ],
+        [
+          "10.0",
+          12.0
+        ],
+        [
+          "20.0",
+          12.0
+        ],
+        [
+          "40.0",
+          12.0
+        ],
+        [
+          "80.0",
+          12.0
+        ],
+        [
+          "+Inf",
+          12.0
+        ]
+      ]
+    }
+  }
+}

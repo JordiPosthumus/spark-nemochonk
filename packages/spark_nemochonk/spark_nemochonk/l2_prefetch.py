@@ -4,8 +4,10 @@
 Adapted from Christopher Owen's `spark-ds41f` L2 prefetch design (Apache-2.0) for
 Mistral 5 Flash / NemoChonk's 52-block hybrid GDP/DSA + Latent-Shortcut-MoE trunk:
 - Uses AoT-compiled `/opt/spark-nemochonk/libl2_prefetch.so` (`cp.async.bulk.prefetch.L2`
-  with `L2::evict_last`, `1` CTA, `64 KiB` chunks, `128 KiB` burst + `200 ns`
-  `%globaltimer` pacing) so serving workers incur zero runtime JIT heap.
+  with `L2::evict_last`, `4` strided CTAs, `64 KiB` chunks, `128 KiB` burst + `200 ns`
+  `%globaltimer` pacing, modeled on Christopher Owen's `spark-ds41f`
+  `l2_prefetch_kernel.py` @ `489e71f58`) so `12–16 MiB` finishes in `~10–14 µs`
+  inside the `13–18 µs` 1-hop `tp3-triangle` RoCE wire window with zero runtime JIT heap.
 - Prefetches `_bf12_csr_weight.packed_dense` (which `b12x` reads with
   `ld.global.nc.L1::no_allocate.L2::evict_first`, automatically demoting consumed
   lines!) during the ~92 pure-idle RoCE `all_reduce` windows (`FFN` before
@@ -32,6 +34,7 @@ _CHUNK_BYTES = 65536
 _SLICE_BYTES = 65536
 _BURST_CHUNKS = 2
 _PACE_NS = 200
+_DEFAULT_CTAS = 4
 
 Segment = tuple[str, int, int]  # (name, ptr, nbytes)
 
@@ -46,7 +49,25 @@ def is_l2_prefetch_enabled() -> bool:
 
 
 def l2_prefetch_max_tokens() -> int:
-    return int(os.environ.get("VLLM_NEMOCHONK_L2_PREFETCH_MAX_TOKENS", "64"))
+    return int(os.environ.get("VLLM_NEMOCHONK_L2_PREFETCH_MAX_TOKENS", "16"))
+
+
+def l2_persist_reset_threshold_tokens() -> int:
+    """Return prefill reset threshold (`max(l2_prefetch_max_tokens, l2_pin_streams_max_tokens)` = `48`)."""
+    from .fused_roce_wideresidual import (
+        is_l2_pin_streams_enabled,
+        l2_pin_streams_max_tokens,
+    )
+
+    thr = l2_prefetch_max_tokens()
+    if is_l2_pin_streams_enabled():
+        thr = max(thr, l2_pin_streams_max_tokens())
+    return thr
+
+
+def l2_prefetch_num_ctas() -> int:
+    raw = int(os.environ.get("VLLM_NEMOCHONK_L2_PREFETCH_CTAS", str(_DEFAULT_CTAS)))
+    return max(1, min(48, raw))
 
 
 def _budget_bytes(env_name: str, default_mb: float) -> int:
@@ -77,11 +98,12 @@ def load_l2pf_lib() -> ctypes.CDLL | None:
         lib = ctypes.CDLL(path)
         lib.l2pf_abi_version.argtypes = []
         lib.l2pf_abi_version.restype = ctypes.c_int
-        if lib.l2pf_abi_version() != 1:
+        if lib.l2pf_abi_version() != 2:
             logger.warning("[l2_prefetch] ABI mismatch in %s", path)
             return None
         lib.l2pf_launch.argtypes = [
             ctypes.c_void_p,
+            ctypes.c_int,
             ctypes.c_int,
             ctypes.c_int,
             ctypes.c_int,
@@ -168,6 +190,13 @@ def extract_linear_segments(prefix: str, mod: Any) -> list[Segment]:
         push(f"{prefix}.cert2.s_w", getattr(cert2, "s_w", None))
         return out
 
+    colskip = getattr(mod, "_bf12_colskip_weight", None)
+    if colskip is not None:
+        push(f"{prefix}.bf12_colskip.sm_u8", getattr(colskip, "sm_u8", None))
+        push(f"{prefix}.bf12_colskip.exp4_u8", getattr(colskip, "exp4_u8", None))
+        push(f"{prefix}.bf12_colskip.csr_col_val", getattr(colskip, "csr_col_val", None))
+        return out
+
     bf12 = getattr(mod, "_bf12_csr_weight", None)
     if bf12 is not None:
         push(f"{prefix}.bf12.packed_dense", getattr(bf12, "packed_dense", None))
@@ -208,11 +237,18 @@ class L2PrefetchPlan:
 
     __slots__ = ("segs", "nseg", "total_bytes", "names")
 
-    def __init__(self, segments: list[Segment], device: Any) -> None:
+    def __init__(self, segments: list[Segment], device: Any = None) -> None:
         valid = [s for s in segments if s[2] >= 16 and (s[1] & 15) == 0]
         self.nseg = len(valid)
         self.total_bytes = sum(s[2] for s in valid)
         self.names = [f"{n}:{b / 1e6:.1f}MB" for n, _, b in valid]
+        if valid:
+            from .bf12_lossless import register_bf12_l2_prefetched_ptr
+
+            for _, ptr, nb in valid:
+                register_bf12_l2_prefetched_ptr(
+                    ptr, prefetched=True, prefetched_bytes=int(nb)
+                )
         if valid and torch is not None:
             flat = [v for _, ptr, nb in valid for v in (ptr, nb)]
             self.segs = torch.tensor(flat, dtype=torch.int64, device=device)
@@ -247,10 +283,16 @@ class L2Prefetcher:
     def maybe_reset_for_prefill(self, num_tokens: int) -> None:
         if (
             not self.persist_dirty
-            or num_tokens <= l2_prefetch_max_tokens()
-            or torch.cuda.is_current_stream_capturing()
+            or num_tokens <= l2_persist_reset_threshold_tokens()
+            or (torch is not None and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
         ):
             return
+        try:
+            from .fused_roce_wideresidual import reset_persisting_l2_stream_policy
+
+            reset_persisting_l2_stream_policy(self.device)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             from cuda.bindings import driver as cu
 
@@ -279,6 +321,7 @@ class L2Prefetcher:
             _CHUNK_BYTES,
             _BURST_CHUNKS,
             _PACE_NS,
+            l2_prefetch_num_ctas(),
             ctypes.c_void_p(self.side.cuda_stream),
         )
         self.pending = True
@@ -298,8 +341,66 @@ def join_all_l2_prefetch() -> None:
         inst.join()
 
 
+def _attach_plan_to_linear(linear_mod: Any, plan: L2PrefetchPlan) -> None:
+    """Attach `L2PrefetchPlan` to `linear_mod` (with fallback forward hook if not BF12-proxied)."""
+    linear_mod._nemochonk_l2pf_plan = plan
+    qm = getattr(linear_mod, "quant_method", None)
+    if (
+        qm is not None
+        and qm.__class__.__name__ == "_BF12QuantMethodProxy"
+    ):
+        return
+    if getattr(linear_mod, "_nemochonk_l2pf_fwd_hooked", False):
+        return
+    reg_fn = getattr(linear_mod, "register_forward_hook", None)
+    if not callable(reg_fn):
+        return
+
+    def _post_linear_hook(mod: Any, inputs: tuple[Any, ...], _output: Any) -> None:
+        cur_plan = getattr(mod, "_nemochonk_l2pf_plan", None)
+        if cur_plan is None or not inputs or torch is None:
+            return
+        x = inputs[0]
+        if not isinstance(x, torch.Tensor) or not x.is_cuda or x.ndim < 1:
+            return
+        num_toks = int(x.reshape(-1, x.shape[-1]).shape[0]) if x.ndim >= 2 else int(x.shape[0])
+        L2Prefetcher.get(x.device).issue(cur_plan, num_toks)
+
+    reg_fn(_post_linear_hook)
+    linear_mod._nemochonk_l2pf_fwd_hooked = True
+
+
+def _attach_post_join_plan_to_moe(mlp_mod: Any, plan: L2PrefetchPlan) -> None:
+    """Attach `NEXT` `L2PrefetchPlan` AFTER `shared_experts` join (not on `routed_expert_up_proj`)."""
+    mlp_mod._nemochonk_l2pf_post_join_plan = plan
+    if getattr(mlp_mod, "_nemochonk_l2pf_post_join_hooked", False):
+        return
+    reg_fn = getattr(mlp_mod, "register_forward_hook", None)
+    if not callable(reg_fn):
+        return
+
+    def _post_moe_hook(mod: Any, inputs: tuple[Any, ...], _output: Any) -> None:
+        # When `wrapped_latent_moe_forward` executes its fused path, it issues
+        # `_nemochonk_l2pf_post_join_plan` right after `shared_experts` join and BEFORE
+        # `tensor_model_parallel_all_reduce(combined)`, marking `_nemochonk_l2pf_post_join_issued`.
+        if getattr(mod, "_nemochonk_l2pf_post_join_issued", False):
+            mod._nemochonk_l2pf_post_join_issued = False
+            return
+        cur_plan = getattr(mod, "_nemochonk_l2pf_post_join_plan", None)
+        if cur_plan is None or not inputs or torch is None:
+            return
+        x = inputs[0]
+        if not isinstance(x, torch.Tensor) or not x.is_cuda or x.ndim < 1:
+            return
+        num_toks = int(x.reshape(-1, x.shape[-1]).shape[0]) if x.ndim >= 2 else int(x.shape[0])
+        L2Prefetcher.get(x.device).issue(cur_plan, num_toks)
+
+    reg_fn(_post_moe_hook)
+    mlp_mod._nemochonk_l2pf_post_join_hooked = True
+
+
 def install_model_l2_prefetch_hooks(model: Any, parent_for_lm_head: Any = None) -> bool:
-    """Lazily wire `FFN` and `NEXT` RoCE-window L2 prefetch hooks onto `MistralLarge5Model` / `MTPModel`."""
+    """Lazily wire `WO`, `FFN`, and `NEXT` L2 prefetch windows onto `MistralLarge5Model` / `MTPModel`."""
     if not is_l2_prefetch_enabled() or getattr(model, "_nemochonk_l2pf_hooked", False):
         return False
     layers_obj = getattr(model, "layers", None)
@@ -317,6 +418,7 @@ def install_model_l2_prefetch_hooks(model: Any, parent_for_lm_head: Any = None) 
             state["built"] = True
             return
 
+        wo_budget = _budget_bytes("VLLM_NEMOCHONK_L2_PREFETCH_WO_MB", 8.0)
         ffn_budget = _budget_bytes("VLLM_NEMOCHONK_L2_PREFETCH_FFN_MB", 16.0)
         next_budget = _budget_bytes("VLLM_NEMOCHONK_L2_PREFETCH_NEXT_MB", 14.0)
 
@@ -329,10 +431,56 @@ def install_model_l2_prefetch_hooks(model: Any, parent_for_lm_head: Any = None) 
             ordered_layers = [layers_obj[i] for i in range(start, end)]
 
         n_Plans = 0
+        n_wo_plans = 0
+
+        # MTP `model.eagle_linear` entry window: prefetch `layers.52.self_attn` (`qkv_proj` + `indexer.wq_b`)
+        # during `eagle_linear`'s RowParallel RoCE `all_reduce`!
+        eagle_lin = getattr(model, "eagle_linear", None)
+        if eagle_lin is not None and ordered_layers and next_budget > 0:
+            first_attn = getattr(ordered_layers[0], "self_attn", None)
+            eagle_segs: list[Segment] = []
+            if first_attn is not None:
+                if hasattr(first_attn, "wqkv_gate"):
+                    eagle_segs.extend(extract_linear_segments("MTP.L0.wqkv_gate", first_attn.wqkv_gate))
+                    eagle_segs.extend(
+                        extract_linear_segments("MTP.L0.w_decay_beta", getattr(first_attn, "w_decay_beta", None))
+                    )
+                elif hasattr(first_attn, "qkv_proj"):
+                    eagle_segs.extend(extract_linear_segments("MTP.L0.qkv_proj", first_attn.qkv_proj))
+                    ind0 = getattr(first_attn, "indexer", None)
+                    if ind0 is not None:
+                        eagle_segs.extend(
+                            extract_linear_segments("MTP.L0.wq_b", getattr(ind0, "wq_b", None))
+                        )
+            if eagle_segs:
+                eagle_plan = L2PrefetchPlan(take_budget(eagle_segs, next_budget), device)
+                if eagle_plan.nseg > 0:
+                    _attach_plan_to_linear(eagle_lin, eagle_plan)
+                    n_Plans += 1
+
         for idx, layer in enumerate(ordered_layers):
             attn = getattr(layer, "self_attn", None)
             o_proj = getattr(attn, "o_proj", None) if attn is not None else None
             mlp = getattr(layer, "mlp", None)
+
+            # 0) Mixer `WO` (`self_attn.o_proj`, ~7.22 MiB BF12 shard on the 40 GDP blocks
+            #    and 8 MB head on Sparse-MQA blocks) right before the recurrent GDP / attention core:
+            if attn is not None and o_proj is not None and wo_budget > 0:
+                wo_trigger = None
+                if hasattr(attn, "wqkv_gate"):
+                    wo_trigger = getattr(attn, "wqkv_gate", None)
+                elif hasattr(attn, "qkv_proj"):
+                    ind = getattr(attn, "indexer", None)
+                    ind_wqb = getattr(ind, "wq_b", None) if ind is not None else None
+                    wo_trigger = ind_wqb if ind_wqb is not None else getattr(attn, "qkv_proj", None)
+                if wo_trigger is not None:
+                    wo_segs = extract_linear_segments(f"L{idx}.o_proj", o_proj)
+                    if wo_segs:
+                        wo_plan = L2PrefetchPlan(take_budget(wo_segs, wo_budget), device)
+                        if wo_plan.nseg > 0:
+                            _attach_plan_to_linear(wo_trigger, wo_plan)
+                            n_Plans += 1
+                            n_wo_plans += 1
 
             # Build NEXT segment list (`next_layer` attention entry or `lm_head` on final layer):
             next_segs: list[Segment] = []
@@ -361,7 +509,7 @@ def install_model_l2_prefetch_hooks(model: Any, parent_for_lm_head: Any = None) 
             if mlp is None:
                 # Attention-only GDP block: o_proj's RoCE all_reduce IS the block-exit window -> issue NEXT!
                 if o_proj is not None and next_plan is not None and next_plan.nseg > 0:
-                    o_proj._nemochonk_l2pf_plan = next_plan
+                    _attach_plan_to_linear(o_proj, next_plan)
                     n_Plans += 1
             else:
                 # FFN/MoE block:
@@ -374,29 +522,56 @@ def install_model_l2_prefetch_hooks(model: Any, parent_for_lm_head: Any = None) 
                             f"L{idx}.down_proj", getattr(mlp, "routed_expert_down_proj", None)
                         )
                     )
+                    shared_exp = getattr(mlp, "shared_experts", None)
+                    if shared_exp is not None:
+                        ffn_segs.extend(
+                            extract_linear_segments(f"L{idx}.shared.w1", getattr(shared_exp, "w1", None))
+                        )
+                        ffn_segs.extend(
+                            extract_linear_segments(f"L{idx}.shared.w2", getattr(shared_exp, "w2", None))
+                        )
                 elif hasattr(mlp, "w1"):
                     ffn_segs.extend(extract_linear_segments(f"L{idx}.mlp.w1", mlp.w1))
+                    ffn_segs.extend(
+                        extract_linear_segments(f"L{idx}.mlp.w2", getattr(mlp, "w2", None))
+                    )
 
                 if o_proj is not None and ffn_segs and ffn_budget > 0:
                     ffn_plan = L2PrefetchPlan(take_budget(ffn_segs, ffn_budget), device)
                     if ffn_plan.nseg > 0:
-                        o_proj._nemochonk_l2pf_plan = ffn_plan
+                        _attach_plan_to_linear(o_proj, ffn_plan)
                         n_Plans += 1
 
-                # 2) Right before block-exit RoCE all_reduce (`routed_expert_up_proj` / `mlp.w2`), issue NEXT plan!
-                exit_linear = getattr(mlp, "routed_expert_up_proj", None) or getattr(mlp, "w2", None)
-                if exit_linear is not None and next_plan is not None and next_plan.nseg > 0:
-                    exit_linear._nemochonk_l2pf_plan = next_plan
-                    n_Plans += 1
+                # 2) Right before block-exit RoCE all_reduce, issue NEXT plan!
+                #    When `_overlap_shared_experts` is active on `MistralLatentMoE`, attach AFTER
+                #    `shared_experts` join (NOT on `routed_expert_up_proj`, which runs while
+                #    `shared_experts` is still streaming 43 MB at 100% DRAM BW!).
+                if next_plan is not None and next_plan.nseg > 0:
+                    if bool(getattr(mlp, "_overlap_shared_experts", False)) and hasattr(
+                        mlp, "routed_expert_up_proj"
+                    ):
+                        _attach_post_join_plan_to_moe(mlp, next_plan)
+                        n_Plans += 1
+                    else:
+                        exit_linear = getattr(mlp, "routed_expert_up_proj", None) or getattr(
+                            mlp, "w2", None
+                        )
+                        if exit_linear is not None:
+                            _attach_plan_to_linear(exit_linear, next_plan)
+                            n_Plans += 1
 
         state["built"] = True
         if n_Plans > 0:
             logger.info(
-                "[l2_prefetch] Installed %d SM121 paced bulk L2 prefetch windows across %d layers (FFN=%.0fMB, NEXT=%.0fMB).",
+                "[l2_prefetch] Installed %d SM121 paced bulk L2 prefetch windows across %d layers (WO=%d@%.0fMB, FFN=%.0fMB, NEXT=%.0fMB, ctas=%d, max_tokens=%d).",
                 n_Plans,
                 len(ordered_layers),
+                n_wo_plans,
+                wo_budget / 1e6,
                 ffn_budget / 1e6,
                 next_budget / 1e6,
+                l2_prefetch_num_ctas(),
+                l2_prefetch_max_tokens(),
             )
 
     orig_forward = model.forward
@@ -408,7 +583,11 @@ def install_model_l2_prefetch_hooks(model: Any, parent_for_lm_head: Any = None) 
         for a in (*args, *kwargs.values()):
             if torch is not None and isinstance(a, torch.Tensor) and a.is_cuda:
                 dev = a.device
-                num_tokens = int(a.shape[0]) if a.ndim >= 1 else 1
+                if a.ndim >= 1:
+                    # Handle 2D M-RoPE `positions` `[3, num_tokens]` (`shape[-1]`) vs 2D float `[num_tokens, H]` (`shape[0]`):
+                    num_tokens = int(a.shape[0]) if a.is_floating_point() else int(a.shape[-1])
+                else:
+                    num_tokens = 1
                 break
         if dev is not None:
             if not state["built"] and not torch.cuda.is_current_stream_capturing():
@@ -431,7 +610,9 @@ __all__ = [
     "install_model_l2_prefetch_hooks",
     "is_l2_prefetch_enabled",
     "join_all_l2_prefetch",
+    "l2_persist_reset_threshold_tokens",
     "l2_prefetch_max_tokens",
+    "l2_prefetch_num_ctas",
     "load_l2pf_lib",
     "take_budget",
     "tensor_segment",

@@ -1,0 +1,32 @@
+started_utc=2026-12-31T13:43:18Z
+config=config/arm-034-e6-draft-lmhead-mm16.local.json sha256=8460ccd650c9de1ba6864d7a800111f486e125f2245231bbd196417b60f6ffb0
+suite=tp3-triangle sha256=f383b92ecc56e9d3115a58d1342e07f60d6cd7984c0e25c23e6cab1cac66028a
+git_head=4f3cfab2908170a675506508a10643dddd95b58f
+gateway_status_before_boot:
+[{'id': 'ds41f-ring2', 'drained': False, 'gateway_drained': False, 'queued': 0, 'load': 0, 'is_healthy': True}, {'id': 'ds41f-ring', 'drained': True, 'gateway_drained': True, 'queued': 0, 'load': 0, 'is_healthy': True}]
+Spark6-lan=54300
+Spark4=52100
+Spark5=52000
+pre_boot_thermal_max_mC=54300
+pre_boot_clocks_and_temps:
+Spark6-lan=2184, [N/A], 50, 9.03
+Spark4=2177, [N/A], 49, 10.18
+Spark5=2190, [N/A], 48, 8.05
+loaded_images_before:
+Spark6-lan=sha256:878731378f1cf02a0e24e7d6510c4c289cec729c5cd4133c90a5f2b8a9dfa06c label=0.3.2
+Spark4=sha256:878731378f1cf02a0e24e7d6510c4c289cec729c5cd4133c90a5f2b8a9dfa06c label=0.3.2
+Spark5=sha256:508ef00dcb19a71c1212b26a10dad3d9ec0ae599d824ebb887e0b3763b49d35b label=0.3.2
+drain_proof_passes=2 external_tcp_8000=0
+startup_health=200
+loaded_images_after:
+Spark6-lan=sha256:878731378f1cf02a0e24e7d6510c4c289cec729c5cd4133c90a5f2b8a9dfa06c label=0.3.2
+Spark4=sha256:878731378f1cf02a0e24e7d6510c4c289cec729c5cd4133c90a5f2b8a9dfa06c label=0.3.2
+Spark5=sha256:508ef00dcb19a71c1212b26a10dad3d9ec0ae599d824ebb887e0b3763b49d35b label=0.3.2
+bench_start=2026-12-31T13:45:39Z
+bench E6-034-1343 suite=tp3-triangle
+bench_exit=0
+post_bench_clocks_and_temps:
+Spark6-lan=2184, [N/A], 51, 9.16
+Spark4=2177, [N/A], 49, 10.18
+Spark5=2190, [N/A], 49, 8.10
+finished_utc=2026-12-31T13:50:26Z

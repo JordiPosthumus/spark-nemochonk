@@ -5,9 +5,16 @@ case "$(getconf PAGESIZE)" in
   4096) swap=/swap.img ;;
   65536)
     swap=/swap-64k.img
-    # Avoid the PMD-sized THP reserve on the 64 KiB kernel. Keep the same
-    # minimum free-memory reserve as the original 4 KiB profile.
+    # Avoid the PMD-sized (512 MiB) THP reserve on the 64 KiB kernel while
+    # allowing opt-in MADV_HUGEPAGE 2 MiB (CONT_PTE order-5) mTHP folios.
+    # Keep the same minimum free-memory reserve as the original 4 KiB profile.
     echo never > /sys/kernel/mm/transparent_hugepage/enabled
+    if [ -w /sys/kernel/mm/transparent_hugepage/hugepages-524288kB/enabled ]; then
+      echo never > /sys/kernel/mm/transparent_hugepage/hugepages-524288kB/enabled
+    fi
+    if [ -w /sys/kernel/mm/transparent_hugepage/hugepages-2048kB/enabled ]; then
+      echo madvise > /sys/kernel/mm/transparent_hugepage/hugepages-2048kB/enabled
+    fi
     echo 45166 > /proc/sys/vm/min_free_kbytes
     ;;
   *) echo 'Unsupported base page size' >&2; exit 1 ;;

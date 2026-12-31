@@ -1,0 +1,11 @@
+running suite config/suites/tp3-triangle.json (sha256=f383b92ecc56, label=C2b-fusedoff-0410) against http://192.168.100.215:8000 (model=NemoChonkFlash, shape=tp3-triangle)
+  decode_short: c=1 temp=0.0 ttft=793.88ms out=512 tok (reas=511) in 51.847s -> 9.88 tok/s agg (10.01 tok/s/stream decode)
+  prefill_8k: c=1 temp=0.0 ttft=599.75ms out=256 tok (reas=255) in 26.312s -> 9.73 tok/s agg (9.92 tok/s/stream decode)
+  ctx_32k: c=1 temp=0.0 ttft=41176.21ms out=256 tok (reas=255) in 67.078s -> 3.82 tok/s agg (9.85 tok/s/stream decode)
+  ctx_128k: c=1 temp=0.0 ttft=220290.58ms out=256 tok (reas=255) in 246.664s -> 1.04 tok/s agg (9.67 tok/s/stream decode)
+  sampled_c1: c=1 temp=1.0 ttft=1286.47ms out=505 tok (reas=329) in 51.728s -> 9.76 tok/s agg (10.01 tok/s/stream decode)
+  sampled_c4: c=4 temp=1.0 ttft=4272.63ms out=2048 tok (reas=1950) in 71.163s -> 28.78 tok/s agg (7.64 tok/s/stream decode)
+  sampled_c8: c=8 temp=1.0 ttft=10985.33ms out=4096 tok (reas=4033) in 112.177s -> 36.51 tok/s agg (5.1 tok/s/stream decode)
+  sampled_c16: c=16 temp=1.0 ttft=19094.43ms out=8192 tok (reas=7797) in 177.474s -> 46.16 tok/s agg (3.29 tok/s/stream decode)
+wrote benchmark manifest: experiments/2026-12-31-031-overnight-autoresearch/raw/manifests/2026-12-31T040940Z-C2b-fusedoff-0410-tp3-triangle.json
+exit=0

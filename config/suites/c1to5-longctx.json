@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "name": "c1to5-longctx",
+  "description": "Diagnostic real-workload concurrency sweep for c1..c5 with long contexts and natural sampling. Focuses on c1 (primary) and c2..c5 (future admitted traffic); c16 is intentionally omitted. Not a qualification suite: tp3-triangle remains the gate/freeze reference.",
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "min_p": 0.005,
+  "cases": [
+    {
+      "id": "c1_decode_short",
+      "prompt_tokens": 512,
+      "max_tokens": 512,
+      "concurrency": 1
+    },
+    {
+      "id": "c1_ctx32k",
+      "prompt_tokens": 32768,
+      "max_tokens": 256,
+      "concurrency": 1
+    },
+    {
+      "id": "c1_ctx128k",
+      "prompt_tokens": 131072,
+      "max_tokens": 256,
+      "concurrency": 1
+    },
+    {
+      "id": "c2_ctx8k",
+      "prompt_tokens": 8192,
+      "max_tokens": 256,
+      "concurrency": 2
+    },
+    {
+      "id": "c3_ctx8k",
+      "prompt_tokens": 8192,
+      "max_tokens": 256,
+      "concurrency": 3
+    },
+    {
+      "id": "c4_ctx8k",
+      "prompt_tokens": 8192,
+      "max_tokens": 256,
+      "concurrency": 4
+    },
+    {
+      "id": "c5_ctx8k",
+      "prompt_tokens": 8192,
+      "max_tokens": 256,
+      "concurrency": 5
+    },
+    {
+      "id": "c4_decode_short",
+      "prompt_tokens": 512,
+      "max_tokens": 512,
+      "concurrency": 4
+    },
+    {
+      "id": "c5_decode_short",
+      "prompt_tokens": 512,
+      "max_tokens": 512,
+      "concurrency": 5
+    }
+  ]
+}

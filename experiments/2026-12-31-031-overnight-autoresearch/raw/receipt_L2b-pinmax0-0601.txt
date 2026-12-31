@@ -1,0 +1,17 @@
+started_utc=2026-12-31T06:00:13Z
+config=config/arm-sharedoff_l2pinmax0.local.json sha256=647f44928de6de80f22af7972fa8cf2f77d68d56fed850a6550446be1caaa364
+suite=experiments/2026-12-31-031-overnight-autoresearch/screen-suite.json sha256=a7a10f7bfc8b7b203bb063eb4c4afedb2eb9b9569fa7e2de62d2770a0dfeb42c
+git_head=9cd811e9a27fc1f2b413c0eadeaf928c53945a70
+gateway_status:
+[{'id': 'ds41f-ring2', 'drained': False, 'gateway_drained': False, 'queued': 0, 'load': 1, 'is_healthy': True}, {'id': 'ds41f-ring', 'drained': True, 'gateway_drained': True, 'queued': 0, 'load': 0, 'is_healthy': True}]
+external_tcp_8000=0
+pre_boot_thermals_mC:
+Spark6-lan=45900
+Spark4=43800
+Spark5=43800
+loaded_images_before:
+Spark6-lan=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark4=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark5=sha256:91bdcb49e8a49ac9b56bf8b075363e904ff7a60078b22d8d5e62d81932b64318 0.3.1
+bench_exit=0
+finished_utc=2026-12-31T06:04:27Z

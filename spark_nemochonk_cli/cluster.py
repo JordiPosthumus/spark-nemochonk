@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -23,10 +24,49 @@ from .config import (
     remote_shell,
     rendered_docker_command,
     repository_path,
+    served_model_names,
     ssh_options,
     transfer_target,
 )
 from .doctor import offline_problems
+from .guard_readiness import (
+    verify_api_readiness,
+    verify_guard_readiness_rank,
+)
+
+# Pre-start Hugetlb release & fail-closed guard modeled on Christopher Owen's
+# `christopherowen/spark-ds41f` commit `e8097166a` ("Refuse cluster start if
+# timed-out memory ordering still holds huge pages").
+PRE_START_HUGEPAGES_GUARD_SNIPPET = """
+if pgrep -f '[p]ython3 - --spark-order-free-memory' >/dev/null 2>&1 || [ "$(awk '/^HugePages_Total:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)" != "0" ]; then
+  sudo -n sh -c '
+    pkill -TERM -f "[p]ython3 - --spark-order-free-memory" 2>/dev/null || true
+    for _w in 1 2 3 4; do
+      pgrep -f "[p]ython3 - --spark-order-free-memory" >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+    pkill -KILL -f "[p]ython3 - --spark-order-free-memory" 2>/dev/null || true
+    for _k in 524288 32768 2048; do
+      p="/sys/kernel/mm/hugepages/hugepages-${_k}kB/nr_hugepages"
+      if [ -w "$p" ]; then echo 0 > "$p" 2>/dev/null || true; fi
+    done
+    for _w in $(seq 1 20); do
+      held=$(awk "/^HugePages_Total:/{print \\$2}" /proc/meminfo 2>/dev/null || echo 1)
+      if [ "${held:-1}" = "0" ]; then exit 0; fi
+      for _k in 524288 32768 2048; do
+        p="/sys/kernel/mm/hugepages/hugepages-${_k}kB/nr_hugepages"
+        if [ -w "$p" ]; then echo 0 > "$p" 2>/dev/null || true; fi
+      done
+      sleep 0.5
+    done
+  ' 2>/dev/null || true
+  held_now=$(awk '/^HugePages_Total:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  if [ "${held_now:-0}" != "0" ]; then
+    echo "ERROR: $(hostname): HugePages_Total=${held_now} still held; refusing start while unified memory is trapped in huge pages" >&2
+    exit 1
+  fi
+fi
+""".strip()
 
 
 def command_render(args: argparse.Namespace) -> int:
@@ -196,6 +236,53 @@ mkdir -p {shlex.quote(repo_dir + '/config')}
     return 0
 
 
+def _guard_status_paths(cname: str) -> tuple[str, str]:
+    return (
+        f"/var/tmp/spark-guard/{cname}-startup.json",
+        f"/var/tmp/spark-guard/{cname}-steady.json",
+    )
+
+
+def _unwind_started_attempt(
+    nodes: dict,
+    started_nodes: list[dict],
+    *,
+    cname: str,
+    repo_dir: str,
+) -> list[str]:
+    """Stop guard/containers created by this start attempt, preserving logs.
+
+    Only nodes confirmed started by the current attempt are touched; unrelated
+    pre-existing resources are never modified.  The gateway is intentionally
+    not resumed here: startup failed verification, so the ring must stay
+    unavailable to routing until an operator or recovery owner re-verifies it.
+    """
+    unit = f"{cname}-memguard.service"
+    failures: list[str] = []
+
+    def stop_one(node: dict) -> tuple[str, str | None]:
+        script = f"""
+set -u
+sudo -n systemctl stop {shlex.quote(unit)} >/dev/null 2>&1 || true
+sudo -n systemctl reset-failed {shlex.quote(unit)} >/dev/null 2>&1 || true
+pkill -f "[m]emguard[.]sh" >/dev/null 2>&1 || true
+if docker inspect {shlex.quote(cname)} >/dev/null 2>&1; then
+  mkdir -p /var/tmp/spark-logs
+  ts=$(date -u +%Y%m%dT%H%M%SZ)
+  docker logs --timestamps {shlex.quote(cname)} > "/var/tmp/spark-logs/${{ts}}-{cname}-$(hostname)-startup-failure.log" 2>&1 || true
+  docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true
+fi
+"""
+        res = remote_shell(nodes, node, script)
+        return node["name"], (res.stderr.strip() or res.stdout.strip() or None) if res.returncode != 0 else None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(started_nodes))) as pool:
+        for name, err in pool.map(stop_one, started_nodes):
+            if err:
+                failures.append(f"{name}: unwind failed ({err[:200]})")
+    return failures
+
+
 def command_cluster_start(args: argparse.Namespace) -> int:
     cluster, nodes, upstreams = configuration(args)
     errors, warnings = offline_problems(cluster, nodes, upstreams)
@@ -212,6 +299,19 @@ def command_cluster_start(args: argparse.Namespace) -> int:
     repo_dir = repository_path(cluster)
     cache_dir = host_path(cluster, "{checkout}/cache")
     host_cfg = cluster.get("host", {})
+    guard_start = repo_dir + "/scripts/memguard-start.sh"
+    guard_start_q = shlex.quote(guard_start)
+    cname_q = shlex.quote(cname)
+    unit_q = shlex.quote(f"{cname}-memguard.service")
+    startup_status, steady_status = _guard_status_paths(cname)
+    startup_status_q = shlex.quote(startup_status)
+    steady_status_q = shlex.quote(steady_status)
+    startup_gib = int(host_cfg.get("startup_memguard_gib", 5))
+    startup_interval = host_cfg.get("startup_memguard_interval_seconds", 0.25)
+    startup_wait = int(host_cfg.get("startup_memguard_wait_seconds", 120))
+    steady_gib = int(host_cfg.get("memguard_gib", 3))
+    steady_interval = host_cfg.get("memguard_interval_seconds", 2)
+    steady_warn_gib = int(host_cfg.get("memguard_warn_gib", 0))
 
     print(
         f"cluster start plan: shape={cluster.get('shape', 'custom')} "
@@ -225,84 +325,221 @@ def command_cluster_start(args: argparse.Namespace) -> int:
         print("dry-run complete (pass --apply to start workers, head, and memguard)")
         return 0
 
+    started_nodes: list[dict] = []
     for node in workers_then_head:
         name = node["name"]
         docker_cmd = shlex.join(rendered_docker_command(cluster, node))
         replace_snippet = (
-            f"if docker inspect {shlex.quote(cname)} >/dev/null 2>&1; then "
+            f"if docker inspect {cname_q} >/dev/null 2>&1; then "
             f"mkdir -p /var/tmp/spark-logs && "
             f"ts=$(date -u +%Y%m%dT%H%M%SZ) && "
-            f"docker logs --timestamps {shlex.quote(cname)} > "
+            f"docker logs --timestamps {cname_q} > "
             f"\"/var/tmp/spark-logs/${{ts}}-{cname}-$(hostname).log\" 2>&1 || true; "
-            f"docker rm -f {shlex.quote(cname)} >/dev/null 2>&1 || true; "
+            f"docker rm -f {cname_q} >/dev/null 2>&1 || true; "
             f"fi"
             if args.replace
-            else f"if docker inspect {shlex.quote(cname)} >/dev/null 2>&1; then "
+            else f"if docker inspect {cname_q} >/dev/null 2>&1; then "
             f"echo 'container {cname} already exists (pass --replace)'; exit 1; fi"
         )
+        # If arming the startup guard or starting the container fails on this
+        # rank, remove only what this attempt created and preserve its log.
         start_script = f"""
 set -euo pipefail
-mkdir -p {shlex.quote(cache_dir)}
+mkdir -p {shlex.quote(cache_dir)} /var/tmp/spark-guard
+rm -f {startup_status_q}
 {replace_snippet}
+{PRE_START_HUGEPAGES_GUARD_SNIPPET}
+started_here=false
+cleanup_rank() {{
+  rc=$?
+  if [ "$rc" -ne 0 ] && [ "$started_here" = "true" ]; then
+    if docker inspect {cname_q} >/dev/null 2>&1; then
+      mkdir -p /var/tmp/spark-logs
+      ts=$(date -u +%Y%m%dT%H%M%SZ)
+      docker logs --timestamps {cname_q} > "/var/tmp/spark-logs/${{ts}}-{cname}-$(hostname)-rank-start-failure.log" 2>&1 || true
+    fi
+    sudo -n systemctl stop {unit_q} >/dev/null 2>&1 || true
+    sudo -n systemctl reset-failed {unit_q} >/dev/null 2>&1 || true
+    pkill -f "[m]emguard[.]sh" >/dev/null 2>&1 || true
+    docker rm -f {cname_q} >/dev/null 2>&1 || true
+  fi
+  # Do NOT call `exit` here.  `remote_shell` runs this script in a login bash;
+  # on Spark nodes (~/.bash_logout runs `clear_console -q`, which returns 1)
+  # calling `exit` from an EXIT trap under `set -e` makes bash 5.2 abort with
+  # `pop_var_context: head of shell_variables not a function context` and
+  # leaves the just-started container and memguard behind.  Letting the EXIT
+  # trap return preserves the pre-trap exit status without that login-shell
+  # cleanup path being able to clobber it.
+}}
+trap cleanup_rank EXIT
+started_here=true
 {docker_cmd} >/dev/null
-if [ -x {shlex.quote(repo_dir + '/scripts/memguard-start.sh')} ]; then
-  {shlex.quote(repo_dir + '/scripts/memguard-start.sh')} \
-    {shlex.quote(cname)} \
-    startup \
-    {int(host_cfg.get('startup_memguard_gib', 5))} \
-    {host_cfg.get('startup_memguard_interval_seconds', 0.25)} \
-    {int(host_cfg.get('startup_memguard_wait_seconds', 120))} \
-    running >/dev/null 2>&1 || echo "warning: startup memguard not armed on $(hostname) (requires passwordless sudo systemd-run)" >&2
+if [ ! -x {guard_start_q} ]; then
+  echo "startup memguard helper missing: {guard_start}" >&2
+  exit 1
 fi
+MEMGUARD_STATUS_FILE={startup_status_q} {guard_start_q} \
+  {cname_q} startup {startup_gib} {startup_interval} {startup_wait} running
 """
         print(f"[{name}] starting rank {node['rank']}")
         res = remote_shell(nodes, node, start_script)
         if res.returncode != 0:
-            raise SystemExit(
-                f"{name}: failed to start rank {node['rank']}: {res.stderr.strip() or res.stdout.strip()}"
+            unwind_errors = _unwind_started_attempt(
+                nodes, started_nodes, cname=cname, repo_dir=repo_dir
             )
+            detail = res.stderr.strip() or res.stdout.strip()
+            if unwind_errors:
+                detail += "; " + "; ".join(unwind_errors)
+            raise SystemExit(
+                f"{name}: failed to start rank {node['rank']}: {detail}"
+            )
+        started_nodes.append(node)
 
     head = next(n for n in ordered if n.get("head"))
     head_ip = head.get("control_ip") or head["management_ip"]
-    ready_url = f"http://{head_ip}:8000/v1/models"
+    base_url = f"http://{head_ip}:8000"
+    models = served_model_names(cluster)
+    model_name = models[0] if models else "NemoChonkFlash"
     timeout_s = int(cluster.get("deployment", {}).get("ready_timeout_seconds", 3600))
-    print(f"waiting up to {timeout_s}s for API readiness at {ready_url} ...")
     deadline = time.monotonic() + timeout_s
+    print(
+        f"waiting up to {timeout_s}s for verified API readiness at {base_url} "
+        f"(health, expected model, tiny positive-token inference)"
+    )
     checks = 0
-    while time.monotonic() < deadline:
+    last_api = None
+    while True:
         try:
-            with urllib.request.urlopen(ready_url, timeout=5.0) as resp:
-                if resp.status == 200:
-                    steady_script = (
-                        f"if [ -x {shlex.quote(repo_dir + '/scripts/memguard-start.sh')} ]; then "
-                        f"{shlex.quote(repo_dir + '/scripts/memguard-start.sh')} "
-                        f"{shlex.quote(cname)} steady "
-                        f"{int(host_cfg.get('memguard_gib', 3))} "
-                        f"{host_cfg.get('memguard_interval_seconds', 2)} 0 running "
-                        f"{int(host_cfg.get('memguard_warn_gib', 0))} >/dev/null 2>&1 || true; fi"
-                    )
-                    for n in ordered:
-                        remote_shell(nodes, n, steady_script)
-                    print(f"cluster READY at {ready_url}")
-                    return 0
-        except (urllib.error.URLError, TimeoutError, OSError):
-            pass
+            last_api = verify_api_readiness(
+                base_url,
+                model_name,
+                accepted_models=models,
+                timeout_s=min(180.0, max(60.0, timeout_s)),
+            )
+            if last_api.ok:
+                break
+        except Exception as exc:  # noqa: BLE001
+            last_api = None
+            print(f"readiness probe error: {exc}", file=sys.stderr)
+        if time.monotonic() >= deadline:
+            unwind_errors = _unwind_started_attempt(
+                nodes, started_nodes, cname=cname, repo_dir=repo_dir
+            )
+            problems = list(getattr(last_api, "problems", ()) or ())
+            detail = "; ".join(problems) if problems else "no readiness response"
+            if unwind_errors:
+                detail += "; " + "; ".join(unwind_errors)
+            raise SystemExit(
+                f"timed out waiting for verified API readiness at {base_url} after "
+                f"{timeout_s}s: {detail}"
+            )
         checks += 1
         if checks % 3 == 0:
-            st = remote_shell(
-                nodes,
-                head,
-                f"docker inspect -f '{{{{.State.Status}}}}:{{{{.State.ExitCode}}}}' {shlex.quote(cname)} 2>/dev/null || echo absent",
-            ).stdout.strip()
-            if st.startswith("exited:") or st == "absent":
-                logs = remote_shell(
-                    nodes, head, f"docker logs --tail 40 {shlex.quote(cname)} 2>&1 || true"
-                ).stdout
-                raise SystemExit(
-                    f"head container {cname} terminated during startup ({st}):\n{logs}"
+            dead: list[str] = []
+            for n in ordered:
+                st = remote_shell(
+                    nodes,
+                    n,
+                    f"docker inspect -f '{{{{.State.Status}}}}:{{{{.State.ExitCode}}}}' {cname_q} 2>/dev/null || echo absent",
+                ).stdout.strip()
+                if st != "running:0":
+                    dead.append(f"{n['name']}={st or 'unknown'}")
+            if dead:
+                unwind_errors = _unwind_started_attempt(
+                    nodes, started_nodes, cname=cname, repo_dir=repo_dir
                 )
+                detail = "rank container died during readiness: " + ", ".join(dead)
+                if unwind_errors:
+                    detail += "; " + "; ".join(unwind_errors)
+                raise SystemExit(detail)
         time.sleep(5.0)
-    raise SystemExit(f"timed out waiting for {ready_url} after {timeout_s}s")
+
+    # API is healthy; arm the steady guard on every rank and require its first
+    # protected sample before declaring readiness.
+    arm_failures: list[str] = []
+    steady_script = f"""
+set -euo pipefail
+mkdir -p /var/tmp/spark-guard
+rm -f {steady_status_q}
+MEMGUARD_STATUS_FILE={steady_status_q} {guard_start_q} \
+  {cname_q} steady {steady_gib} {steady_interval} 0 running {steady_warn_gib}
+"""
+    for node in ordered:
+        res = remote_shell(nodes, node, steady_script)
+        if res.returncode != 0:
+            arm_failures.append(
+                f"{node['name']}: steady memguard arm failed: "
+                f"{res.stderr.strip() or res.stdout.strip()}"
+            )
+    if arm_failures:
+        unwind_errors = _unwind_started_attempt(
+            nodes, started_nodes, cname=cname, repo_dir=repo_dir
+        )
+        detail = "; ".join(arm_failures)
+        if unwind_errors:
+            detail += "; " + "; ".join(unwind_errors)
+        raise SystemExit(detail)
+
+    guard_snapshots = []
+    guard_problems: list[str] = []
+    expected_threshold_kib = steady_gib * 1024 * 1024
+    expected_warn_kib = steady_warn_gib * 1024 * 1024
+    guard_deadline = time.monotonic() + min(60.0, max(10.0, float(startup_wait)))
+    try:
+        while True:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(1, len(ordered))
+            ) as pool:
+                snaps = list(
+                    pool.map(
+                        lambda n: verify_guard_readiness_rank(
+                            nodes,
+                            n,
+                            cname=cname,
+                            phase="steady",
+                            expected_threshold_kib=expected_threshold_kib,
+                            expected_warn_kib=expected_warn_kib,
+                            expected_interval=str(steady_interval),
+                            status_file=steady_status,
+                            now_epoch=time.time(),
+                            max_age_s=61.0,
+                        ),
+                        ordered,
+                    )
+                )
+            guard_snapshots = [snap.to_dict() for snap in snaps]
+            guard_problems = [
+                f"{snap.name}: {problem}"
+                for snap in snaps
+                for problem in snap.problems
+            ]
+            if not guard_problems:
+                break
+            if time.monotonic() >= guard_deadline:
+                raise RuntimeError("; ".join(guard_problems))
+            time.sleep(1.0)
+        after_api = verify_api_readiness(
+            base_url,
+            model_name,
+            accepted_models=models,
+            timeout_s=min(180.0, max(60.0, timeout_s)),
+        )
+        if not after_api.ok:
+            raise RuntimeError(
+                "API failed post-guard verification: " + "; ".join(after_api.problems)
+            )
+    except Exception as exc:  # noqa: BLE001
+        unwind_errors = _unwind_started_attempt(
+            nodes, started_nodes, cname=cname, repo_dir=repo_dir
+        )
+        detail = str(exc)
+        if unwind_errors:
+            detail += "; " + "; ".join(unwind_errors)
+        raise SystemExit(f"startup readiness verification failed: {detail}") from exc
+
+    print(f"guard readiness verified on all {len(guard_snapshots)} ranks; API healthy and tiny inference succeeded")
+    print(f"cluster READY at {base_url}")
+    return 0
 
 
 def command_cluster_stop(args: argparse.Namespace) -> int:

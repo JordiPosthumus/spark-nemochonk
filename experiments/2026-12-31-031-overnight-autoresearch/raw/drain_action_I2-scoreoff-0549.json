@@ -1,0 +1,520 @@
+{
+    "active": 0,
+    "agent_api_version": 1,
+    "archived": [],
+    "available": 1,
+    "capacity_basis": "configured_gateway_admissions",
+    "context_length": 524288,
+    "continuity": {
+        "automatic_relocation": true,
+        "patient_wait": true,
+        "queued_relocation": true,
+        "recent_rejections": [
+            {
+                "code": "no_healthy_workers",
+                "dispatch_state": "not_dispatched",
+                "node": null,
+                "reason": "no_ready_worker",
+                "request_id": "85f61edd-bbb1-498c-8cf5-1684bb18e0b2",
+                "time": "2026-12-31T03:04:21.325980+00:00"
+            },
+            {
+                "code": "no_healthy_workers",
+                "dispatch_state": "not_dispatched",
+                "node": null,
+                "reason": "no_ready_worker",
+                "request_id": "4a305e5d-4d2d-48bc-a402-c8246fda023b",
+                "time": "2026-12-30T22:39:50.023475+00:00"
+            },
+            {
+                "code": "no_healthy_workers",
+                "dispatch_state": "not_dispatched",
+                "node": null,
+                "reason": "no_ready_worker",
+                "request_id": "ffe816cc-011a-4a3f-a2a7-04f1aca9686c",
+                "time": "2026-12-30T12:42:56.991058+00:00"
+            }
+        ],
+        "safe_retry_contract": true,
+        "schema": 1,
+        "waiting": 0
+    },
+    "conversation_turn_idle_ms": 2000,
+    "conversation_turns": 10,
+    "draining": false,
+    "engine": "stargate-rs",
+    "healthy": 2,
+    "maintenance_lock_version": 1,
+    "media_uploads": 0,
+    "model": "PoolModel",
+    "placement_policy": "multi_persona_band0_v2_rs",
+    "queue_timeout_ms": 604800000,
+    "queued": 0,
+    "recipe_routing": {
+        "compaction_rehomes": 0,
+        "prefix_affinity_enabled": true,
+        "pruned_sessions": 0,
+        "session_prompts_tracked": 21,
+        "soft_decode_slots": {
+            "ds41f-ring": 2,
+            "ds41f-ring2": 4
+        },
+        "system_prefix_hits": 19,
+        "warm_short_delta_fast_paths": 5928
+    },
+    "request_timeout_ms": 14400000,
+    "routing_metrics": [
+        {
+            "id": "ds41f-ring2",
+            "metrics": {
+                "at": 1798696120293,
+                "cached_tokens": 219875872.0,
+                "computed": 3084598.0,
+                "connected": true,
+                "decode_tps": 94.42990594291011,
+                "decoding_requests": 0,
+                "error": null,
+                "first_tokens": 1084.0,
+                "generated": 814490.0,
+                "kv_cache_memory_bytes": 17716740096,
+                "kv_cache_size_tokens": 18568594,
+                "kv_cache_usage": 0.0,
+                "live_decode_tps": 39.0,
+                "live_prefill_tps": null,
+                "live_rate_scope": "poll_interval_throughput",
+                "metrics_epoch": 1798680966.0250983,
+                "model_ids": [
+                    "deepseek-v4.1-flash"
+                ],
+                "phase": "idle",
+                "phase_basis": "sampled_request_lifecycle",
+                "prefill_rate_scope": "completed_request_average",
+                "prefill_tps": 6550.804182307771,
+                "requests": 1084.0,
+                "running": 0.0,
+                "scope": "engine_session_average",
+                "source": "vllm",
+                "spec_accept_pct": 65.18834119760871,
+                "spec_draft_width": 3.758564707582332,
+                "spec_tok_per_step": 3.450145985711675,
+                "waiting": 0.0
+            },
+            "url": "http://127.0.0.1:18092"
+        },
+        {
+            "id": "ds41f-ring",
+            "metrics": {
+                "at": 1798696120293,
+                "cached_tokens": 0.0,
+                "computed": 166771.0,
+                "connected": true,
+                "decode_tps": 13.848179939326567,
+                "decoding_requests": 0,
+                "error": null,
+                "first_tokens": 35.0,
+                "generated": 16160.0,
+                "kv_cache_memory_bytes": 12884901888,
+                "kv_cache_size_tokens": 1477287,
+                "kv_cache_usage": 0.0,
+                "live_decode_tps": 0.0,
+                "live_prefill_tps": null,
+                "live_rate_scope": "poll_interval_throughput",
+                "metrics_epoch": 1798695723.371059,
+                "model_ids": [
+                    "NemoChonkFlash"
+                ],
+                "phase": "idle",
+                "phase_basis": "sampled_request_lifecycle",
+                "prefill_rate_scope": "completed_request_average",
+                "prefill_tps": 717.5058461002925,
+                "requests": 35.0,
+                "running": 0.0,
+                "scope": "engine_session_average",
+                "source": "vllm",
+                "spec_accept_pct": 57.87209074907099,
+                "spec_draft_width": 2.1070054945054943,
+                "spec_tok_per_step": 2.2193681318681318,
+                "waiting": 0.0
+            },
+            "url": "http://127.0.0.1:18091"
+        }
+    ],
+    "session_transplant": {
+        "counters": {
+            "applied": 0,
+            "candidates": 0,
+            "errors": 0,
+            "evaluations": 3320,
+            "failed": 0,
+            "observed": 0,
+            "paid_back": 0,
+            "proposed": 0,
+            "regressed": 0,
+            "skipped": 5781,
+            "unverified": 0,
+            "wasted": 0
+        },
+        "enabled": true,
+        "last_evaluation": {
+            "at": "2026-12-31T05:48:41.891772+00:00",
+            "destination": null,
+            "reason": "fewer_than_two_healthy_rings_in_pool",
+            "source": null
+        },
+        "last_move_at": null,
+        "ledger": [],
+        "mode": "active",
+        "moves_last_24h": 0,
+        "paused": false,
+        "rings": [
+            {
+                "active": 0,
+                "drained": false,
+                "healthy": true,
+                "id": "ds41f-ring2",
+                "present": true,
+                "queued": 0,
+                "work_last_hour": {
+                    "cache_health": "green",
+                    "cache_hit": 0.9882950818788843,
+                    "cache_known": 349,
+                    "cached_tokens": 73736110,
+                    "completed": 349,
+                    "completion_tokens": 251065,
+                    "known_work": 349,
+                    "prompt_tokens": 74609407,
+                    "tokens": 74860472
+                }
+            },
+            {
+                "active": 0,
+                "drained": true,
+                "healthy": true,
+                "id": "ds41f-ring",
+                "present": true,
+                "queued": 0,
+                "work_last_hour": {
+                    "cache_health": "unknown",
+                    "cache_hit": null,
+                    "cache_known": 0,
+                    "cached_tokens": 0,
+                    "completed": 0,
+                    "completion_tokens": 0,
+                    "known_work": 0,
+                    "prompt_tokens": 0,
+                    "tokens": 0
+                }
+            }
+        ],
+        "schema": 1,
+        "threshold": {
+            "concurrency_gap": 2,
+            "concurrency_threshold": 2,
+            "confirmations": 2,
+            "cooldown_ms": 180000,
+            "imbalance_cooldown_ms": 45000,
+            "max_per_day": 64,
+            "max_prompt_tokens": 196608,
+            "min_busy_finishes": 20,
+            "min_previous_turns": 2,
+            "min_share": 0.35
+        }
+    },
+    "startup": {
+        "barrier": true,
+        "complete": true,
+        "unavailable": []
+    },
+    "total": 2,
+    "version": 1,
+    "workers": [
+        {
+            "active_seconds": 0,
+            "admission": {
+                "headroom_tokens": 17182507,
+                "kv_cache_usage": 0.0,
+                "kv_gate": {
+                    "enabled": true,
+                    "output_discount": 0.65,
+                    "output_reserve_tokens": 65536,
+                    "peer_slots": 31,
+                    "pool_tokens": 18568594
+                },
+                "long_chat": {
+                    "enabled": true,
+                    "in_flight": 0,
+                    "min_prompt_tokens": 64000,
+                    "slots": 4
+                },
+                "reason": "admitted",
+                "reserve_tokens": 1386086.4000000001,
+                "telemetry_at": 1798696120293
+            },
+            "archived": false,
+            "assigned_sessions": 120,
+            "completed": 6303,
+            "context_length": 1048576,
+            "direct_reserved": false,
+            "drained": false,
+            "execution_capacity": {
+                "effective_dispatch": 16,
+                "engine_execution": null,
+                "gateway_admissions": 16,
+                "mismatch": false,
+                "running": 0.0,
+                "source": "configured_gateway_admissions",
+                "unvalidated": false,
+                "waiting": 0.0
+            },
+            "failed": 4,
+            "gateway_drained": false,
+            "health_probe_deferred": 0,
+            "health_state_source": "model_probe",
+            "holds": [],
+            "id": "ds41f-ring2",
+            "is_healthy": true,
+            "last_probe": "2026-12-31T05:48:41.294321+00:00",
+            "last_request_finished_at": "2026-12-31T05:48:38.873706+00:00",
+            "last_requested_thinking": {
+                "fields": {
+                    "chat_template_kwargs.enable_thinking": true,
+                    "chat_template_kwargs.reasoning_effort": "high"
+                },
+                "status": "specified"
+            },
+            "load": 0,
+            "maintenance_locks": [],
+            "management_path": {
+                "attempts": 1,
+                "changed_at": "2026-12-31T05:48:41.294321+00:00",
+                "last_verified_at": "2026-12-31T05:48:41.294321+00:00",
+                "reason": null,
+                "route_count": 1,
+                "state": "verified",
+                "transport": "ssh_tunnel"
+            },
+            "max_concurrent_requests": 16,
+            "model_aliases": {
+                "PoolModel": "deepseek-v4.1-flash-ultra"
+            },
+            "model_pool": "deepseek-v4.1-flash",
+            "operator_paused": false,
+            "persona_id": "ds41f-ultra",
+            "present": true,
+            "probe_error": null,
+            "quarantine": null,
+            "queued": 0,
+            "remote_port": 8000,
+            "requested_thinking": null,
+            "served_model": "deepseek-v4.1-flash-ultra",
+            "slot_activity": [
+                {
+                    "phase": null,
+                    "slot": 0,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 1,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 2,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 3,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 4,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 5,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 6,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 7,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 8,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 9,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 10,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 11,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 12,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 13,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 14,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 15,
+                    "state": "idle"
+                }
+            ],
+            "ssh": "Spark",
+            "url": "http://127.0.0.1:18092"
+        },
+        {
+            "active_seconds": 0,
+            "admission": {
+                "headroom_tokens": 1423219,
+                "kv_cache_usage": 0.0,
+                "kv_gate": {
+                    "enabled": true,
+                    "output_discount": 0.65,
+                    "output_reserve_tokens": 32768,
+                    "peer_slots": 1,
+                    "pool_tokens": 1477287
+                },
+                "long_chat": {
+                    "enabled": true,
+                    "in_flight": 0,
+                    "min_prompt_tokens": 64000,
+                    "slots": 4
+                },
+                "reason": "admitted",
+                "reserve_tokens": 54067.2,
+                "telemetry_at": 1798696120293
+            },
+            "archived": false,
+            "assigned_sessions": 1,
+            "completed": 540,
+            "context_length": 1048576,
+            "direct_reserved": false,
+            "drained": true,
+            "execution_capacity": {
+                "effective_dispatch": 8,
+                "engine_execution": null,
+                "gateway_admissions": 8,
+                "mismatch": false,
+                "running": 0.0,
+                "source": "configured_gateway_admissions",
+                "unvalidated": false,
+                "waiting": 0.0
+            },
+            "failed": 8,
+            "gateway_drained": true,
+            "health_probe_deferred": 0,
+            "health_state_source": "model_probe",
+            "holds": [],
+            "id": "ds41f-ring",
+            "is_healthy": true,
+            "last_probe": "2026-12-31T05:48:41.294423+00:00",
+            "last_request_finished_at": "2026-12-31T03:04:06.921472+00:00",
+            "last_requested_thinking": {
+                "fields": {
+                    "chat_template_kwargs.enable_thinking": true,
+                    "chat_template_kwargs.reasoning_effort": "high"
+                },
+                "status": "specified"
+            },
+            "load": 0,
+            "maintenance_locks": [],
+            "management_path": {
+                "attempts": 1,
+                "changed_at": "2026-12-31T05:48:41.294423+00:00",
+                "last_verified_at": "2026-12-31T05:48:41.294423+00:00",
+                "reason": null,
+                "route_count": 1,
+                "state": "verified",
+                "transport": "ssh_tunnel"
+            },
+            "max_concurrent_requests": 8,
+            "model_aliases": {
+                "NemoChonkFlash": "NemoChonkFlash \u00b7 Mistral 5 Flash 422B-A24B (isolated pool)"
+            },
+            "model_pool": "nemochonk-flash",
+            "operator_paused": true,
+            "persona_id": "nemochonk-tp3",
+            "present": true,
+            "probe_error": null,
+            "quarantine": null,
+            "queued": 0,
+            "remote_port": 8000,
+            "requested_thinking": null,
+            "served_model": "NemoChonkFlash",
+            "slot_activity": [
+                {
+                    "phase": null,
+                    "slot": 0,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 1,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 2,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 3,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 4,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 5,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 6,
+                    "state": "idle"
+                },
+                {
+                    "phase": null,
+                    "slot": 7,
+                    "state": "idle"
+                }
+            ],
+            "ssh": "Spark6-lan",
+            "url": "http://127.0.0.1:18091"
+        }
+    ]
+}

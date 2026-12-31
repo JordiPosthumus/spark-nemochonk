@@ -91,13 +91,13 @@ def compute_nemochonk_shard_plan(
     tp_size: int,
     hybrid_layer_pattern: str,
     orig_gdp_heads: int = 40,
-    padded_gdp_heads: int = 42,
+    padded_gdp_heads: int | None = None,
     orig_dsa_heads: int = 32,
-    padded_dsa_heads: int = 33,
+    padded_dsa_heads: int | None = None,
     orig_moe_inter: int = 7168,
-    padded_moe_inter: int = 7680,
+    padded_moe_inter: int | None = None,
     orig_mlp_inter: int = 22528,
-    padded_mlp_inter: int = 22656,
+    padded_mlp_inter: int | None = None,
     has_mtp: bool = True,
     orig_vit_heads: int = 16,
     padded_vit_heads: int | None = None,
@@ -128,6 +128,42 @@ def compute_nemochonk_shard_plan(
             raise ValueError(f"Unsupported hybrid_layer_pattern symbol {ch!r}")
 
     eff_tp = max(1, tp_size)
+    eff_gdp_heads = (
+        (
+            orig_gdp_heads
+            if orig_gdp_heads % eff_tp == 0
+            else round_up(orig_gdp_heads, eff_tp * 2)
+        )
+        if padded_gdp_heads is None
+        else max(orig_gdp_heads, padded_gdp_heads)
+    )
+    eff_dsa_heads = (
+        (
+            orig_dsa_heads
+            if orig_dsa_heads % eff_tp == 0
+            else round_up(orig_dsa_heads, eff_tp)
+        )
+        if padded_dsa_heads is None
+        else max(orig_dsa_heads, padded_dsa_heads)
+    )
+    eff_moe_inter = (
+        (
+            orig_moe_inter
+            if (orig_moe_inter % eff_tp == 0 and (orig_moe_inter // eff_tp) % 256 == 0)
+            else round_up(orig_moe_inter, eff_tp * 256)
+        )
+        if padded_moe_inter is None
+        else max(orig_moe_inter, padded_moe_inter)
+    )
+    eff_mlp_inter = (
+        (
+            orig_mlp_inter
+            if (orig_mlp_inter % eff_tp == 0 and (orig_mlp_inter // eff_tp) % 128 == 0)
+            else round_up(orig_mlp_inter, eff_tp * 128)
+        )
+        if padded_mlp_inter is None
+        else max(orig_mlp_inter, padded_mlp_inter)
+    )
     eff_vit_heads = (
         round_up(orig_vit_heads, eff_tp)
         if padded_vit_heads is None
@@ -139,10 +175,10 @@ def compute_nemochonk_shard_plan(
         else max(orig_vit_inter, padded_vit_inter)
     )
 
-    gdp_ext = logical_shard_extents(orig_gdp_heads, padded_gdp_heads, eff_tp)
-    dsa_ext = logical_shard_extents(orig_dsa_heads, padded_dsa_heads, eff_tp)
-    moe_ext = logical_shard_extents(orig_moe_inter, padded_moe_inter, eff_tp)
-    mlp_ext = logical_shard_extents(orig_mlp_inter, padded_mlp_inter, eff_tp)
+    gdp_ext = logical_shard_extents(orig_gdp_heads, eff_gdp_heads, eff_tp)
+    dsa_ext = logical_shard_extents(orig_dsa_heads, eff_dsa_heads, eff_tp)
+    moe_ext = logical_shard_extents(orig_moe_inter, eff_moe_inter, eff_tp)
+    mlp_ext = logical_shard_extents(orig_mlp_inter, eff_mlp_inter, eff_tp)
     vit_attn_ext = logical_shard_extents(orig_vit_heads, eff_vit_heads, eff_tp)
     vit_mlp_ext = logical_shard_extents(orig_vit_inter, eff_vit_inter, eff_tp)
 

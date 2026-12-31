@@ -1,0 +1,229 @@
+{
+  "log": "experiments/2026-12-31-031-overnight-autoresearch/raw/head_I2-scoreoff-0549_after.log",
+  "first_ts": "12-31 05:50:58",
+  "last_ts": "12-31 05:55:28",
+  "totals": {
+    "engine_lines": 23,
+    "spec_lines": 14,
+    "spec_lines_with_drafts": 14,
+    "engine_lines_running": 22,
+    "finished_requests_sum": 20,
+    "accepted_tokens_sum": 2641,
+    "drafted_tokens_sum": 4687,
+    "accepted_tps_weighted": 18.864285714285714,
+    "drafted_tps_weighted": 33.47857142857143,
+    "draft_steps_est_sum": 1958.4770628703902,
+    "mean_acceptance_weighted": 2.3484967733700635,
+    "draft_acceptance_rate_weighted": 0.5634734371666311
+  },
+  "poll_interval_note": "vLLM prints these metrics approximately every 10 s; gaps are idle/no-metric periods and are not imputed.",
+  "engine": {
+    "running_reqs": {
+      "n": 23,
+      "min": 0,
+      "p10": 1,
+      "p25": 1,
+      "median": 1,
+      "mean": 5.304347826086956,
+      "p75": 8,
+      "p90": 16,
+      "p99": 16,
+      "max": 16
+    },
+    "waiting_reqs": {
+      "n": 23,
+      "min": 0,
+      "p10": 0,
+      "p25": 0,
+      "median": 0,
+      "mean": 0.6956521739130435,
+      "p75": 0,
+      "p90": 0,
+      "p99": 13,
+      "max": 13
+    },
+    "gen_tps_running": {
+      "n": 22,
+      "min": 0.0,
+      "p10": 3.4,
+      "p25": 13.0,
+      "median": 32.25,
+      "mean": 66.37727272727273,
+      "p75": 127.4,
+      "p90": 189.8,
+      "p99": 194.8,
+      "max": 194.8
+    },
+    "prompt_tps_active": {
+      "n": 10,
+      "min": 31.9,
+      "p10": 68.9,
+      "p25": 132.5,
+      "median": 592.9000000000001,
+      "mean": 1667.17,
+      "p75": 1457.4,
+      "p90": 2476.0,
+      "p99": 9711.1,
+      "max": 9711.1
+    },
+    "kv_pct_running": {
+      "n": 22,
+      "min": 0.8,
+      "p10": 1.0,
+      "p25": 1.5,
+      "median": 3.5,
+      "mean": 6.281818181818182,
+      "p75": 8.6,
+      "p90": 17.3,
+      "p99": 17.3,
+      "max": 17.3
+    },
+    "prefix_cache_pct": {
+      "n": 23,
+      "min": 0.0,
+      "p10": 0.0,
+      "p25": 0.0,
+      "median": 0.0,
+      "mean": 0.0,
+      "p75": 0.0,
+      "p90": 0.0,
+      "p99": 0.0,
+      "max": 0.0
+    }
+  },
+  "spec": {
+    "mean_acceptance": {
+      "n": 14,
+      "min": 2.02,
+      "p10": 2.19,
+      "p25": 2.36,
+      "median": 2.4400000000000004,
+      "mean": 2.4935714285714288,
+      "p75": 2.65,
+      "p90": 3.0,
+      "p99": 3.03,
+      "max": 3.03
+    },
+    "draft_acceptance_pct": {
+      "n": 14,
+      "min": 34.1,
+      "p10": 45.3,
+      "p25": 46.9,
+      "median": 58.150000000000006,
+      "mean": 57.31428571428572,
+      "p75": 66.7,
+      "p90": 72.5,
+      "p99": 81.7,
+      "max": 81.7
+    },
+    "accepted_tps": {
+      "n": 14,
+      "min": 2.2,
+      "p10": 6.35,
+      "p25": 7.6,
+      "median": 14.8,
+      "mean": 18.81,
+      "p75": 25.99,
+      "p90": 44.4,
+      "p99": 54.2,
+      "max": 54.2
+    },
+    "drafted_tps": {
+      "n": 14,
+      "min": 3.3,
+      "p10": 9.39,
+      "p25": 15.9,
+      "median": 33.0,
+      "mean": 33.39714285714286,
+      "p75": 39.89,
+      "p90": 74.7,
+      "p99": 92.29,
+      "max": 92.29
+    },
+    "pos0_rate": {
+      "n": 14,
+      "min": 0.582,
+      "p10": 0.647,
+      "p25": 0.679,
+      "median": 0.73,
+      "mean": 0.7494285714285714,
+      "p75": 0.808,
+      "p90": 0.877,
+      "p99": 0.909,
+      "max": 0.909
+    },
+    "pos1_rate": {
+      "n": 14,
+      "min": 0.269,
+      "p10": 0.415,
+      "p25": 0.444,
+      "median": 0.49750000000000005,
+      "mean": 0.5164285714285715,
+      "p75": 0.629,
+      "p90": 0.646,
+      "p99": 0.754,
+      "max": 0.754
+    },
+    "pos2_rate": {
+      "n": 14,
+      "min": 0.172,
+      "p10": 0.226,
+      "p25": 0.296,
+      "median": 0.338,
+      "mean": 0.42978571428571427,
+      "p75": 0.556,
+      "p90": 0.75,
+      "p99": 1.0,
+      "max": 1.0
+    },
+    "per_position_weighted": {
+      "0": {
+        "approx_accepted": 1446.818313311897,
+        "acceptance_rate": 0.7387466214137867
+      },
+      "1": {
+        "approx_accepted": 958.1032138202137,
+        "acceptance_rate": 0.48920828943280803
+      },
+      "2": {
+        "approx_accepted": 844.542885714215,
+        "acceptance_rate": 0.4312242924491712
+      }
+    },
+    "phase_buckets": {
+      "0-2.25": {
+        "samples_10s": 3,
+        "accepted_tps_mean": 37.43333333333334,
+        "drafted_tps_mean": 69.06333333333333,
+        "mean_acceptance_mean": 2.1333333333333333,
+        "draft_acceptance_pct_mean": 50.733333333333334
+      },
+      "2.25-2.75": {
+        "samples_10s": 9,
+        "accepted_tps_mean": 15.83222222222222,
+        "drafted_tps_mean": 27.52,
+        "mean_acceptance_mean": 2.497777777777778,
+        "draft_acceptance_pct_mean": 57.32222222222222
+      },
+      "2.75-3.25": {
+        "samples_10s": 2,
+        "accepted_tps_mean": 4.275,
+        "drafted_tps_mean": 6.345000000000001,
+        "mean_acceptance_mean": 3.0149999999999997,
+        "draft_acceptance_pct_mean": 67.15
+      }
+    },
+    "accepted_tps_hist_10s_samples": {
+      "0-10": 6,
+      "10-20": 3,
+      "20-30": 3,
+      "40-50": 1,
+      "50-1e+09": 1
+    }
+  },
+  "notes": [
+    "Observed live Ring 1 traffic only; user workload is uncontrolled and may change minute to minute.",
+    "Each SpecDecoding line is a ~10 s aggregate; weighted totals pool draft tokens across lines.",
+    "These logs contain no prompt content and no client identifiers."
+  ]
+}

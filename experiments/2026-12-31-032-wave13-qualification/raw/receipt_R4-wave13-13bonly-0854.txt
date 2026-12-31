@@ -1,0 +1,17 @@
+started_utc=2026-12-31T08:54:05Z
+config=config/arm-wave13-13bonly.local.json sha256=0cfe2c16807f4aa03d074da55b647e1a0026245921cc1fdf292ffdec8e5b1c65
+suite=config/suites/tp3-triangle.json sha256=f383b92ecc56e9d3115a58d1342e07f60d6cd7984c0e25c23e6cab1cac66028a
+git_head=88555af03363bf81386b5b34b63d03ecd0dcef89
+gateway_status:
+[{'id': 'ds41f-ring2', 'drained': False, 'gateway_drained': False, 'queued': 0, 'load': 1, 'is_healthy': True}, {'id': 'ds41f-ring', 'drained': True, 'gateway_drained': True, 'queued': 0, 'load': 0, 'is_healthy': True}]
+external_tcp_8000=0
+pre_boot_thermals_mC:
+Spark6-lan=43800
+Spark4=42800
+Spark5=42800
+loaded_images_before:
+Spark6-lan=sha256:878731378f1cf02a0e24e7d6510c4c289cec729c5cd4133c90a5f2b8a9dfa06c 0.3.2
+Spark4=sha256:878731378f1cf02a0e24e7d6510c4c289cec729c5cd4133c90a5f2b8a9dfa06c 0.3.2
+Spark5=sha256:508ef00dcb19a71c1212b26a10dad3d9ec0ae599d824ebb887e0b3763b49d35b 0.3.2
+bench_exit=0
+finished_utc=2026-12-31T09:01:17Z

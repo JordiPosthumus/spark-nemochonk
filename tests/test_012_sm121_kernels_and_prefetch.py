@@ -494,7 +494,7 @@ class TestSparkNemoChonk012(unittest.TestCase):
         old_m = os.environ.pop("VLLM_NEMOCHONK_CERT2_MAX_M", None)
         old_s = os.environ.pop("VLLM_NEMOCHONK_CERT2_MAX_SURVIVORS", None)
         try:
-            self.assertEqual(cert2_max_rows(), 4)
+            self.assertEqual(cert2_max_rows(), 64)
             self.assertEqual(cert2_survivor_cap(), 1024)
         finally:
             if old_m is not None:
@@ -515,17 +515,23 @@ class TestSparkNemoChonk012(unittest.TestCase):
         self.assertGreater(sum(s[2] for s in taken), 15_900_000)
 
     def test_recipe_012_adaptive_mtp_and_env_settings(self) -> None:
+        import spark_nemochonk
         from scripts import recipe
 
         doc = json.loads((REPO_ROOT / "config" / "cluster.json").read_text(encoding="utf-8"))
         resolved = recipe.resolve(doc, "tp3-triangle")
-        self.assertEqual(resolved["container"]["image"], "spark-nemochonk:0.1.2")
+        self.assertEqual(
+            resolved["container"]["image"],
+            f"spark-nemochonk:{spark_nemochonk.__version__}",
+        )
         env = resolved["environment"]
         self.assertEqual(env["VLLM_ML5_GDP_FUSED_DECODE_PREP"], "1")
         self.assertEqual(env["VLLM_ML5_MTP_DRAFT_LMHEAD_BITS"], "3")
-        self.assertEqual(env["VLLM_NEMOCHONK_CERT2_MAX_M"], "4")
+        self.assertEqual(env["VLLM_NEMOCHONK_CERT2_MAX_M"], "64")
+        self.assertEqual(env["VLLM_NEMOCHONK_EARNED_DRAFT_DEPTH"], "0")
+        self.assertEqual(env["VLLM_NEMOCHONK_EOS_DRAFT_STOP"], "0")
         self.assertEqual(env["VLLM_NEMOCHONK_L2_PREFETCH"], "1")
-        self.assertEqual(env["VLLM_NEMOCHONK_ZERO_SKIP_SHARED_W2_MIN_M"], "32")
+        self.assertEqual(env["VLLM_NEMOCHONK_ZERO_SKIP_SHARED_W2_MIN_M"], "2")
         spec_idx = resolved["serve_args"].index("--speculative-config") + 1
         spec_cfg = json.loads(resolved["serve_args"][spec_idx])
         self.assertEqual(

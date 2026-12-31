@@ -1,0 +1,33 @@
+started_utc=2026-12-31T05:56:04Z
+config=config/arm-sharedoff_l2persist0.local.json sha256=ff461b92296d95d5ea15a4b62ceddcb3aa1fe72090072c8a2454ebf30d412802
+suite=experiments/2026-12-31-031-overnight-autoresearch/screen-suite.json sha256=a7a10f7bfc8b7b203bb063eb4c4afedb2eb9b9569fa7e2de62d2770a0dfeb42c
+git_head=9cd811e9a27fc1f2b413c0eadeaf928c53945a70
+gateway_status:
+[{'id': 'ds41f-ring2', 'drained': False, 'gateway_drained': False, 'queued': 0, 'load': 1, 'is_healthy': True}, {'id': 'ds41f-ring', 'drained': True, 'gateway_drained': True, 'queued': 0, 'load': 0, 'is_healthy': True}]
+external_tcp_8000=0
+pre_boot_thermals_mC:
+Spark6-lan=48900
+Spark4=47000
+Spark5=46900
+loaded_images_before:
+Spark6-lan=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark4=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark5=sha256:91bdcb49e8a49ac9b56bf8b075363e904ff7a60078b22d8d5e62d81932b64318 0.3.1
+ensuring ds41f-ring drained before replacing the production container
+starting L2a-persist0-0557 with config/arm-sharedoff_l2persist0.local.json
+capturing startup log
+startup_health=200
+loaded_images_after:
+Spark6-lan=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark4=sha256:ad710163ab55c11fdc430c60e14cc4a14e818406190a852ef6389a2f3c5245cd 0.3.1
+Spark5=sha256:91bdcb49e8a49ac9b56bf8b075363e904ff7a60078b22d8d5e62d81932b64318 0.3.1
+bench L2a-persist0-0557 suite=experiments/2026-12-31-031-overnight-autoresearch/screen-suite.json
+bench_exit=0
+finished_utc=2026-12-31T05:59:37Z
+running suite experiments/2026-12-31-031-overnight-autoresearch/screen-suite.json (sha256=a7a10f7bfc8b, label=L2a-persist0-0557) against http://192.168.100.215:8000 (model=NemoChonkFlash, shape=tp3-triangle)
+  decode_short: c=1 temp=0.0 ttft=484.73ms out=512 tok (reas=511) in 17.462s -> 29.32 tok/s agg (30.1 tok/s/stream decode)
+  prefill_8k: c=1 temp=0.0 ttft=5183.68ms out=256 tok (reas=255) in 12.908s -> 19.83 tok/s agg (33.02 tok/s/stream decode)
+  sampled_c1: c=1 temp=0.0 ttft=708.97ms out=512 tok (reas=511) in 15.862s -> 32.28 tok/s agg (33.72 tok/s/stream decode)
+  sampled_c4: c=4 temp=0.0 ttft=4278.53ms out=2048 tok (reas=1920) in 27.996s -> 73.15 tok/s agg (21.72 tok/s/stream decode)
+wrote benchmark manifest: experiments/2026-12-31-031-overnight-autoresearch/raw/manifests/2026-12-31T055822Z-L2a-persist0-0557-screen-suite.json
+exit=0
