@@ -13,6 +13,13 @@ SUITE="${2:-tp3-triangle}"
 OUT="${3:-$RAW/manifests}"
 mkdir -p "$RAW" "$OUT"
 
+# The current worktree's bench harness validates the live container labels and
+# image against its cluster config.  Reference the already-running 0.1.2
+# container with the 0.1.2 config (copied into a git-ignored local overlay) so
+# the harness, not the wrapper, owns the preflight.
+REF_CFG="config/arm-012ref.local.json"
+cp "$REF/config/cluster.json" "$REPO/$REF_CFG"
+
 echo "draining ds41f-ring at StarGate" | tee "$RAW/drain_action_${LABEL}.txt"
 "$WORKERS" drain ds41f-ring 2>&1 | tee -a "$RAW/drain_action_${LABEL}.txt"
 sleep 3
@@ -39,7 +46,7 @@ BENCHLOG="$RAW/bench_${LABEL}.log"
 # Use the current worktree's benchmark harness (same measurement code as ref-012)
 # against the already-running 0.1.2 reference server so the new two-snapshot drain
 # proof and per-boot runtime identity are recorded for the reference arm too.
-(cd "$REPO" && ./bin/spark bench --suite "$SUITE" --label "$LABEL" --output "$OUT" --gateway-status-cmd "$WORKERS status" --gateway-ring-id ds41f-ring) > "$BENCHLOG" 2>&1
+(cd "$REPO" && ./bin/spark --cluster-config "$REF_CFG" bench --suite "$SUITE" --label "$LABEL" --output "$OUT" --gateway-status-cmd "$WORKERS status" --gateway-ring-id ds41f-ring) > "$BENCHLOG" 2>&1
 RC=$?
 echo "bench_exit=$RC" | tee -a "$RAW/receipt_${LABEL}.txt"
 ssh -o BatchMode=yes Spark6-lan 'docker logs --tail 20000 spark-nemochonk' > "$RAW/head_${LABEL}_after.log" 2>&1 || true

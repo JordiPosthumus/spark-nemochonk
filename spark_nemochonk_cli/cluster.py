@@ -408,7 +408,7 @@ MEMGUARD_STATUS_FILE={startup_status_q} {guard_start_q} \
                 base_url,
                 model_name,
                 accepted_models=models,
-                timeout_s=min(30.0, max(5.0, timeout_s)),
+                timeout_s=min(180.0, max(60.0, timeout_s)),
             )
             if last_api.ok:
                 break
@@ -516,7 +516,7 @@ MEMGUARD_STATUS_FILE={steady_status_q} {guard_start_q} \
             base_url,
             model_name,
             accepted_models=models,
-            timeout_s=min(30.0, max(5.0, timeout_s)),
+            timeout_s=min(180.0, max(60.0, timeout_s)),
         )
         if not after_api.ok:
             raise RuntimeError(
