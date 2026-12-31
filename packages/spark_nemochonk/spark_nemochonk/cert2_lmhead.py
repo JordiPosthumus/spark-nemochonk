@@ -117,6 +117,21 @@ def is_fused_mtp_multistep_graph_enabled() -> bool:
     )
 
 
+def is_mtp_diag_early_sub_enabled() -> bool:
+    """Debug-only A/B toggles for the four-way MTP state diagnostic matrix.
+
+    Defaults to ON so production behaviour is unchanged.  Set
+    `VLLM_NEMOCHONK_MTP_DIAG_EARLY_SUB=0` to omit the rejected-token
+    subtraction and `VLLM_NEMOCHONK_MTP_DIAG_META_REFRESH=0` to omit the
+    metadata refresh; both are diagnostic knobs only.
+    """
+    return os.environ.get("VLLM_NEMOCHONK_MTP_DIAG_EARLY_SUB", "1") != "0"
+
+
+def is_mtp_diag_meta_refresh_enabled() -> bool:
+    return os.environ.get("VLLM_NEMOCHONK_MTP_DIAG_META_REFRESH", "1") != "0"
+
+
 class _FusedMegaGraphDone(Exception):
     """Internal control-flow fast-exit after `G_mega` replays all `0..K-1` MTP draft steps."""
 
@@ -3029,6 +3044,14 @@ def _capture_fused_mtp_multistep_graphs(spec: Any) -> bool:
     spec._nemochonk_fused_multistep_active = bool(
         spec._nemochonk_mega_graphs or spec._nemochonk_dec_graphs
     )
+    if spec._nemochonk_fused_multistep_active:
+        try:
+            from .mtp_storage_manifest import maybe_record_storage_manifest
+
+            maybe_record_storage_manifest(spec, "after_gmega_capture")
+        except Exception:
+            # Debug-only instrumentation must never break graph capture.
+            pass
     return spec._nemochonk_fused_multistep_active
 
 
@@ -3162,6 +3185,33 @@ def _adjust_spec_draft_seq_lens_for_mega(spec: Any, b_pad: int) -> None:
         )
     if n < min(b_pad, int(seq_dst.shape[0])):
         seq_dst[n:b_pad].zero_()
+
+
+def _validate_mega_replay_prerequisites(spec: Any, b_pad: int) -> None:
+    """Validate mutation inputs before touching live state.
+
+    Raising here is safe for the ordinary upstream prefill fallback because no
+    draft state has been modified yet.  Failures after this preflight pass are
+    treated as fatal for the step: the validated tensors may already be partly
+    updated, so silently re-running upstream would consume inconsistent state.
+    """
+    buffers = getattr(spec, "input_buffers", None)
+    seq_dst = getattr(buffers, "seq_lens", None)
+    if torch is None or not isinstance(seq_dst, torch.Tensor):
+        raise ValueError("draft input_buffers.seq_lens is not a tensor")
+    if int(seq_dst.shape[0]) < b_pad:
+        raise ValueError("draft seq_lens has fewer rows than the padded batch")
+    target = getattr(spec, "_nemochonk_active_target_seq_lens", None)
+    rejected = getattr(spec, "_nemochonk_active_num_rejected", None)
+    if not isinstance(target, torch.Tensor) or not isinstance(rejected, torch.Tensor):
+        raise ValueError("live target seq_lens/num_rejected were not captured")
+    if int(target.reshape(-1).shape[0]) < b_pad:
+        raise ValueError("target seq_lens has fewer rows than the padded batch")
+    if int(rejected.reshape(-1).shape[0]) < b_pad:
+        raise ValueError("num_rejected has fewer rows than the padded batch")
+    entry = getattr(spec, "_nemochonk_dec_meta_by_bpad", {}).get(b_pad)
+    if not entry or not isinstance(entry[0], dict):
+        raise ValueError("draft decode metadata is unavailable for this batch")
 
 
 def _replay_arange_like(spec: Any, template: Any, rows: int) -> Any:
@@ -3305,27 +3355,76 @@ def _install_speculator_cg_replay_wrappers(spec: Any, ar_mod: Any) -> None:
                         bool(getattr(spec, "_nemochonk_draft_all_greedy", False)),
                     )
                     if mega_g is not None:
+                        preflight_ok = False
                         try:
-                            # `wrapped_spec_propose` pre-syncs the mirror from the
-                            # live input batch; direct calls still need this sync.
-                            if not getattr(
-                                spec, "_nemochonk_idx_mirror_presynced", False
-                            ):
-                                _sync_spec_idx_mapping_i32(spec)
-                            _adjust_spec_draft_seq_lens_for_mega(spec, b_pad)
-                            _refresh_spec_draft_metadata_for_replay(spec, b_pad)
-                            mega_g.replay()
-                            raise _FusedMegaGraphDone
-                        except _FusedMegaGraphDone:
-                            raise
+                            if not callable(getattr(mega_g, "replay", None)):
+                                raise ValueError("captured G_mega graph has no replay method")
+                            # Read-only validation first: a preflight failure must
+                            # leave every tensor (including the int32 mirror) pristine
+                            # for the ordinary upstream fallback.
+                            _validate_mega_replay_prerequisites(spec, b_pad)
+                            preflight_ok = True
                         except Exception as exc:
                             logger.warning(
-                                "[cert2_lmhead] G_mega[(%d,%d,%d)] replay failed (%s); falling back to 1-step graph.",
+                                "[cert2_lmhead] G_mega[(%d,%d,%d)] preflight failed (%s); falling back to 1-step graph.",
                                 q_prev,
                                 b_pad,
                                 target_k,
                                 exc,
                             )
+                        if preflight_ok:
+                            try:
+                                # `wrapped_spec_propose` pre-syncs the mirror from the
+                                # live input batch; direct calls still need this sync.
+                                # Treat it as part of state preparation: a failure here
+                                # may leave the mirror partly written, so do not fall back.
+                                if not getattr(
+                                    spec, "_nemochonk_idx_mirror_presynced", False
+                                ):
+                                    _sync_spec_idx_mapping_i32(spec)
+                                if is_mtp_diag_early_sub_enabled():
+                                    _adjust_spec_draft_seq_lens_for_mega(spec, b_pad)
+                                if is_mtp_diag_meta_refresh_enabled():
+                                    _refresh_spec_draft_metadata_for_replay(spec, b_pad)
+                                try:
+                                    from .mtp_storage_manifest import (
+                                        maybe_record_storage_manifest,
+                                    )
+
+                                    maybe_record_storage_manifest(
+                                        spec, "before_gmega_replay", b_pad=b_pad
+                                    )
+                                except Exception:
+                                    pass
+                            except Exception as exc:
+                                logger.error(
+                                    "[cert2_lmhead] G_mega[(%d,%d,%d)] state preparation failed after mutation started (%s); aborting step without fallback.",
+                                    q_prev,
+                                    b_pad,
+                                    target_k,
+                                    exc,
+                                )
+                                raise RuntimeError(
+                                    f"G_mega[({q_prev},{b_pad},{target_k})] state "
+                                    "preparation failed after mutation began; refusing "
+                                    "to run the upstream fallback with possibly mutated state"
+                                ) from exc
+                            try:
+                                mega_g.replay()
+                            except Exception as exc:
+                                logger.error(
+                                    "[cert2_lmhead] G_mega[(%d,%d,%d)] replay failed after dispatch began (%s); aborting step without fallback.",
+                                    q_prev,
+                                    b_pad,
+                                    target_k,
+                                    exc,
+                                )
+                                raise RuntimeError(
+                                    f"G_mega[({q_prev},{b_pad},{target_k})] replay "
+                                    "failed after dispatch began; graph state may be "
+                                    "partially advanced, so the upstream fallback was not run"
+                                ) from exc
+                            raise _FusedMegaGraphDone
                     elif getattr(
                         spec, "_nemochonk_fused_multistep_active", False
                     ) and not (

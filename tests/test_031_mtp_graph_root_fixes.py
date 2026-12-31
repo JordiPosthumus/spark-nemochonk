@@ -654,3 +654,85 @@ def test_eos_hook_fast_paths_skip_capture_query_and_eos_parsing(
     assert spec.propose(batch) == "ok"
     assert spec._nemochonk_eos_state is None
     assert calls == [((batch,), {})]
+
+
+def test_gmega_preflight_failure_falls_back_before_any_state_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A clean preflight miss may use upstream fallback; state must stay pristine."""
+    monkeypatch.setenv("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "1")
+    monkeypatch.setenv("VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH", "1")
+    spec = _mega_spec()
+    spec._nemochonk_active_num_rejected = None
+    fallback_calls: list[Any] = []
+    spec.prefill_cudagraph_manager = SimpleNamespace(
+        run_fullgraph=lambda desc: (fallback_calls.append(desc), "fallback")[1]
+    )
+    cert2_mod._install_speculator_cg_replay_wrappers(spec, ar_mod=None)
+
+    out = spec.prefill_cudagraph_manager.run_fullgraph(
+        SimpleNamespace(num_reqs=2, num_tokens=8, cg_mode=_full_mode())
+    )
+
+    assert out == "fallback"
+    assert len(fallback_calls) == 1
+    assert spec._replay_count["n"] == 0
+    assert spec.input_buffers.seq_lens[:2].tolist() == [99, 99]
+    assert spec._nemochonk_dec_meta_by_bpad[2][0]["layer"].token_to_req.tolist() == [9, 9]
+
+
+def test_gmega_refresh_failure_after_subtraction_refuses_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once subtraction has written, a refresh failure must not fall through."""
+    monkeypatch.setenv("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "1")
+    monkeypatch.setenv("VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH", "1")
+    spec = _mega_spec()
+    fallback_calls: list[Any] = []
+    spec.prefill_cudagraph_manager = SimpleNamespace(
+        run_fullgraph=lambda desc: (fallback_calls.append(desc), "fallback")[1]
+    )
+
+    def _boom(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("injected refresh failure")
+
+    monkeypatch.setattr(cert2_mod, "_refresh_spec_draft_metadata_for_replay", _boom)
+    cert2_mod._install_speculator_cg_replay_wrappers(spec, ar_mod=None)
+    with pytest.raises(RuntimeError, match="state preparation failed after mutation began"):
+        spec.prefill_cudagraph_manager.run_fullgraph(
+            SimpleNamespace(num_reqs=2, num_tokens=8, cg_mode=_full_mode())
+        )
+
+    assert fallback_calls == []
+    assert spec._replay_count["n"] == 0
+    # Proves mutation had already begun before the injected failure.
+    assert spec.input_buffers.seq_lens[:2].tolist() == [9, 17]
+
+
+def test_gmega_replay_failure_after_dispatch_refuses_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed graph replay may be partially advanced; never run fallback after it."""
+    monkeypatch.setenv("VLLM_NEMOCHONK_MTP_SHARED_CERT2", "1")
+    monkeypatch.setenv("VLLM_NEMOCHONK_FUSED_MTP_MULTISTEP_GRAPH", "1")
+    spec = _mega_spec()
+    fallback_calls: list[Any] = []
+    spec.prefill_cudagraph_manager = SimpleNamespace(
+        run_fullgraph=lambda desc: (fallback_calls.append(desc), "fallback")[1]
+    )
+
+    def _replay_boom() -> None:
+        spec._replay_count["n"] += 1
+        raise RuntimeError("injected graph replay failure")
+
+    spec._nemochonk_mega_graphs[(4, 2, 3, False)] = SimpleNamespace(replay=_replay_boom)
+    cert2_mod._install_speculator_cg_replay_wrappers(spec, ar_mod=None)
+    with pytest.raises(RuntimeError, match="replay failed after dispatch began"):
+        spec.prefill_cudagraph_manager.run_fullgraph(
+            SimpleNamespace(num_reqs=2, num_tokens=8, cg_mode=_full_mode())
+        )
+
+    assert fallback_calls == []
+    assert spec._replay_count["n"] == 1
+    assert spec.input_buffers.seq_lens[:2].tolist() == [9, 17]
+    assert spec._nemochonk_dec_meta_by_bpad[2][0]["layer"].token_to_req.tolist() == [0, 1]

@@ -1733,8 +1733,9 @@ def _run_end_to_end_gmega_suite(
             uniform_decode: bool,
             num_speculative_tokens: int,
             last_sampled: torch.Tensor | None = None,
+            num_rejected: torch.Tensor | None = None,
         ) -> torch.Tensor:
-            _ = last_sampled
+            _ = last_sampled, num_rejected
             self.current_draft_step.zero_()
             n_r = int(input_batch.num_reqs)
             b_pad = max_num_reqs
@@ -1890,9 +1891,13 @@ def _run_end_to_end_gmega_suite(
             is_draft=True,
         )
         sp._nemochonk_draft_all_greedy_pending = all_greedy
+        batch_seq_lens = torch.zeros(max_num_reqs, dtype=torch.int32)
+        batch_seq_lens[:n_r] = torch.tensor(seq_lens_0, dtype=torch.int32)
         return SimpleNamespace(
             num_reqs=n_r,
             idx_mapping=sp.idx_mapping[:n_r].clone(),
+            seq_lens=batch_seq_lens,
+            num_rejected=torch.zeros(max_num_reqs, dtype=torch.int32),
             sampling_metadata=None,
         )
 
@@ -1920,6 +1925,7 @@ def _run_end_to_end_gmega_suite(
     last_sampled_eos = torch.full((max_num_reqs,), eos_token_id, dtype=torch.int64)
     out1_fused = spec_fused.propose(
         b1_fused,
+        num_rejected=b1_fused.num_rejected,
         num_tokens_step0=16,
         uniform_decode=True,
         num_speculative_tokens=3,
@@ -1937,6 +1943,7 @@ def _run_end_to_end_gmega_suite(
         mp_ref.setenv("VLLM_NEMOCHONK_EOS_DRAFT_STOP", "0")
         out1_ref = spec_ref.propose(
             b1_ref,
+            num_rejected=b1_ref.num_rejected,
             num_tokens_step0=16,
             uniform_decode=True,
             num_speculative_tokens=3,
@@ -1976,6 +1983,7 @@ def _run_end_to_end_gmega_suite(
     eager_events.clear()
     out2_fused = spec_fused.propose(
         b2_fused,
+        num_rejected=b2_fused.num_rejected,
         num_tokens_step0=12,
         uniform_decode=True,
         num_speculative_tokens=2,
@@ -1989,6 +1997,7 @@ def _run_end_to_end_gmega_suite(
         mp_ref.setenv("VLLM_NEMOCHONK_EOS_DRAFT_STOP", "0")
         out2_ref = spec_ref.propose(
             b2_ref,
+            num_rejected=b2_ref.num_rejected,
             num_tokens_step0=12,
             uniform_decode=True,
             num_speculative_tokens=2,
@@ -2018,6 +2027,7 @@ def _run_end_to_end_gmega_suite(
     eager_events.clear()
     out3_fused = spec_fused.propose(
         b3_fused,
+        num_rejected=b3_fused.num_rejected,
         num_tokens_step0=16,
         uniform_decode=True,
         num_speculative_tokens=3,
@@ -2031,6 +2041,7 @@ def _run_end_to_end_gmega_suite(
         mp_ref.setenv("VLLM_NEMOCHONK_EOS_DRAFT_STOP", "0")
         out3_ref = spec_ref.propose(
             b3_ref,
+            num_rejected=b3_ref.num_rejected,
             num_tokens_step0=16,
             uniform_decode=True,
             num_speculative_tokens=3,
@@ -2066,6 +2077,7 @@ def _run_end_to_end_gmega_suite(
     eager_events.clear()
     out4_fused = spec_fused.propose(
         b4_fused,
+        num_rejected=b4_fused.num_rejected,
         num_tokens_step0=11,
         uniform_decode=False,
         num_speculative_tokens=3,
@@ -2081,6 +2093,7 @@ def _run_end_to_end_gmega_suite(
         mp_ref.setenv("VLLM_NEMOCHONK_EOS_DRAFT_STOP", "0")
         out4_ref = spec_ref.propose(
             b4_ref,
+            num_rejected=b4_ref.num_rejected,
             num_tokens_step0=11,
             uniform_decode=False,
             num_speculative_tokens=3,
@@ -2103,6 +2116,7 @@ def _run_end_to_end_gmega_suite(
     prev_mega_cnt = spec_fused._nemochonk_mega_graphs[(4, 4, 3, False)].replay_count
     out5 = spec_fused.propose(
         b5,
+        num_rejected=b5.num_rejected,
         num_tokens_step0=16,
         uniform_decode=True,
         num_speculative_tokens=3,
@@ -2298,10 +2312,10 @@ def _run_end_to_end_gmega_suite(
     b_tp1 = _seed_batch_state(spec_tp1_oracle, **common_kw_1)
     b_tp3 = _seed_batch_state(spec_tp3_r1, **common_kw_1)
     out_tp1 = spec_tp1_oracle.propose(
-        b_tp1, num_tokens_step0=16, uniform_decode=True, num_speculative_tokens=3
+        b_tp1, num_rejected=b_tp1.num_rejected, num_tokens_step0=16, uniform_decode=True, num_speculative_tokens=3
     )
     out_tp3 = spec_tp3_r1.propose(
-        b_tp3, num_tokens_step0=16, uniform_decode=True, num_speculative_tokens=3
+        b_tp3, num_rejected=b_tp3.num_rejected, num_tokens_step0=16, uniform_decode=True, num_speculative_tokens=3
     )
     assert torch.equal(out_tp3, out_tp1)
     for req_id in (2, 0):
