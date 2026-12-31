@@ -65,6 +65,34 @@ _SP_PREFILL_STATS: dict[str, int] = {
     "moe_s_roce_overlap_layers": 0,
     "moe_presliced_up_proj_layers": 0,
 }
+_SP_PREFILL_ACTIVATION_LOGGED = False
+
+
+def _log_sp_prefill_activation_once(
+    num_tokens: int,
+    *,
+    m_pad: int,
+    m_shard: int,
+    tp_size: int,
+    tp_rank: int,
+    rs_mode: str | None = None,
+) -> None:
+    """Emit one INFO line per rank so saved boot/bench logs prove actual SP dispatch."""
+    global _SP_PREFILL_ACTIVATION_LOGGED
+    if _SP_PREFILL_ACTIVATION_LOGGED:
+        return
+    _SP_PREFILL_ACTIVATION_LOGGED = True
+    logger.info(
+        "Spark NemoChonk custom SP prefill active: num_tokens=%d m_pad=%d "
+        "m_shard=%d tp_size=%d tp_rank=%d rs_mode=%s min_tokens=%d",
+        num_tokens,
+        m_pad,
+        m_shard,
+        tp_size,
+        tp_rank,
+        rs_mode or os.environ.get("VLLM_NEMOCHONK_SP_RS_MODE", "sparknet_0ulp"),
+        sp_residual_min_tokens(),
+    )
 
 
 def is_sp_residual_prefill_enabled() -> bool:
@@ -873,6 +901,14 @@ def forward_sp_prefill(
     num_tokens = int(positions.shape[-1])
     _m_pad, m_shard, row_start, row_end, valid_local = compute_sp_padding_geometry(
         num_tokens, tp_size, tp_rank
+    )
+    _log_sp_prefill_activation_once(
+        num_tokens,
+        m_pad=_m_pad,
+        m_shard=m_shard,
+        tp_size=tp_size,
+        tp_rank=tp_rank,
+        rs_mode=rs_mode,
     )
 
     if inputs_embeds is not None:
