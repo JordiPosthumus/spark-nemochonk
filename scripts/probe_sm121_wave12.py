@@ -1552,7 +1552,10 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["VLLM_NEMOCHONK_L2_PERSIST_LIMIT_MB"] = "0"
     os.environ["VLLM_NEMOCHONK_L2_PIN_STREAMS"] = "0"
     os.environ["VLLM_NEMOCHONK_MTP_SHARED_CERT2"] = "0"
-    os.environ["VLLM_NEMOCHONK_SM121_INDEXER"] = "0"
+    # Wave-12B is a kernel-level 0-ULP check of the AoT indexer; enable it for
+    # the probe even though the repaired canonical Ring 1 config keeps the
+    # custom score kernel disabled (`SM121_INDEXER=0`).
+    os.environ["VLLM_NEMOCHONK_SM121_INDEXER"] = "1"
     os.environ["VLLM_NEMOCHONK_SM121_TMA_MOE_TC"] = "0"
     os.environ["VLLM_NEMOCHONK_AOT_LOCAL_WIDERESIDUAL"] = "1"
     os.environ["VLLM_NEMOCHONK_FUSED_TRUNK_PROLOGUE"] = "1"
