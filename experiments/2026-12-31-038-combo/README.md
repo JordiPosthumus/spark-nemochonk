@@ -1,6 +1,6 @@
-# 038 — E3 minimal-subset combo screen (staged)
+# 038 — E3 minimal-subset combo screen (complete)
 
-Follow-up to the completed [035 isolation](../2026-12-31-035-e3-isolation/RESULTS.md).
+Follow-up to the completed [035 isolation](../2026-12-31-035-e3-isolation/RESULTS.md). Full results are in [`RESULTS.md`](RESULTS.md).
 035 showed `SM121_SPARSE_MQA=0` (S) is the dominant single lever, with
 `SM121_GDP=0` (G) and `SM121_MOE_ROUTER=0` (R) adding smaller gains, while
 `CERT2_FUSED_PIPELINE=0` (F) and `CERT2_SPARSE_RESET=0` (X) were small/neutral.

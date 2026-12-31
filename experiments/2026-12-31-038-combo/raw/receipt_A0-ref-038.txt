@@ -1,0 +1,17 @@
+started_utc=2026-12-31T15:34:04Z
+config=config/arm-012ref.local.json sha256=29086cdbb9da86d26a87b83bff52bca49d7ff442631ff907c25e9d6928cc006b
+suite=sampled sha256=07a090439e1fa877c2ceea0196a62db1a261c1bc1d0e3937fc95ecfb404d0187
+git_head=2f1650fdde1388c0f9d43a607748367899976806
+running_image=spark-nemochonk:0.1.2 sha256:877bee454aa277b718b7a64621cb2e71cbea4156cb3c5d28cd057b09a599aad0 label=0.1.2
+pre_bench_thermals_mC:
+Spark6-lan=38800
+Spark4=37700
+Spark5=37800
+pre_bench_clocks_and_temps:
+Spark6-lan=2177, [N/A], 36, 8.02
+Spark4=2177, [N/A], 35, 9.19
+Spark5=2190, [N/A], 36, 7.09
+bench_start=2026-12-31T15:34:12Z
+label=A0-ref-038 suite=sampled
+bench_exit=0
+finished_utc=2026-12-31T15:36:30Z
