@@ -55,7 +55,7 @@ done
 
 BENCHLOG="$RAW/bench_${LABEL}.log"
 echo "bench $LABEL suite=$SUITE"
-(cd "$REPO" && ./bin/spark --cluster-config "$CONFIG" bench --suite "$SUITE" --label "$LABEL" --output "$OUT") > "$BENCHLOG" 2>&1
+(cd "$REPO" && ./bin/spark --cluster-config "$CONFIG" bench --suite "$SUITE" --label "$LABEL" --output "$OUT" --gateway-status-cmd "$WORKERS status" --gateway-ring-id ds41f-ring) > "$BENCHLOG" 2>&1
 RC=$?
 echo "bench_exit=$RC" | tee -a "$RECEIPT"
 ssh -o BatchMode=yes Spark6-lan 'docker logs --tail 12000 spark-nemochonk' > "$RAW/head_${LABEL}_after.log" 2>&1 || true

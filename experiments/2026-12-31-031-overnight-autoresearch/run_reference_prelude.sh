@@ -36,7 +36,10 @@ ssh -o BatchMode=yes Spark6-lan 'docker logs --tail 12000 spark-nemochonk' > "$R
 } 2>&1 | tee "$RAW/receipt_${LABEL}.txt"
 
 BENCHLOG="$RAW/bench_${LABEL}.log"
-(cd "$REF" && ./bin/spark bench --suite "$SUITE" --label "$LABEL" --output "$OUT") > "$BENCHLOG" 2>&1
+# Use the current worktree's benchmark harness (same measurement code as ref-012)
+# against the already-running 0.1.2 reference server so the new two-snapshot drain
+# proof and per-boot runtime identity are recorded for the reference arm too.
+(cd "$REPO" && ./bin/spark bench --suite "$SUITE" --label "$LABEL" --output "$OUT" --gateway-status-cmd "$WORKERS status" --gateway-ring-id ds41f-ring) > "$BENCHLOG" 2>&1
 RC=$?
 echo "bench_exit=$RC" | tee -a "$RAW/receipt_${LABEL}.txt"
 ssh -o BatchMode=yes Spark6-lan 'docker logs --tail 20000 spark-nemochonk' > "$RAW/head_${LABEL}_after.log" 2>&1 || true

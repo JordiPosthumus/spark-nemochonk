@@ -8,6 +8,7 @@ import concurrent.futures
 import datetime as dt
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import statistics
@@ -32,14 +33,100 @@ from .doctor import (
     hardware_clock_write_warnings,
     offline_problems,
 )
+from .drain_proof import (
+    DrainProofResult,
+    GatewayDrainMonitor,
+    NodeSocketProbe,
+    probe_gateway_status_command,
+    take_drain_snapshot,
+    verify_two_snapshot_drain,
+)
 
 MAX_BENCH_THERMAL_C = 55.0
 BASE_SAMPLE_SEED = 20261228
 
 
+def _socket_identity_script(cname: str) -> str:
+    return rf"""
+set -u
+echo "CONTAINER_ID=$(docker inspect -f '{{{{.Id}}}}' {shlex.quote(cname)} 2>/dev/null || true)"
+echo "IMAGE_ID=$(docker inspect -f '{{{{.Image}}}}' {shlex.quote(cname)} 2>/dev/null || true)"
+if command -v ss >/dev/null 2>&1; then
+  SOCK_RC=0
+  conns=$(ss -Htn state established '( sport = :8000 )' 2>/dev/null) || SOCK_RC=$?
+  if [ "$SOCK_RC" = "0" ]; then
+    ext=$(printf '%s\n' "$conns" | awk 'NF>=5 && $4 !~ /^127\./ && $4 !~ /^\[::1\]/ {{c++}} END {{print c+0}}')
+    echo "EXT_CLIENTS=${{ext:-0}}"
+  else
+    echo "EXT_CLIENTS=0"
+    echo "SOCKET_ERROR=ss-exit-$SOCK_RC"
+  fi
+  echo "SOCKET_RC=$SOCK_RC"
+else
+  echo "SOCKET_RC=127"
+  echo "EXT_CLIENTS=0"
+  echo "SOCKET_ERROR=ss-not-found"
+fi
+"""
+
+
+def _probe_nodes_socket_identity(
+    nodes: dict, cname: str
+) -> list[NodeSocketProbe]:
+    """Fresh socket inspection + container identity for every relevant node."""
+    ordered = sorted(nodes["nodes"], key=lambda n: int(n["rank"]))
+
+    def one(node: dict) -> NodeSocketProbe:
+        res = remote_shell(nodes, node, _socket_identity_script(cname))
+        if res.returncode != 0:
+            return NodeSocketProbe(
+                name=node["name"],
+                socket_probe_ok=False,
+                external_clients=0,
+                error=f"SSH probe failed (rc={res.returncode})",
+            )
+        kv: dict[str, str] = {}
+        for line in res.stdout.splitlines():
+            if "=" in line:
+                k, _, v = line.partition("=")
+                kv[k.strip()] = v.strip()
+        try:
+            socket_rc = int(kv.get("SOCKET_RC", "1"))
+        except ValueError:
+            socket_rc = 1
+        try:
+            ext = int(kv.get("EXT_CLIENTS", "0"))
+        except ValueError:
+            ext = -1
+        err = kv.get("SOCKET_ERROR", "")
+        socket_ok = socket_rc == 0 and ext >= 0 and not err
+        if socket_rc != 0 and not err:
+            err = f"ss rc={socket_rc}"
+        if ext < 0 and not err:
+            err = "invalid EXT_CLIENTS"
+        return NodeSocketProbe(
+            name=node["name"],
+            socket_probe_ok=socket_ok,
+            external_clients=ext,
+            container_id=kv.get("CONTAINER_ID", ""),
+            image_id=kv.get("IMAGE_ID", ""),
+            error=err,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(ordered))) as pool:
+        return list(pool.map(one, ordered))
+
+
 def _check_live_preflight(
-    cluster: dict, nodes: dict, upstreams: dict, base_url: str
-) -> tuple[list[str], dict[str, dict]]:
+    cluster: dict,
+    nodes: dict,
+    upstreams: dict,
+    base_url: str,
+    *,
+    gateway_status_cmd: str | None = None,
+    gateway_ring_id: str | None = None,
+    model_name: str | None = None,
+) -> tuple[list[str], dict[str, dict], DrainProofResult]:
     problems: list[str] = []
     node_snapshots: dict[str, dict] = {}
 
@@ -51,7 +138,6 @@ def _check_live_preflight(
 
     def probe_node(node: dict) -> tuple[str, list[str], dict]:
         errs: list[str] = []
-        is_head = bool(node.get("head"))
         script = f"""
 set -u
 echo "MAXTEMP_MC=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -1)"
@@ -65,10 +151,7 @@ echo "GPU=$(nvidia-smi --query-gpu=clocks.sm,power.draw --format=csv,noheader,no
 unsync_bit=$(python3 -c 'import ctypes; b = ctypes.create_string_buffer(256); print("" if ctypes.CDLL(None).adjtimex(b) < 0 else (int.from_bytes(b.raw[40:44], "little") >> 6) & 1)' 2>/dev/null || true)
 rtc_devs=$(for r in /sys/class/rtc/rtc*; do [ -e "$r/name" ] && awk '{{print $1}}' "$r/name"; done | paste -sd, -)
 echo "KERNEL_CLOCK=${{unsync_bit}}|${{rtc_devs}}"
-if [ "{1 if is_head else 0}" = "1" ]; then
-  ext=$(ss -Htn state established '( sport = :8000 )' 2>/dev/null | awk '$4 !~ /^127\\./ && $4 !~ /^\\[::1\\]/ {{count++}} END {{print count+0}}')
-  echo "EXT_CLIENTS=${{ext:-0}}"
-fi
+{_socket_identity_script(cname)}
 """
         res = remote_shell(nodes, node, script)
         if res.returncode != 0:
@@ -131,9 +214,21 @@ fi
                         f"does not match expected {expected_val!r}"
                     )
 
-        if is_head and int(kv.get("EXT_CLIENTS", "0") or 0) > 0:
+        sock_rc = kv.get("SOCKET_RC", "")
+        try:
+            sock_rc_i = int(sock_rc)
+            ext_i = int(kv.get("EXT_CLIENTS", "0"))
+        except ValueError:
+            sock_rc_i = 1
+            ext_i = -1
+        if sock_rc_i != 0:
             errs.append(
-                f"{node['name']}: port 8000 has {kv['EXT_CLIENTS']} established external TCP connection(s); "
+                f"{node['name']}: socket inspection failed "
+                f"({kv.get('SOCKET_ERROR') or f'ss rc={sock_rc_i}'})"
+            )
+        elif ext_i > 0:
+            errs.append(
+                f"{node['name']}: port 8000 has {ext_i} established external TCP connection(s); "
                 "drain the ring at the gateway before benchmarking"
             )
 
@@ -148,6 +243,9 @@ fi
             "gpu_power_w": float(gpu_power_raw) if gpu_power_raw.strip().replace(".", "", 1).isdigit() else None,
             "kernel_clock": kv.get("KERNEL_CLOCK", ""),
             "image_id": kv.get("IMG_ID", ""),
+            "container_id": kv.get("CONTAINER_ID", ""),
+            "socket_probe_ok": sock_rc_i == 0,
+            "external_clients": ext_i,
         }
         return node["name"], errs, snap
 
@@ -160,37 +258,67 @@ fi
             if snap:
                 node_snapshots[name] = snap
 
-    # Prove the engine has 0 in-flight requests twice across a 1.5s gap.
+    # Two independent complete observations (gateway admission disabled,
+    # socket inspection on every node, exact zero request families, unchanged
+    # runtime identity) at least 1.5s apart.
     metrics_url = f"{base_url.rstrip('/')}/metrics"
-    for check_idx in range(2):
+    gateway_cmd = gateway_status_cmd or os.environ.get(
+        "SPARK_GATEWAY_STATUS_CMD"
+    ) or os.environ.get("VLLM_NEMOCHONK_GATEWAY_STATUS_CMD")
+    gateway_id = gateway_ring_id or os.environ.get("SPARK_GATEWAY_RING_ID")
+    drain_proof: DrainProofResult
+    if not gateway_cmd:
+        msg = (
+            "gateway drain proof requires --gateway-status-cmd or "
+            "SPARK_GATEWAY_STATUS_CMD; refusing to benchmark with unverified admission"
+        )
+        problems.append(msg)
+        drain_proof = DrainProofResult(
+            ok=False, problems=(msg,), snapshots=(), ring_id=gateway_id or ""
+        )
+    else:
         try:
-            with urllib.request.urlopen(metrics_url, timeout=5.0) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
-            saw_running_metric = False
-            for line in body.splitlines():
-                if line.startswith(
-                    ("vllm:num_requests_running", "vllm:num_requests_waiting")
-                ):
-                    saw_running_metric = True
-                    val = float(line.rsplit(" ", 1)[-1])
-                    if val > 0:
-                        problems.append(
-                            f"engine is not drained ({line.strip()}); drain external traffic before benchmarking"
-                        )
-            if not saw_running_metric:
-                problems.append(
-                    f"{metrics_url} did not expose vllm:num_requests_running; refusing unverified drain state"
-                )
-                break
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
-            problems.append(
-                f"could not verify drained engine via {metrics_url}: {exc}"
+            status0 = probe_gateway_status_command(
+                gateway_cmd, ring_id=gateway_id, model_name=model_name
             )
-            break
-        if check_idx == 0:
-            time.sleep(1.5)
+            resolved_ring = str(status0.get("_resolved_ring_id") or gateway_id or "")
+            if not resolved_ring:
+                raise RuntimeError("could not resolve gateway ring id")
+        except Exception as exc:  # noqa: BLE001
+            msg = f"gateway status probe failed: {exc}"
+            problems.append(msg)
+            drain_proof = DrainProofResult(
+                ok=False, problems=(msg,), snapshots=(), ring_id=gateway_id or ""
+            )
+        else:
+            def snapshot_fn():
+                def probe_metrics() -> str:
+                    try:
+                        with urllib.request.urlopen(metrics_url, timeout=5.0) as resp:
+                            return resp.read().decode("utf-8", errors="replace")
+                    except Exception as exc:  # noqa: BLE001
+                        raise RuntimeError(f"could not fetch {metrics_url}: {exc}") from exc
 
-    return problems, node_snapshots
+                def probe_gateway() -> dict:
+                    return probe_gateway_status_command(
+                        gateway_cmd, ring_id=resolved_ring
+                    )
+
+                def probe_nodes():
+                    return _probe_nodes_socket_identity(nodes, cname)
+
+                return take_drain_snapshot(
+                    probe_metrics=probe_metrics,
+                    probe_gateway=probe_gateway,
+                    probe_nodes=probe_nodes,
+                    ring_id=resolved_ring,
+                    metrics_url=metrics_url,
+                )
+
+            drain_proof = verify_two_snapshot_drain(snapshot_fn)
+            problems.extend(drain_proof.problems)
+
+    return problems, node_snapshots, drain_proof
 
 
 def _run_case(
@@ -437,8 +565,20 @@ def command_bench(args: argparse.Namespace) -> int:
     if not suite_path.is_file():
         raise SystemExit(f"benchmark suite not found: {suite_rel}")
 
-    problems, node_snapshots = _check_live_preflight(
-        cluster, nodes, upstreams, base_url
+    gateway_cmd = getattr(args, "gateway_status_cmd", None) or os.environ.get(
+        "SPARK_GATEWAY_STATUS_CMD"
+    ) or os.environ.get("VLLM_NEMOCHONK_GATEWAY_STATUS_CMD")
+    gateway_id = getattr(args, "gateway_ring_id", None) or os.environ.get(
+        "SPARK_GATEWAY_RING_ID"
+    )
+    problems, node_snapshots, drain_proof = _check_live_preflight(
+        cluster,
+        nodes,
+        upstreams,
+        base_url,
+        gateway_status_cmd=gateway_cmd,
+        gateway_ring_id=gateway_id,
+        model_name=model_name,
     )
     if problems:
         for p in problems:
@@ -457,24 +597,56 @@ def command_bench(args: argparse.Namespace) -> int:
     out_dir = Path(args.output).resolve() if args.output else (ROOT / "manifests" / "benchmarks")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    gate_results: list[dict] = []
-    if args.run_gates:
-        for gate_script in dict.fromkeys(gates):
-            gate_results.append(
-                _run_gate_script(gate_script, base_url, model_name, out_dir, stamp)
-            )
+    monitor: GatewayDrainMonitor | None = None
+    if drain_proof.ok and drain_proof.ring_id and gateway_cmd:
+        poll_cmd = gateway_cmd
+        ring_for_monitor = drain_proof.ring_id
 
-    case_results: list[dict] = []
-    for case, temp, top_p, min_p, effort in cases:
-        res = _run_case(base_url, model_name, case, temp, top_p, min_p, effort)
-        print(
-            f"  {res['id']}: c={res['concurrency']} temp={temp} "
-            f"ttft={res['ttft_ms_median']}ms out={res['completion_tokens']} tok "
-            f"(reas={res['reasoning_tokens']}) in {res['wall_seconds']}s -> "
-            f"{res['output_tok_per_s']} tok/s agg "
-            f"({res['per_stream_decode_tok_per_s_median']} tok/s/stream decode)"
+        def _poll_gateway() -> dict:
+            return probe_gateway_status_command(poll_cmd, ring_id=ring_for_monitor)
+
+        monitor = GatewayDrainMonitor(
+            _poll_gateway, ring_id=ring_for_monitor, interval_s=2.0
         )
-        case_results.append(res)
+        monitor.start()
+
+    gate_results: list[dict] = []
+    case_results: list[dict] = []
+    aborted_reason: str | None = None
+    try:
+        if args.run_gates:
+            for gate_script in dict.fromkeys(gates):
+                if monitor is not None and not monitor.summary()["ok"]:
+                    aborted_reason = "gateway drain violated during accuracy gates"
+                    break
+                gate_results.append(
+                    _run_gate_script(gate_script, base_url, model_name, out_dir, stamp)
+                )
+
+        for case, temp, top_p, min_p, effort in cases:
+            if monitor is not None and not monitor.summary()["ok"]:
+                aborted_reason = "gateway drain violated before benchmark case"
+                break
+            res = _run_case(base_url, model_name, case, temp, top_p, min_p, effort)
+            print(
+                f"  {res['id']}: c={res['concurrency']} temp={temp} "
+                f"ttft={res['ttft_ms_median']}ms out={res['completion_tokens']} tok "
+                f"(reas={res['reasoning_tokens']}) in {res['wall_seconds']}s -> "
+                f"{res['output_tok_per_s']} tok/s agg "
+                f"({res['per_stream_decode_tok_per_s_median']} tok/s/stream decode)"
+            )
+            case_results.append(res)
+            if monitor is not None:
+                state = monitor.check_now()
+                if state is not None and not state.ok:
+                    aborted_reason = (
+                        "gateway drain violated during benchmark case: "
+                        + "; ".join(state.problems)
+                    )
+                    break
+    finally:
+        if monitor is not None:
+            monitor.stop()
 
     git_head = subprocess.run(
         ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
@@ -498,6 +670,9 @@ def command_bench(args: argparse.Namespace) -> int:
         "suite": suite_rel,
         "suite_sha256": suite_hash,
         "node_preflight": node_snapshots,
+        "drain_proof": drain_proof.to_dict(),
+        "gateway_drain_monitor": monitor.summary() if monitor is not None else None,
+        "aborted_reason": aborted_reason,
         "gates": gate_results,
         "results": case_results,
     }
@@ -508,4 +683,7 @@ def command_bench(args: argparse.Namespace) -> int:
         else out_path
     )
     print(f"wrote benchmark manifest: {shown}")
+    if aborted_reason:
+        print(f"benchmark aborted: {aborted_reason}", file=sys.stderr)
+        return 1
     return 0
