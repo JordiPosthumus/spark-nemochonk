@@ -16,7 +16,9 @@ step of the overnight window once the 10-minute idle gate opens.
 - `2df78b8` — guard status/heartbeat, API tiny-inference readiness, transactional `cluster start`.
 - `40fe373` — longer startup inference timeout; 0.1.2 reference overlay for the reference prelude.
 - Final docs/diagnostic-arm commit adds `a0diag` (canonical candidate plus the debug-only
-  MTP storage manifest under `/cache/mtp-manifest-a0`) and this record.
+  MTP storage manifest under `/cache/mtp-manifest-a0`), this record, and
+  `build_candidate_image.sh` (build on idle Spark6-lan, stream/verify image IDs on
+  Spark4/Spark5; refuses if the head container is running or MemAvailable < 64 GiB).
 
 All commits are pushed to `origin/fix/031-mtp-graph-roots-20261230`.
 
@@ -252,8 +254,8 @@ is logged under `raw/full_pytest_round5.log`.
 2. Run `run_reference_prelude.sh` against the still-running `0.1.2` reference
    (current bench harness + `config/arm-012ref.local.json`).
 3. Build the repaired candidate from current HEAD on Spark6-lan (idle, ≥64 GiB
-   available) with prepared contexts; stream the image to Spark4/Spark5 and verify
-   IDs/labels on all three ranks.
+   available) via `build_candidate_image.sh`; it streams the image to Spark4/Spark5
+   and verifies identical image IDs.
 4. Boot candidate Arm A0 with `cluster start --replace --apply` (now verifies
    guards + API tiny inference); run `screen-suite.json` and examine MTP
    acceptance/rolling logs and, if time permits, the storage manifest debug env.
