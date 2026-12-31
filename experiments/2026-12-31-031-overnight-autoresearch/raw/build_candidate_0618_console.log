@@ -1,0 +1,533 @@
+build_start=2026-12-31T06:18:23Z
+repo_head=795038ea61fa7cf496ae03a8b3ade5ea5308c33a
+repo_dirty=3
+build_node=Spark6-lan image=spark-nemochonk:0.3.1
+mem_available_gib=117.3
+source_head=795038ea61fa7cf496ae03a8b3ade5ea5308c33a
+build check OK (prepared=nccl,tilelang,sparknet)
+#0 building with "default" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 19.27kB done
+#1 DONE 0.0s
+
+#2 resolve image config for docker-image://docker.io/docker/dockerfile:1.7
+#2 DONE 0.6s
+
+#3 docker-image://docker.io/docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+#3 CACHED
+
+#4 [internal] load metadata for docker.io/vllm/vllm-openai@sha256:1e677792c92d1d34b53a2c26da904c039db035924cb5e36e41a158128c0f2c46
+#4 DONE 0.0s
+
+#5 [context nccl-source] load .dockerignore
+#5 transferring nccl-source: 2B done
+#5 DONE 0.0s
+
+#6 [context tilelang-source] load .dockerignore
+#6 transferring tilelang-source: 2B done
+#6 DONE 0.0s
+
+#7 [context sparknet-source] load .dockerignore
+#7 transferring sparknet-source: 154B done
+#7 DONE 0.0s
+
+#8 [internal] load .dockerignore
+#8 transferring context: 157B done
+#8 DONE 0.0s
+
+#9 [internal] load build context
+#9 transferring context: 213.22kB done
+#9 DONE 0.0s
+
+#10 [context sparknet-source] load from client
+#10 transferring sparknet-source: 7.41kB done
+#10 DONE 0.0s
+
+#11 [base 1/1] FROM docker.io/vllm/vllm-openai@sha256:1e677792c92d1d34b53a2c26da904c039db035924cb5e36e41a158128c0f2c46
+#11 CACHED
+
+#12 [sparknet-builder 1/2] COPY --from=sparknet-source . /workspace/sparknet/
+#12 CACHED
+
+#13 [sparknet-builder 2/2] RUN python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/sparknet /workspace/sparknet &&     ls /opt/sparknet/dgx_spark_networking-*.whl
+#13 CACHED
+
+#14 [spark-nemochonk-builder 1/2] COPY packages/spark_nemochonk /workspace/spark_nemochonk/
+#14 DONE 0.0s
+
+#15 [context nccl-source] load from client
+#15 transferring nccl-source: 103.83kB 0.1s done
+#15 DONE 0.1s
+
+#16 [nccl-builder 1/2] COPY --from=nccl-source . /workspace/nccl/
+#16 CACHED
+
+#17 [nccl-builder 2/2] RUN set -eux;     make -C /workspace/nccl -j8 src.build       CUDA_HOME=/usr/local/cuda       NVCC_GENCODE="-gencode=arch=compute_121,code=sm_121";     mkdir -p /opt/nccl;     cp -L /workspace/nccl/build/lib/libnccl.so.2 /opt/nccl/libnccl.so.2;     sha256sum /opt/nccl/libnccl.so.2 | cut -d" " -f1 > /opt/nccl/libnccl.so.2.sha256
+#17 CACHED
+
+#18 [runtime  1/42] COPY --from=nccl-builder /opt/nccl/ /opt/spark-nemochonk/nccl/
+#18 CACHED
+
+#19 [runtime  2/42] RUN set -eux;     target=$(python3 -c 'from pathlib import Path; import nvidia.nccl; print(Path(nvidia.nccl.__path__[0]) / "lib/libnccl.so.2")');     test -f "$target";     cp -p "$target" /opt/spark-nemochonk/nccl/libnccl.so.2.wheel;     install -m 0755 /opt/spark-nemochonk/nccl/libnccl.so.2 "$target";     rm -f /opt/spark-nemochonk/nccl/libnccl.so.2
+#19 0.089 + python3 -c from pathlib import Path; import nvidia.nccl; print(Path(nvidia.nccl.__path__[0]) / "lib/libnccl.so.2")
+#19 0.112 + target=/usr/local/lib/python3.14/dist-packages/nvidia/nccl/lib/libnccl.so.2
+#19 0.112 + test -f /usr/local/lib/python3.14/dist-packages/nvidia/nccl/lib/libnccl.so.2
+#19 0.112 + cp -p /usr/local/lib/python3.14/dist-packages/nvidia/nccl/lib/libnccl.so.2 /opt/spark-nemochonk/nccl/libnccl.so.2.wheel
+#19 0.363 + install -m 0755 /opt/spark-nemochonk/nccl/libnccl.so.2 /usr/local/lib/python3.14/dist-packages/nvidia/nccl/lib/libnccl.so.2
+#19 0.420 + rm -f /opt/spark-nemochonk/nccl/libnccl.so.2
+#19 DONE 0.5s
+
+#20 [runtime  3/42] COPY docker/vendor /tmp/b12x-vendor
+#20 DONE 0.0s
+
+#21 [context tilelang-source] load from client
+#21 transferring tilelang-source: 3.31MB 1.0s done
+#21 DONE 1.0s
+
+#22 [tilelang-builder 2/3] COPY --from=tilelang-source . /workspace/tilelang/
+#22 CACHED
+
+#23 [tilelang-builder 1/3] RUN apt-get update     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends       cmake git     && rm -rf /var/lib/apt/lists/*
+#23 CACHED
+
+#24 [tilelang-builder 3/3] RUN set -eux;     z3=$(python3 -c 'import importlib.metadata as m; print(m.version("z3-solver"))');     printf 'z3-solver==%s\n' "$z3" > /tmp/tilelang-build-constraints.txt;     export PIP_CONSTRAINT=/tmp/tilelang-build-constraints.txt;     export PIP_BUILD_CONSTRAINT=/tmp/tilelang-build-constraints.txt;     CMAKE_BUILD_PARALLEL_LEVEL=8     CMAKE_ARGS="-DUSE_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc"     NO_VERSION_LABEL=1     NO_GIT_VERSION=1       python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/tilelang         /workspace/tilelang;     ls /opt/tilelang/tilelang-*.whl
+#24 CACHED
+
+#25 [spark-nemochonk-builder 2/2] RUN set -eux;     python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/spark-nemochonk-wheels       /workspace/spark_nemochonk;     ls /opt/spark-nemochonk-wheels/spark_nemochonk_runtime-*.whl;     mkdir -p /opt/spark-nemochonk;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared       -Xcompiler -fPIC -cudart shared       /workspace/spark_nemochonk/spark_nemochonk/csrc/zero_skip.cu       -o /opt/spark-nemochonk/libzskip.so;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared       -Xcompiler -fPIC -cudart shared       /workspace/spark_nemochonk/spark_nemochonk/csrc/bf12_unpack_gemm.cu       -o /opt/spark-nemochonk/libbf12_unpack_gemm.so;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared       -Xcompiler -fPIC -cudart shared       /workspace/spark_nemochonk/spark_nemochonk/csrc/cert2_lmhead.cu       -o /opt/spark-nemochonk/libcert2_lmhead.so;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared       -Xcompiler -fPIC -cudart shared       /workspace/spark_nemochonk/spark_nemochonk/csrc/l2_prefetch.cu       -o /opt/spark-nemochonk/libl2_prefetch.so;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared       -Xcompiler -fPIC -cudart shared       /workspace/spark_nemochonk/spark_nemochonk/csrc/fused_roce_wideresidual.cu       -o /opt/spark-nemochonk/libfused_roce_wideresidual.so;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared       -Xcompiler -fPIC -cudart shared       /workspace/spark_nemochonk/spark_nemochonk/csrc/sm121_dsa_indexer.cu       -o /opt/spark-nemochonk/libsm121_dsa_indexer.so;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared       -Xcompiler -fPIC -cudart shared       /workspace/spark_nemochonk/spark_nemochonk/csrc/sm121_gdp.cu       -o /opt/spark-nemochonk/libsm121_gdp.so;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared -Xcompiler -fPIC -cudart shared /workspace/spark_nemochonk/spark_nemochonk/csrc/sm121_moe_router.cu -o /opt/spark-nemochonk/libsm121_moe_router.so;     cc -O3 -std=c11 -Wall -Wextra -shared -fPIC -pthread -D_GNU_SOURCE       /workspace/spark_nemochonk/spark_nemochonk/csrc/direct_pread.c       -ldl -o /opt/spark-nemochonk/libdirect_pread.so
+#25 0.088 + python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/spark-nemochonk-wheels /workspace/spark_nemochonk
+#25 0.418 Processing /workspace/spark_nemochonk
+#25 0.419   Installing build dependencies: started
+#25 1.221   Installing build dependencies: finished with status 'done'
+#25 1.221   Getting requirements to build wheel: started
+#25 1.429   Getting requirements to build wheel: finished with status 'done'
+#25 1.430   /tmp/pip-build-env-kkhiv_ql/overlay/lib/python3.14/site-packages/setuptools/config/_apply_pyprojecttoml.py:82: BuildBackendWarning: `project.license` as a TOML table is deprecated
+#25 1.430   !!
+#25 1.430   
+#25 1.430           ********************************************************************************
+#25 1.430           Please use a simple string containing a SPDX expression for `project.license`. You can also use `project.license-files`. (Both options available on setuptools>=77.0.0).
+#25 1.430   
+#25 1.430           By 2027-Feb-18, you need to update your project and remove deprecated calls
+#25 1.430           or your builds will no longer be supported.
+#25 1.430   
+#25 1.430           See https://packaging.python.org/en/latest/guides/writing-pyproject-toml/#license for details.
+#25 1.430           ********************************************************************************
+#25 1.430   
+#25 1.430   !!
+#25 1.430     corresp(dist, value, root_dir)
+#25 1.431   Preparing metadata (pyproject.toml): started
+#25 1.514   Preparing metadata (pyproject.toml): finished with status 'done'
+#25 1.514   /tmp/pip-build-env-kkhiv_ql/overlay/lib/python3.14/site-packages/setuptools/config/_apply_pyprojecttoml.py:82: BuildBackendWarning: `project.license` as a TOML table is deprecated
+#25 1.514   !!
+#25 1.514   
+#25 1.514           ********************************************************************************
+#25 1.514           Please use a simple string containing a SPDX expression for `project.license`. You can also use `project.license-files`. (Both options available on setuptools>=77.0.0).
+#25 1.514   
+#25 1.514           By 2027-Feb-18, you need to update your project and remove deprecated calls
+#25 1.514           or your builds will no longer be supported.
+#25 1.514   
+#25 1.514           See https://packaging.python.org/en/latest/guides/writing-pyproject-toml/#license for details.
+#25 1.514           ********************************************************************************
+#25 1.514   
+#25 1.514   !!
+#25 1.514     corresp(dist, value, root_dir)
+#25 1.516 Building wheels for collected packages: spark-nemochonk-runtime
+#25 1.517   Building wheel for spark-nemochonk-runtime (pyproject.toml): started
+#25 1.654   Building wheel for spark-nemochonk-runtime (pyproject.toml): finished with status 'done'
+#25 1.655   /tmp/pip-build-env-kkhiv_ql/overlay/lib/python3.14/site-packages/setuptools/config/_apply_pyprojecttoml.py:82: BuildBackendWarning: `project.license` as a TOML table is deprecated
+#25 1.655   !!
+#25 1.655   
+#25 1.655           ********************************************************************************
+#25 1.655           Please use a simple string containing a SPDX expression for `project.license`. You can also use `project.license-files`. (Both options available on setuptools>=77.0.0).
+#25 1.655   
+#25 1.655           By 2027-Feb-18, you need to update your project and remove deprecated calls
+#25 1.655           or your builds will no longer be supported.
+#25 1.655   
+#25 1.655           See https://packaging.python.org/en/latest/guides/writing-pyproject-toml/#license for details.
+#25 1.655           ********************************************************************************
+#25 1.655   
+#25 1.655   !!
+#25 1.655     corresp(dist, value, root_dir)
+#25 1.656   Created wheel for spark-nemochonk-runtime: filename=spark_nemochonk_runtime-0.3.1-py3-none-any.whl size=540627 sha256=02f1902f7fd4f9159c322f4accfdc317ac3ec82a5a0e776788750ae5650ef46d
+#25 1.656   Stored in directory: /tmp/pip-ephem-wheel-cache-gzwzzmup/wheels/eb/84/1d/3ece1b06c52b417eb05030ed4da7b8d558744fe28e78370baf
+#25 1.657 Successfully built spark-nemochonk-runtime
+#25 1.710 + ls /opt/spark-nemochonk-wheels/spark_nemochonk_runtime-0.3.1-py3-none-any.whl
+#25 1.711 /opt/spark-nemochonk-wheels/spark_nemochonk_runtime-0.3.1-py3-none-any.whl
+#25 1.711 + mkdir -p /opt/spark-nemochonk
+#25 1.712 + /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared -Xcompiler -fPIC -cudart shared /workspace/spark_nemochonk/spark_nemochonk/csrc/zero_skip.cu -o /opt/spark-nemochonk/libzskip.so
+#25 ...
+
+#26 [runtime  4/42] RUN set -eux;     S=$(python3 -c 'from pathlib import Path; import vllm; print(Path(vllm.__file__).parent.parent)');     cd /tmp/b12x-vendor;     grep " b12x-84fa0d61.tar.gz$" SHA256SUMS | sha256sum -c -;     rm -rf "$S/flashinfer/experimental/b12x" "$S/b12x";     tar -xzf "b12x-84fa0d61.tar.gz" -C "$S";     mkdir -p /opt/spark-nemochonk;     rm -rf /opt/spark-nemochonk/b12x-licences;     if [ -d "$S/b12x-licences" ]; then mv "$S/b12x-licences" /opt/spark-nemochonk/; fi;     echo "84fa0d61" > /opt/spark-nemochonk/b12x-revision;     python3 -m compileall -q "$S/b12x" "$S/flashinfer/experimental/b12x" >/dev/null;     rm -rf /tmp/b12x-vendor
+#26 0.076 + python3 -c from pathlib import Path; import vllm; print(Path(vllm.__file__).parent.parent)
+#26 0.788 + S=/usr/local/lib/python3.14/dist-packages
+#26 0.788 + cd /tmp/b12x-vendor
+#26 0.788 + grep  b12x-84fa0d61.tar.gz$ SHA256SUMS
+#26 0.788 + sha256sum -c -
+#26 0.792 b12x-84fa0d61.tar.gz: OK
+#26 0.792 + rm -rf /usr/local/lib/python3.14/dist-packages/flashinfer/experimental/b12x /usr/local/lib/python3.14/dist-packages/b12x
+#26 0.818 + tar -xzf b12x-84fa0d61.tar.gz -C /usr/local/lib/python3.14/dist-packages
+#26 0.916 + mkdir -p /opt/spark-nemochonk
+#26 0.918 + rm -rf /opt/spark-nemochonk/b12x-licences
+#26 0.918 + [ -d /usr/local/lib/python3.14/dist-packages/b12x-licences ]
+#26 0.918 + mv /usr/local/lib/python3.14/dist-packages/b12x-licences /opt/spark-nemochonk/
+#26 0.919 + echo 84fa0d61
+#26 0.919 + python3 -m compileall -q /usr/local/lib/python3.14/dist-packages/b12x /usr/local/lib/python3.14/dist-packages/flashinfer/experimental/b12x
+#26 2.797 + rm -rf /tmp/b12x-vendor
+#26 DONE 2.8s
+
+#27 [runtime  5/42] COPY patches/vllm /tmp/vllm-patches
+#27 DONE 0.0s
+
+#28 [runtime  6/42] RUN set -eux;     S=$(python3 -c 'from pathlib import Path; import vllm; print(Path(vllm.__file__).parent.parent)');     cd "$S";     while IFS= read -r patch_name; do       case "$patch_name" in ""|#*) continue ;; esac;       echo "applying /tmp/vllm-patches/${patch_name}";       patch -p1 --fuzz=0 --no-backup-if-mismatch < "/tmp/vllm-patches/${patch_name}";     done < /tmp/vllm-patches/series;     cp /tmp/vllm-patches/series /opt/spark-nemochonk/vllm-patch-series;     rm -rf /tmp/vllm-patches;     python3 -m compileall -q       "$S/vllm/models/mistral"       "$S/vllm/model_executor/models"       "$S/vllm/model_executor/layers"       "$S/vllm/model_executor/kernels"       "$S/vllm/v1/worker/gpu"       "$S/vllm/distributed"
+#28 0.104 + python3 -c from pathlib import Path; import vllm; print(Path(vllm.__file__).parent.parent)
+#28 0.840 + S=/usr/local/lib/python3.14/dist-packages
+#28 0.840 + cd /usr/local/lib/python3.14/dist-packages
+#28 0.840 + IFS= read -r patch_name
+#28 0.840 + echo applying /tmp/vllm-patches/0001-vllm-pr75326-nemochonk.patch
+#28 0.840 applying /tmp/vllm-patches/0001-vllm-pr75326-nemochonk.patch
+#28 0.840 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.841 patching file vllm/config/compilation.py
+#28 0.841 patching file vllm/config/kernel.py
+#28 0.842 Hunk #1 succeeded at 495 (offset -26 lines).
+#28 0.842 patching file vllm/config/speculative.py
+#28 0.842 Hunk #2 succeeded at 867 (offset -10 lines).
+#28 0.842 patching file vllm/config/vllm.py
+#28 0.842 Hunk #1 succeeded at 139 (offset -1 lines).
+#28 0.843 patching file vllm/model_executor/kernels/linear/cute_dsl/_ll_bf16_splitk.py
+#28 0.843 patching file vllm/model_executor/layers/fused_moe/activation.py
+#28 0.843 patching file vllm/model_executor/layers/fused_moe/config.py
+#28 0.843 patching file 'vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=1536,N=1792,device_name=NVIDIA_B300,dtype=w4a8.json'
+#28 0.843 patching file 'vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=2048,device_name=NVIDIA_B300,dtype=w4a8.json'
+#28 0.843 patching file 'vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=4096,device_name=NVIDIA_B200,dtype=w4a8.json'
+#28 0.843 patching file 'vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/E=512,top_k=10,H=768,N=4096,device_name=NVIDIA_B300,dtype=w4a8.json'
+#28 0.843 patching file vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/README.md
+#28 0.844 patching file vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_mxfp4_moe.py
+#28 0.844 patching file vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_tactics.py
+#28 0.844 patching file vllm/model_executor/layers/fused_moe/layer.py
+#28 0.844 patching file vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+#28 0.844 Hunk #4 succeeded at 487 (offset -1 lines).
+#28 0.844 Hunk #5 succeeded at 511 (offset -1 lines).
+#28 0.844 Hunk #6 succeeded at 1057 (offset -1 lines).
+#28 0.844 Hunk #7 succeeded at 1936 (offset -1 lines).
+#28 0.844 Hunk #8 succeeded at 1950 (offset -1 lines).
+#28 0.844 patching file vllm/model_executor/layers/quantization/__init__.py
+#28 0.844 patching file vllm/model_executor/layers/quantization/utils/flashinfer_utils.py
+#28 0.845 patching file vllm/model_executor/layers/quantization/utils/humming/activation.py
+#28 0.845 patching file vllm/model_executor/models/config.py
+#28 0.845 Hunk #1 succeeded at 2083 (offset -4 lines).
+#28 0.845 Hunk #2 succeeded at 2304 (offset -4 lines).
+#28 0.845 patching file vllm/model_executor/models/pixtral.py
+#28 0.845 patching file vllm/model_executor/models/registry.py
+#28 0.846 patching file vllm/models/mistral/common/layer_pattern.py
+#28 0.846 patching file vllm/models/mistral/mistral_large5/__init__.py
+#28 0.846 patching file vllm/models/mistral/mistral_large5/nvidia/__init__.py
+#28 0.846 patching file vllm/models/mistral/mistral_large5/nvidia/_all_reduce_wide_residual_cutedsl.py
+#28 0.846 patching file vllm/models/mistral/mistral_large5/nvidia/all_reduce_wide_residual.py
+#28 0.846 patching file vllm/models/mistral/mistral_large5/nvidia/gdp.py
+#28 0.846 patching file vllm/models/mistral/mistral_large5/nvidia/gdp_decode_prep.py
+#28 0.846 patching file vllm/models/mistral/mistral_large5/nvidia/gdp_log_decay.py
+#28 0.846 patching file vllm/models/mistral/mistral_large5/nvidia/indexer.py
+#28 0.847 patching file vllm/models/mistral/mistral_large5/nvidia/mlp.py
+#28 0.847 patching file vllm/models/mistral/mistral_large5/nvidia/model.py
+#28 0.847 patching file vllm/models/mistral/mistral_large5/nvidia/moe.py
+#28 0.847 patching file vllm/models/mistral/mistral_large5/nvidia/mtp.py
+#28 0.847 patching file vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
+#28 0.847 patching file vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+#28 0.847 patching file vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_fp8_cache.py
+#28 0.847 patching file vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py
+#28 0.847 patching file vllm/models/mistral/mistral_large5/nvidia/wide_residual.py
+#28 0.847 patching file vllm/models/mistral/mistral_large5/quant_config.py
+#28 0.848 patching file vllm/transformers_utils/configs/mistral.py
+#28 0.848 patching file vllm/transformers_utils/processors/pixtral.py
+#28 0.848 patching file vllm/transformers_utils/processors/voxtral.py
+#28 0.848 patching file vllm/v1/worker/gpu/spec_decode/speculator_config.py
+#28 0.848 + IFS= read -r patch_name
+#28 0.848 + echo applying /tmp/vllm-patches/0002-sm12x-sparse-mqa.patch
+#28 0.848 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.848 applying /tmp/vllm-patches/0002-sm12x-sparse-mqa.patch
+#28 0.849 patching file vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+#28 0.849 + IFS= read -r patch_name
+#28 0.849 + echo applying /tmp/vllm-patches/0003-no-nvlink-path-on-sm12x.patch
+#28 0.849 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.849 applying /tmp/vllm-patches/0003-no-nvlink-path-on-sm12x.patch
+#28 0.850 patching file vllm/models/mistral/mistral_large5/nvidia/all_reduce_wide_residual.py
+#28 0.850 + IFS= read -r patch_name
+#28 0.850 + echo applying /tmp/vllm-patches/0004-mistral-effort-aliases.patch
+#28 0.850 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.850 applying /tmp/vllm-patches/0004-mistral-effort-aliases.patch
+#28 0.851 patching file vllm/tokenizers/mistral.py
+#28 0.851 + IFS= read -r patch_name
+#28 0.851 applying /tmp/vllm-patches/0005-vllm-pr63161-parser-drop-info-once.patch
+#28 0.851 + echo applying /tmp/vllm-patches/0005-vllm-pr63161-parser-drop-info-once.patch
+#28 0.851 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.852 patching file vllm/parser/engine/streaming_parser_engine.py
+#28 0.852 + IFS= read -r patch_name
+#28 0.852 + echo applying /tmp/vllm-patches/0006-vllm-pr75378-quantized-draft-head.patch
+#28 0.852 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.852 applying /tmp/vllm-patches/0006-vllm-pr75378-quantized-draft-head.patch
+#28 0.853 patching file vllm/model_executor/layers/logits_processor.py
+#28 0.853 patching file vllm/v1/worker/gpu/spec_decode/dspark/config.py
+#28 0.854 patching file vllm/v1/worker/gpu/spec_decode/eagle/config.py
+#28 0.854 Hunk #2 succeeded at 40 (offset -1 lines).
+#28 0.854 + IFS= read -r patch_name
+#28 0.854 + echo applying /tmp/vllm-patches/0007-b12x-experts-clamped-relu2.patch
+#28 0.854 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.854 applying /tmp/vllm-patches/0007-b12x-experts-clamped-relu2.patch
+#28 0.855 patching file vllm/model_executor/layers/fused_moe/b12x.py
+#28 0.855 applying /tmp/vllm-patches/0008-ll-bf16-gemm-on-sm12x.patch
+#28 0.855 + IFS= read -r patch_name
+#28 0.855 + echo applying /tmp/vllm-patches/0008-ll-bf16-gemm-on-sm12x.patch
+#28 0.855 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.855 patching file vllm/model_executor/layers/fused_moe/router/gate_linear.py
+#28 0.855 patching file vllm/models/mistral/mistral_large5/nvidia/gdp.py
+#28 0.855 applying /tmp/vllm-patches/0009-humming-batch-invariant-env.patch
+#28 0.855 + IFS= read -r patch_name
+#28 0.855 + echo applying /tmp/vllm-patches/0009-humming-batch-invariant-env.patch
+#28 0.855 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.856 patching file vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py
+#28 0.856 + IFS= read -r patch_name
+#28 0.856 + echo applying /tmp/vllm-patches/0010-gdp-fused-decode-and-b12x-prefill.patch
+#28 0.856 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.856 applying /tmp/vllm-patches/0010-gdp-fused-decode-and-b12x-prefill.patch
+#28 0.857 patching file vllm/models/mistral/mistral_large5/nvidia/gdp.py
+#28 0.857 patching file vllm/models/mistral/mistral_large5/nvidia/gdp_decode_triton.py
+#28 0.857 applying /tmp/vllm-patches/0011-sharded-latent-up-and-shared-expert-overlap.patch
+#28 0.857 + IFS= read -r patch_name
+#28 0.857 + echo applying /tmp/vllm-patches/0011-sharded-latent-up-and-shared-expert-overlap.patch
+#28 0.857 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.858 patching file vllm/models/mistral/mistral_large5/nvidia/model.py
+#28 0.858 patching file vllm/models/mistral/mistral_large5/nvidia/moe.py
+#28 0.858 patching file vllm/models/mistral/mistral_large5/nvidia/mtp.py
+#28 0.859 + IFS= read -r patch_name
+#28 0.859 + echo applying /tmp/vllm-patches/0012-b12x-mxfp8-a16-scale-fix.patch
+#28 0.859 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.859 applying /tmp/vllm-patches/0012-b12x-mxfp8-a16-scale-fix.patch
+#28 0.859 patching file flashinfer/experimental/b12x/_lib/intrinsics/packed.py
+#28 0.859 applying /tmp/vllm-patches/0013-bf12-lm-head.patch
+#28 0.859 + IFS= read -r patch_name
+#28 0.859 + echo applying /tmp/vllm-patches/0013-bf12-lm-head.patch
+#28 0.859 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.860 patching file vllm/model_executor/layers/logits_processor.py
+#28 0.860 applying /tmp/vllm-patches/0014-mtp-local-argmax-and-draft-bits.patch
+#28 0.860 + IFS= read -r patch_name
+#28 0.860 + echo applying /tmp/vllm-patches/0014-mtp-local-argmax-and-draft-bits.patch
+#28 0.860 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.860 patching file vllm/model_executor/layers/quantization/online/nvfp4.py
+#28 0.860 Hunk #2 succeeded at 146 (offset 1 line).
+#28 0.860 Hunk #3 succeeded at 222 (offset 1 line).
+#28 0.860 patching file vllm/models/mistral/mistral_large5/nvidia/mtp.py
+#28 0.861 + IFS= read -r patch_name
+#28 0.861 + echo applying /tmp/vllm-patches/0015-grammar-masks-without-rollback.patch
+#28 0.861 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.861 applying /tmp/vllm-patches/0015-grammar-masks-without-rollback.patch
+#28 0.861 patching file vllm/v1/structured_output/__init__.py
+#28 0.861 + IFS= read -r patch_name
+#28 0.861 + echo applying /tmp/vllm-patches/0016-skip-plain-chat-grammar.patch
+#28 0.861 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.861 patching file vllm/v1/structured_output/backend_guidance.py
+#28 0.861 applying /tmp/vllm-patches/0016-skip-plain-chat-grammar.patch
+#28 0.862 patching file vllm/parser/mistral.py
+#28 0.862 applying /tmp/vllm-patches/0017-sparse-mqa-triton-warmup.patch
+#28 0.862 + IFS= read -r patch_name
+#28 0.862 + echo applying /tmp/vllm-patches/0017-sparse-mqa-triton-warmup.patch
+#28 0.862 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.863 patching file vllm/model_executor/warmup/kernel_warmup.py
+#28 0.863 applying /tmp/vllm-patches/0018-sparknet-and-b12x-oneshot-roce-collectives.patch
+#28 0.863 + IFS= read -r patch_name
+#28 0.863 + echo applying /tmp/vllm-patches/0018-sparknet-and-b12x-oneshot-roce-collectives.patch
+#28 0.863 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.863 patching file vllm/distributed/device_communicators/b12x_roce_all_reduce.py
+#28 0.863 patching file vllm/distributed/device_communicators/cuda_communicator.py
+#28 0.864 patching file vllm/distributed/parallel_state.py
+#28 0.864 + IFS= read -r patch_name
+#28 0.864 + echo applying /tmp/vllm-patches/0019-nemochonk-uneven-tp-bf12-trunk-and-fadvise.patch
+#28 0.864 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.864 applying /tmp/vllm-patches/0019-nemochonk-uneven-tp-bf12-trunk-and-fadvise.patch
+#28 0.864 patching file vllm/model_executor/models/config.py
+#28 0.864 Hunk #1 succeeded at 2088 (offset 8 lines).
+#28 0.864 patching file vllm/model_executor/models/pixtral.py
+#28 0.865 patching file vllm/models/mistral/mistral_large5/nvidia/model.py
+#28 0.865 patching file vllm/models/mistral/mistral_large5/nvidia/mtp.py
+#28 0.865 patching file vllm/models/mistral/mistral_large5/nvidia/mlp.py
+#28 0.865 applying /tmp/vllm-patches/0020-adaptive-mtp3-uniform-decode-dispatch.patch
+#28 0.865 + IFS= read -r patch_name
+#28 0.865 + echo applying /tmp/vllm-patches/0020-adaptive-mtp3-uniform-decode-dispatch.patch
+#28 0.865 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.866 patching file vllm/v1/worker/gpu/model_runner.py
+#28 0.866 applying /tmp/vllm-patches/0021-sm121-fused-roce-wideresidual-and-top-tokens.patch
+#28 0.866 + IFS= read -r patch_name
+#28 0.866 + echo applying /tmp/vllm-patches/0021-sm121-fused-roce-wideresidual-and-top-tokens.patch
+#28 0.866 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.867 patching file vllm/models/mistral/mistral_large5/nvidia/all_reduce_wide_residual.py
+#28 0.867 patching file vllm/models/mistral/mistral_large5/nvidia/model.py
+#28 0.868 + IFS= read -r patch_name
+#28 0.868 + echo applying /tmp/vllm-patches/0022-sm121-gdp-and-pretrim-moe.patch
+#28 0.868 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.868 applying /tmp/vllm-patches/0022-sm121-gdp-and-pretrim-moe.patch
+#28 0.868 patching file vllm/models/mistral/mistral_large5/nvidia/gdp.py
+#28 0.868 patching file vllm/models/mistral/mistral_large5/nvidia/model.py
+#28 0.869 patching file vllm/models/mistral/mistral_large5/nvidia/moe.py
+#28 0.869 + IFS= read -r patch_name
+#28 0.869 + echo applying /tmp/vllm-patches/0023-wave9-sp-residual-and-bf12-vit.patch
+#28 0.869 + patch -p1 --fuzz=0 --no-backup-if-mismatch
+#28 0.869 applying /tmp/vllm-patches/0023-wave9-sp-residual-and-bf12-vit.patch
+#28 0.869 patching file vllm/models/mistral/mistral_large5/nvidia/model.py
+#28 0.869 patching file vllm/models/mistral/mistral_large5/nvidia/moe.py
+#28 0.870 patching file vllm/models/mistral/mistral_large5/nvidia/wide_residual.py
+#28 0.870 + IFS= read -r patch_name
+#28 0.870 + cp /tmp/vllm-patches/series /opt/spark-nemochonk/vllm-patch-series
+#28 0.871 + rm -rf /tmp/vllm-patches
+#28 0.873 + python3 -m compileall -q /usr/local/lib/python3.14/dist-packages/vllm/models/mistral /usr/local/lib/python3.14/dist-packages/vllm/model_executor/models /usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers /usr/local/lib/python3.14/dist-packages/vllm/model_executor/kernels /usr/local/lib/python3.14/dist-packages/vllm/v1/worker/gpu /usr/local/lib/python3.14/dist-packages/vllm/distributed
+#28 DONE 1.1s
+
+#25 [spark-nemochonk-builder 2/2] RUN set -eux;     python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/spark-nemochonk-wheels       /workspace/spark_nemochonk;     ls /opt/spark-nemochonk-wheels/spark_nemochonk_runtime-*.whl;     mkdir -p /opt/spark-nemochonk;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared       -Xcompiler -fPIC -cudart shared       /workspace/spark_nemochonk/spark_nemochonk/csrc/zero_skip.cu       -o /opt/spark-nemochonk/libzskip.so;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared       -Xcompiler -fPIC -cudart shared       /workspace/spark_nemochonk/spark_nemochonk/csrc/bf12_unpack_gemm.cu       -o /opt/spark-nemochonk/libbf12_unpack_gemm.so;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared       -Xcompiler -fPIC -cudart shared       /workspace/spark_nemochonk/spark_nemochonk/csrc/cert2_lmhead.cu       -o /opt/spark-nemochonk/libcert2_lmhead.so;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared       -Xcompiler -fPIC -cudart shared       /workspace/spark_nemochonk/spark_nemochonk/csrc/l2_prefetch.cu       -o /opt/spark-nemochonk/libl2_prefetch.so;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared       -Xcompiler -fPIC -cudart shared       /workspace/spark_nemochonk/spark_nemochonk/csrc/fused_roce_wideresidual.cu       -o /opt/spark-nemochonk/libfused_roce_wideresidual.so;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared       -Xcompiler -fPIC -cudart shared       /workspace/spark_nemochonk/spark_nemochonk/csrc/sm121_dsa_indexer.cu       -o /opt/spark-nemochonk/libsm121_dsa_indexer.so;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared       -Xcompiler -fPIC -cudart shared       /workspace/spark_nemochonk/spark_nemochonk/csrc/sm121_gdp.cu       -o /opt/spark-nemochonk/libsm121_gdp.so;     /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared -Xcompiler -fPIC -cudart shared /workspace/spark_nemochonk/spark_nemochonk/csrc/sm121_moe_router.cu -o /opt/spark-nemochonk/libsm121_moe_router.so;     cc -O3 -std=c11 -Wall -Wextra -shared -fPIC -pthread -D_GNU_SOURCE       /workspace/spark_nemochonk/spark_nemochonk/csrc/direct_pread.c       -ldl -o /opt/spark-nemochonk/libdirect_pread.so
+#25 55.92 + /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared -Xcompiler -fPIC -cudart shared /workspace/spark_nemochonk/spark_nemochonk/csrc/bf12_unpack_gemm.cu -o /opt/spark-nemochonk/libbf12_unpack_gemm.so
+#25 75.50 + /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared -Xcompiler -fPIC -cudart shared /workspace/spark_nemochonk/spark_nemochonk/csrc/cert2_lmhead.cu -o /opt/spark-nemochonk/libcert2_lmhead.so
+#25 80.73 + /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared -Xcompiler -fPIC -cudart shared /workspace/spark_nemochonk/spark_nemochonk/csrc/l2_prefetch.cu -o /opt/spark-nemochonk/libl2_prefetch.so
+#25 81.42 + /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared -Xcompiler -fPIC -cudart shared /workspace/spark_nemochonk/spark_nemochonk/csrc/fused_roce_wideresidual.cu -o /opt/spark-nemochonk/libfused_roce_wideresidual.so
+#25 85.18 + /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared -Xcompiler -fPIC -cudart shared /workspace/spark_nemochonk/spark_nemochonk/csrc/sm121_dsa_indexer.cu -o /opt/spark-nemochonk/libsm121_dsa_indexer.so
+#25 116.0 + /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared -Xcompiler -fPIC -cudart shared /workspace/spark_nemochonk/spark_nemochonk/csrc/sm121_gdp.cu -o /opt/spark-nemochonk/libsm121_gdp.so
+#25 117.1 + /usr/local/cuda/bin/nvcc -O3 -arch=sm_121a -std=c++17 -shared -Xcompiler -fPIC -cudart shared /workspace/spark_nemochonk/spark_nemochonk/csrc/sm121_moe_router.cu -o /opt/spark-nemochonk/libsm121_moe_router.so
+#25 118.2 + cc -O3 -std=c11 -Wall -Wextra -shared -fPIC -pthread -D_GNU_SOURCE /workspace/spark_nemochonk/spark_nemochonk/csrc/direct_pread.c -ldl -o /opt/spark-nemochonk/libdirect_pread.so
+#25 DONE 118.7s
+
+#29 [runtime  7/42] COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libzskip.so /opt/spark-nemochonk/libzskip.so
+#29 DONE 0.0s
+
+#30 [runtime  8/42] COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libbf12_unpack_gemm.so /opt/spark-nemochonk/libbf12_unpack_gemm.so
+#30 DONE 0.0s
+
+#31 [runtime  9/42] COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libcert2_lmhead.so /opt/spark-nemochonk/libcert2_lmhead.so
+#31 DONE 0.0s
+
+#32 [runtime 10/42] COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libl2_prefetch.so /opt/spark-nemochonk/libl2_prefetch.so
+#32 DONE 0.0s
+
+#33 [runtime 11/42] COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libfused_roce_wideresidual.so /opt/spark-nemochonk/libfused_roce_wideresidual.so
+#33 DONE 0.0s
+
+#34 [runtime 12/42] COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libsm121_dsa_indexer.so /opt/spark-nemochonk/libsm121_dsa_indexer.so
+#34 DONE 0.0s
+
+#35 [runtime 13/42] COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libsm121_gdp.so /opt/spark-nemochonk/libsm121_gdp.so
+#35 DONE 0.0s
+
+#36 [runtime 14/42] COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libsm121_moe_router.so /opt/spark-nemochonk/libsm121_moe_router.so
+#36 DONE 0.0s
+
+#37 [runtime 15/42] COPY --from=spark-nemochonk-builder /opt/spark-nemochonk/libdirect_pread.so /opt/spark-nemochonk/libdirect_pread.so
+#37 DONE 0.0s
+
+#38 [runtime 16/42] COPY scripts/probe_sm121_wave1.py /workspace/probe_sm121_wave1.py
+#38 DONE 0.0s
+
+#39 [runtime 17/42] COPY scripts/probe_sm121_wave1.py /opt/spark-nemochonk/probe_sm121_wave1.py
+#39 DONE 0.0s
+
+#40 [runtime 18/42] COPY scripts/probe_sm121_wave2.py /workspace/probe_sm121_wave2.py
+#40 DONE 0.0s
+
+#41 [runtime 19/42] COPY scripts/probe_sm121_wave2.py /opt/spark-nemochonk/probe_sm121_wave2.py
+#41 DONE 0.0s
+
+#42 [runtime 20/42] COPY scripts/probe_sm121_wave3.py /workspace/probe_sm121_wave3.py
+#42 DONE 0.0s
+
+#43 [runtime 21/42] COPY scripts/probe_sm121_wave3.py /opt/spark-nemochonk/probe_sm121_wave3.py
+#43 DONE 0.0s
+
+#44 [runtime 22/42] COPY scripts/probe_sm121_wave4.py /workspace/probe_sm121_wave4.py
+#44 DONE 0.0s
+
+#45 [runtime 23/42] COPY scripts/probe_sm121_wave4.py /opt/spark-nemochonk/probe_sm121_wave4.py
+#45 DONE 0.0s
+
+#46 [runtime 24/42] COPY scripts/probe_sm121_wave5.py /workspace/probe_sm121_wave5.py
+#46 DONE 0.0s
+
+#47 [runtime 25/42] COPY scripts/probe_sm121_wave5.py /opt/spark-nemochonk/probe_sm121_wave5.py
+#47 DONE 0.0s
+
+#48 [runtime 26/42] COPY scripts/probe_sm121_wave6.py /workspace/probe_sm121_wave6.py
+#48 DONE 0.0s
+
+#49 [runtime 27/42] COPY scripts/probe_sm121_wave6.py /opt/spark-nemochonk/probe_sm121_wave6.py
+#49 DONE 0.0s
+
+#50 [runtime 28/42] COPY scripts/probe_sm121_wave7.py /workspace/probe_sm121_wave7.py
+#50 DONE 0.0s
+
+#51 [runtime 29/42] COPY scripts/probe_sm121_wave7.py /opt/spark-nemochonk/probe_sm121_wave7.py
+#51 DONE 0.0s
+
+#52 [runtime 30/42] COPY scripts/probe_sm121_wave8.py /workspace/probe_sm121_wave8.py
+#52 DONE 0.0s
+
+#53 [runtime 31/42] COPY scripts/probe_sm121_wave8.py /opt/spark-nemochonk/probe_sm121_wave8.py
+#53 DONE 0.0s
+
+#54 [runtime 32/42] COPY scripts/probe_sm121_wave9.py /workspace/probe_sm121_wave9.py
+#54 DONE 0.0s
+
+#55 [runtime 33/42] COPY scripts/probe_sm121_wave9.py /opt/spark-nemochonk/probe_sm121_wave9.py
+#55 DONE 0.0s
+
+#56 [runtime 34/42] COPY scripts/probe_sm121_wave10.py /workspace/probe_sm121_wave10.py
+#56 DONE 0.0s
+
+#57 [runtime 35/42] COPY scripts/probe_sm121_wave10.py /opt/spark-nemochonk/probe_sm121_wave10.py
+#57 DONE 0.0s
+
+#58 [runtime 36/42] COPY scripts/probe_sm121_wave11.py /workspace/probe_sm121_wave11.py
+#58 DONE 0.0s
+
+#59 [runtime 37/42] COPY scripts/probe_sm121_wave11.py /opt/spark-nemochonk/probe_sm121_wave11.py
+#59 DONE 0.0s
+
+#60 [runtime 38/42] COPY scripts/probe_sm121_wave12.py /workspace/probe_sm121_wave12.py
+#60 DONE 0.0s
+
+#61 [runtime 39/42] COPY scripts/probe_sm121_wave12.py /opt/spark-nemochonk/probe_sm121_wave12.py
+#61 DONE 0.0s
+
+#62 [runtime 40/42] RUN chmod 0755       /workspace/probe_sm121_wave1.py       /opt/spark-nemochonk/probe_sm121_wave1.py       /workspace/probe_sm121_wave2.py       /opt/spark-nemochonk/probe_sm121_wave2.py       /workspace/probe_sm121_wave3.py       /opt/spark-nemochonk/probe_sm121_wave3.py       /workspace/probe_sm121_wave4.py       /opt/spark-nemochonk/probe_sm121_wave4.py       /workspace/probe_sm121_wave5.py       /opt/spark-nemochonk/probe_sm121_wave5.py       /workspace/probe_sm121_wave6.py       /opt/spark-nemochonk/probe_sm121_wave6.py       /workspace/probe_sm121_wave7.py       /opt/spark-nemochonk/probe_sm121_wave7.py       /workspace/probe_sm121_wave8.py       /opt/spark-nemochonk/probe_sm121_wave8.py       /workspace/probe_sm121_wave9.py       /opt/spark-nemochonk/probe_sm121_wave9.py       /workspace/probe_sm121_wave10.py       /opt/spark-nemochonk/probe_sm121_wave10.py       /workspace/probe_sm121_wave11.py       /opt/spark-nemochonk/probe_sm121_wave11.py       /workspace/probe_sm121_wave12.py       /opt/spark-nemochonk/probe_sm121_wave12.py
+#62 DONE 0.1s
+
+#63 [runtime 41/42] RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/tilelang-wheels     --mount=type=bind,from=sparknet-builder,source=/opt/sparknet,target=/tmp/sparknet-wheels     --mount=type=bind,from=spark-nemochonk-builder,source=/opt/spark-nemochonk-wheels,target=/tmp/nemochonk-wheels     set -eux;     python3 -m pip install --no-cache-dir --no-deps --force-reinstall       /tmp/tilelang-wheels/tilelang-*.whl       /tmp/sparknet-wheels/dgx_spark_networking-*.whl       /tmp/nemochonk-wheels/spark_nemochonk_runtime-*.whl;     python3 -m pip uninstall --yes tile_kernels >/dev/null 2>&1 || true;     if [ ! -f /usr/include/infiniband/verbs.h ]; then       apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libibverbs-dev && rm -rf /var/lib/apt/lists/*;     fi
+#63 0.141 + python3 -m pip install --no-cache-dir --no-deps --force-reinstall /tmp/tilelang-wheels/tilelang-0.1.16-cp39-abi3-linux_aarch64.whl /tmp/sparknet-wheels/dgx_spark_networking-0.9.4-py3-none-any.whl /tmp/nemochonk-wheels/spark_nemochonk_runtime-0.3.1-py3-none-any.whl
+#63 0.419 Processing /tmp/tilelang-wheels/tilelang-0.1.16-cp39-abi3-linux_aarch64.whl
+#63 0.468 Processing /tmp/sparknet-wheels/dgx_spark_networking-0.9.4-py3-none-any.whl
+#63 0.470 Processing /tmp/nemochonk-wheels/spark_nemochonk_runtime-0.3.1-py3-none-any.whl
+#63 0.479 Installing collected packages: tilelang, spark-nemochonk-runtime, dgx-spark-networking
+#63 0.480   Attempting uninstall: tilelang
+#63 0.483     Found existing installation: tilelang 0.1.12
+#63 0.572     Uninstalling tilelang-0.1.12:
+#63 1.789       Successfully uninstalled tilelang-0.1.12
+#63 3.258 
+#63 3.265 Successfully installed dgx-spark-networking-0.9.4 spark-nemochonk-runtime-0.3.1 tilelang-0.1.16
+#63 3.265 WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager, possibly rendering your system unusable. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. Use the --root-user-action option if you know what you are doing and want to suppress this warning.
+#63 3.305 + python3 -m pip uninstall --yes tile_kernels
+#63 3.448 + [ ! -f /usr/include/infiniband/verbs.h ]
+#63 DONE 3.5s
+
+#64 [runtime 42/42] RUN LIBRARY_PATH=/usr/local/cuda/lib64/stubs     NCCL_VERSION_CODE=23203     SPARK_NEMOCHONK_VERSION=0.3.1     python3 - <<'PY'
+#64 1.860 W1231 06:20:29.165000 8 torch/utils/cpp_extension.py:183] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+#64 3.277 sparknet RoCE proxy ABI: 10
+#64 3.277 spark-nemochonk 0.3.1 runtime image verification passed
+#64 DONE 3.9s
+
+#65 exporting to image
+#65 exporting layers
+build check OK (prepared=nccl,tilelang,sparknet)
+[build image] building spark-nemochonk:0.3.1
+[build image] built spark-nemochonk:0.3.1
+#65 exporting layers 0.8s done
+#65 writing image sha256:1e4c9f30b9ca82fc14db1b720c103975763168c0325840bb4f8c9fee47756337 done
+#65 naming to docker.io/library/spark-nemochonk:0.3.1 done
+#65 DONE 0.8s
+Spark6-lan_image_id=sha256:1e4c9f30b9ca82fc14db1b720c103975763168c0325840bb4f8c9fee47756337
+transferring spark-nemochonk:0.3.1 to 192.168.100.214
+192.168.100.214_image_id=sha256:1e4c9f30b9ca82fc14db1b720c103975763168c0325840bb4f8c9fee47756337
+transferring spark-nemochonk:0.3.1 to 192.168.100.213
+IMAGE_ID_MISMATCH 192.168.100.213 got=sha256:4612df96d6e07dc05c6d4063c1fad748dda0990032d699f315c32ed213716394 want=sha256:1e4c9f30b9ca82fc14db1b720c103975763168c0325840bb4f8c9fee47756337
+exit=1

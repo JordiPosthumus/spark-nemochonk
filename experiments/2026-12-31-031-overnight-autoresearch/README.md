@@ -93,68 +93,77 @@ offline hardening details, tests, and remaining limitations.
 
 ## Status
 
-Hardware window opened at 03:18Z after a fresh 10-minute continuous Ring 1 idle
-proof (611 s; watcher exited 0 at 03:18:02Z). Ring 1 was drained, the
-same-session `0.1.2` reference prelude and ten benchmark runs over eight
-candidate boots were completed, and production `0.1.2` was restored and Ring 1
-readmitted at 05:10:36Z (`raw/restore_012_end_of_window.log`, exit 0). A second
-drained window followed after another >10-minute continuous Ring 1 idle period
-(05:21:08Z) and completed five targeted single-flag arms (C2g, I1, I2, L2a,
-L2b); production `0.1.2` was restored again and Ring 1 readmitted at 06:07:47Z
-(`raw/restore_012_after_morning_arms.log`, exit 0). Both restores verified all
-three ranks running `spark-nemochonk:0.1.2`, `/health` 200, Ring 1
-`drained=false`/healthy. See `RESULTS.md` for the full arm record and `raw/`
-for manifests/logs. Ring 1 was drained for the measured part of both windows;
-Ring 2 was untouched and remained active throughout.
+Three drained Ring 1 windows were used, each opened after a fresh continuous
+10-minute idle period; Ring 2 (`deepseek-v4.1-flash-ultra`) was untouched and
+remained active throughout. Production `spark-nemochonk:0.1.2` was restored and
+Ring 1 readmitted after every window: 05:10:36Z (`raw/restore_012_end_of_window.log`,
+exit 0), 06:07:47Z (`raw/restore_012_after_morning_arms.log`, exit 0), and
+07:22:37Z (`raw/restore_012_after_qualification.log`, exit 0). The final restore
+was verified with `/health` 200, Ring 1 `drained=false` and healthy, and all
+three ranks running `spark-nemochonk:0.1.2`. See `RESULTS.md` for the full arm
+record and `raw/` for manifests, receipts, probe JSON, needles, and logs.
+
+The final candidate image `spark-nemochonk:0.3.1` was built from commit
+`5427a30` (image `sha256:5f03ef09…` on Spark6-lan/Spark4; Spark5's containerd
+image ID differs as before, with identical labels, creation time, and SHA-256 of
+the runtime package, router `.so`, and probe script). It contains the repaired
+canonical defaults (`MTP_SHARED_CERT2=0`, `L2_PERSIST_LIMIT_MB=0`,
+`L2_PIN_STREAMS=0`, `SM121_INDEXER=0`; AOT prologue, L2 prefetch, and decode TMA
+kept; TMA MoE off; lossless flags unchanged).
 
 Key findings:
 
-- The repaired candidate `0.3.1` still has **0% MTP draft acceptance** with
-  `MTP_SHARED_CERT2=1` (mean acceptance length 1.00–1.05). Disabling only the
-  fused graph or retaining the BF16 lm-head does not help; `MTP_SHARED_CERT2=0`
-  restores reference-level acceptance (~2.4 mean, ~51–54%).
-- With MTP shared off, the new persisting-L2 reservation/pinning still causes
-  ~20–35% slowdown across cases. `L2_PERSIST_LIMIT_MB=0` + `L2_PIN_STREAMS=0`
-  recovers most of it.
-- The custom SM121 indexer score kernel causes a context-scaling prefill
-  regression (`ctx_128k` TTFT 145.5 s vs 72.3 s for reference). Morning
-  single-flag arms show it is the scalar-FP32 custom score kernel as a whole,
-  not TMA: `SM121_TMA_INDEXER=0` alone stayed at 141.1 s, while
-  `SM121_INDEXER=0` alone (AOT prologue kept) restored 74.97 s and ctx_32k
-  18.23 s. I0 is a repair, not a banked speedup, confirmed across two clean
-  cold boots, a clean on-indexer control, and the I2 single-flag arm.
-- L2 single-flag arms prove the 18 MiB persisting-L2 reservation alone is the
-  dominant cost: `L2_PERSIST_LIMIT_MB=0` with pinning still enabled recovered
-  L0-level throughput, while `L2_PIN_STREAMS_MAX_M=0` with the 18 MiB
-  reservation kept stayed at M0-level throughput.
-- The shared-MTP defect is not the freed BF16 head, fused graph, greedy
-  `get_top_tokens` path, or CERT=2: `LM_HEAD_CERT2=0` with shared MTP still gave
-  ~0% acceptance and A0-level timings. It is in the shared graph/capture/sample
-  hooks; `MTP_SHARED_CERT2=0` is the workaround.
-- The canonical `config/cluster.json` now sets the three repaired defaults:
-  `MTP_SHARED_CERT2=0`, `L2_PERSIST_LIMIT_MB=0`, `L2_PIN_STREAMS=0`, and
-  `SM121_INDEXER=0` (keeping the AOT prologue, L2 prefetch, and decode TMA
-  paths, and TMA MoE off). Regression tests were added; a rebuilt candidate
-  image and fresh qualification are pending.
-- A harness bug was found and fixed (`fbf0216`): the rank-start EXIT trap called
-  `exit` in a login bash, hitting Spark nodes' `~/.bash_logout` `clear_console -q`
-  under `set -e` and aborting with `pop_var_context` while leaving the started
-  container behind.
+- **Canonical two-boot result (0-ULP):** two clean cold boots of the final
+  image/config produced 31.22/19.88/9.72/3.10/30.53/78.76/107.06/144.36 and
+  31.44/19.23/9.80/3.10/30.48/76.55/106.71/144.34 tok/s; acceptance 2.53 and
+  2.49 mean, 57.0% draft acceptance; preflight 44–50 °C and
+  2177/2177/2190 MHz. Versus the same-session `0.1.2` reference
+  (31.46/20.39/10.04/3.20/32.85/80.89/112.69/145.86), this is a **repair, not a
+  speedup**: decode_short and sampled_c16 are no-proven-change, the other six
+  cases are 2.4–7.1% lower aggregate TPS, while short-prompt TTFT is faster
+  (0.48 s vs 0.77 s decode_short; 0.70 s vs 0.91 s sampled_c1).
+- **Shared-MTP root cause fixed and hardware-validated:** pinned vLLM captures
+  `_prefill` (including `sample_draft`) inside the prefill graph; our replay
+  wrapper then re-sampled draft token 0 from stale capture buffers, overwriting
+  the correct sample. Gating that eager tail on
+  `_nemochonk_cg_decode_captures_sample` restored acceptance from ~0% to
+  **2.47 mean / 52.4%** in `R1-sharedon-0652`. On the same image, shared-on was
+  still slower than canonical shared-off in 7 of 8 cases (2.8–6.9% lower except
+  ctx_128k equal), so `MTP_SHARED_CERT2=0` remains the default. Regression test:
+  `tests/test_031_mtp_graph_root_fixes.py::test_pinned_prefill_graph_replay_does_not_resample_draft0`.
+- **Probe qualification:** the in-image Wave-12 silicon probe now passes with
+  **8 CUDA `.so` libraries at 0 spills and 0-ULP across frontiers 12A/12B/12C/12D**
+  (`raw/probe_sm121_wave12_final_0652.json`). Getting there fixed two real
+  router defects (unrolled fused-gate accumulators to remove 64 B/16 B stack
+  spills; made device sigmoid use correctly-rounded binary64 exp) and corrected
+  the probe's ClampedReLU2 reference to use production Triton on CUDA; details
+  in `analysis/probe_and_router_exactness.md`.
+- **Offline tests:** full suite passed, **943 tests, exit 0**
+  (`raw/full_pytest_final.log`). It includes the new prefill replay regression
+  and the new canonical-default guards.
+- **Long-context retrieval gates:** `tools/needle.py` on canonical boot 2 found
+  **5/5 at both depths** — 32,790 prompt tokens (26.4 s first token, 48.9
+  decode tok/s) and 131,225 prompt tokens (111.4 s first token, 44.0 decode
+  tok/s); `raw/needle_R2-canonical-0710_32k.log` and `_128k.log`.
+- **Repairs kept in `config/cluster.json`:** shared MTP off (functional fix is
+  available but slower), L2 reservation/pinning off (18 MiB reservation alone
+  caused the 20–35% slowdown), and custom SM121 score kernel off (depth-scaling
+  prefill regression; TMA alone was not causal). See `RESULTS.md` for arm data.
 
 - [x] incident handled: `0.1.2` restored and Ring 1 readmitted after the
-  03:04Z head guard kill (see `INCIDENT_2026-12-31_0304_head_guard_kill.md`);
-  the outage was not used as an experiment window
-- [x] gateway idle 10 min (611 s continuous Ring 1 idle, 03:18:02Z)
-- [x] drain + same-session `0.1.2` reference prelude (all 8 canonical cases)
-- [x] build repaired candidate image on all ranks (metadata-verified; Spark5
-  containerd ID mapping differs)
-- [x] candidate baseline screen (A0) + acceptance diagnosis
-- [x] isolate shared-MTP, L2 and indexer toggles (L0/I0)
-- [x] I0 boot2 clean cold boot + clean on-indexer L0 fresh control
-- [x] restored `0.1.2` and resumed gateway at 05:10:36Z (verified healthy,
+  03:04Z head guard kill (see `INCIDENT_2026-12-31_0304_head_guard_kill.md`)
+- [x] gateway idle 10 min + drain + same-session `0.1.2` reference prelude
+- [x] candidate baseline screen + shared-MTP/L2/indexer isolation arms (L0/I0,
+  C2g, I1, I2, L2a, L2b)
+- [x] restored `0.1.2` after the first two windows (05:10:36Z, 06:07:47Z)
+- [x] rebuilt final repaired candidate image from `5427a30` (metadata and source
+  hashes verified on all ranks)
+- [x] fixed shared-MTP prefill replay, router spill, and router sigmoid
+  exactness; added regression tests
+- [x] full offline suite green (943 tests) and in-image Wave-12 hardware probe
+  passed (8 libs 0 spills, 0-ULP)
+- [x] two clean cold boots of canonical repaired config + 32k/128k needle gates
+- [x] restored `0.1.2` and resumed Ring 1 at 07:22:37Z (health 200,
   `drained=false`, all ranks `0.1.2`)
-- [x] second idle proof + single-flag isolation arms (C2g, I1, I2, L2a, L2b)
-- [x] restored `0.1.2` and resumed gateway at 06:07:47Z (verified healthy,
-  `drained=false`, all ranks `0.1.2`)
-- [ ] rebuild repaired candidate image and 0-ULP/qualification gates (needles,
-  full suite, two clean cold boots), freeze and promotion — not attempted yet
+- [ ] formal quality gates (`tools/gate`), freeze, and promotion — deliberately
+  not attempted; this remains a repair result, not a speedup or promotion

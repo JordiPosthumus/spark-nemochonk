@@ -77,8 +77,12 @@ that would return `3`; it asserts the fix preserves `7`, while the legacy
 
 ## Verification status
 
-- Offline: the new regression test and the existing shared-MTP/graph tests pass.
-- Hardware: pending candidate image rebuild and a drained Ring 1 arm with
-  `MTP_SHARED_CERT2=1` (plus L2 reservation/pinning off and SM121 score kernel
-  off). This arm will show whether acceptance returns to the `~2.4 / ~51%`
-  reference level. `MTP_SHARED_CERT2=0` remains the safe fallback if it does not.
+- Offline: the new regression test and the existing shared-MTP/graph tests pass;
+  the final full suite is 943 tests, exit 0.
+- Hardware: `R1-sharedon-0652` on final image `5427a30` with
+  `MTP_SHARED_CERT2=1` (L2 reservation/pinning off, SM121 score kernel off)
+  returned **mean acceptance 2.470 / 52.4%** (11 rolling samples), versus ~0%
+  in every pre-fix shared arm (A0, C2b, C2f, C2g). The fix is validated.
+- Canonical default remains `MTP_SHARED_CERT2=0`: on the same image, shared-on
+  was slower than shared-off in 7 of 8 canonical cases (2.8–6.9% lower
+  aggregate TPS; ctx_128k equal). See `RESULTS.md`.

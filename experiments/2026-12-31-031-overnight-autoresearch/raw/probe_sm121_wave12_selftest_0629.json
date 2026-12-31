@@ -1,0 +1,53 @@
+{
+  "abis": {
+    "bf12ug": 6,
+    "frwr": 4,
+    "sdsa": 4,
+    "sm121_router": 1
+  },
+  "elapsed_seconds": 3.667,
+  "frontier_12a_12c_tma_tc_doorbell_and_relu2": {
+    "cross_lane_m65_tma_doorbell_to_wideresidual_0ulp": true,
+    "fused_clamped_relu2_w1_m4_m33_0ulp": true,
+    "ok": true
+  },
+  "frontier_12b_tma_indexer_v4": {
+    "ok": true,
+    "sdsa_abi": 4,
+    "sdsa_has_sm121_tma": 1,
+    "tma_vs_simt_topk_0ulp": true
+  },
+  "frontier_12c_direct_sp_collectives": {
+    "direct_reduce_scatter_tp3_m513_0ulp": true,
+    "frwr_abi": 4,
+    "ok": true
+  },
+  "frontier_12d_aot_moe_router": {
+    "ok": true,
+    "plugin_register_hook_idempotent": true,
+    "sm121_router_abi": 1,
+    "zero_ulp": true
+  },
+  "launch_bounds_8_cu_audit": {
+    "cu_file_count": 8,
+    "cu_files": [
+      "bf12_unpack_gemm.cu",
+      "cert2_lmhead.cu",
+      "fused_roce_wideresidual.cu",
+      "l2_prefetch.cu",
+      "sm121_dsa_indexer.cu",
+      "sm121_gdp.cu",
+      "sm121_moe_router.cu",
+      "zero_skip.cu"
+    ],
+    "launch_bounds_checked": 59
+  },
+  "mode": "offline_self_test",
+  "ok": true,
+  "tma_codegen": {
+    "bf12ug_has_sm121_tma": 1,
+    "sdsa_has_sm121_tma": 1
+  },
+  "version": "0.3.1",
+  "wave": "0.3.1-wave12"
+}

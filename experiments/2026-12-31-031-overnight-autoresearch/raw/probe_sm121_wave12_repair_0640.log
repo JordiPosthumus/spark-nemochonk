@@ -1,0 +1,9 @@
+Traceback (most recent call last):
+  File "/workspace/probe_sm121_wave12.py", line 931, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/workspace/probe_sm121_wave12.py", line 895, in main
+    rep_12d = _verify_wave12d_moe_router_and_plugin_0ulp(router_lib=router_cdll, device=dev)
+  File "/workspace/probe_sm121_wave12.py", line 644, in _verify_wave12d_moe_router_and_plugin_0ulp
+    raise RuntimeError(f"Frontier 12D MoE router topk_weights 0-ULP mismatch at M={m_tok}, space={bspace}!")
+RuntimeError: Frontier 12D MoE router topk_weights 0-ULP mismatch at M=65, space=score!

@@ -1,0 +1,17 @@
+started_utc=2026-12-31T07:09:48Z
+config=config/cluster.json sha256=19be34c2e27bfbcce47c93dcf8b151635fb7a705cfb0593851d18dda95286726
+suite=config/suites/tp3-triangle.json sha256=f383b92ecc56e9d3115a58d1342e07f60d6cd7984c0e25c23e6cab1cac66028a
+git_head=5427a3085be7d875f9956a02d5e7b41f39410f02
+gateway_status:
+[{'id': 'ds41f-ring2', 'drained': False, 'gateway_drained': False, 'queued': 0, 'load': 1, 'is_healthy': True}, {'id': 'ds41f-ring', 'drained': True, 'gateway_drained': True, 'queued': 0, 'load': 0, 'is_healthy': True}]
+external_tcp_8000=0
+pre_boot_thermals_mC:
+Spark6-lan=44800
+Spark4=43400
+Spark5=43700
+loaded_images_before:
+Spark6-lan=sha256:5f03ef09ddb9361f50cb30d1bbee24df313c187b341533b40b6128f4afe9a964 0.3.1
+Spark4=sha256:5f03ef09ddb9361f50cb30d1bbee24df313c187b341533b40b6128f4afe9a964 0.3.1
+Spark5=sha256:d6b7c0db5f5bb2a9d2c14f8027c4ebc5126c9a21bc8c65ce6e436fb35d4f8718 0.3.1
+bench_exit=0
+finished_utc=2026-12-31T07:16:40Z

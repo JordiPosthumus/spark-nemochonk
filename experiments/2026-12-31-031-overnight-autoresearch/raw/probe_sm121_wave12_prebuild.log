@@ -1,0 +1,1 @@
+[probe_sm121_wave12] SM121a Wave-12 (0.3.1) probe PASSED in 5.44s on NVIDIA GB10: 8 CUDA .so libs 0 spills, ABIs {'bf12ug': 6, 'frwr': 4, 'cert2': 3, 'sgdp': 2, 'sdsa': 4, 'zskip': 3, 'sm121_router': 1}, TMA(bf12=1,sdsa=1,zskip=1), 12A/12B/12C/12D 0-ULP.

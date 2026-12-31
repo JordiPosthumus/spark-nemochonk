@@ -1,0 +1,19 @@
+Traceback (most recent call last):
+  File "/workspace/probe_sm121_wave12.py", line 922, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/workspace/probe_sm121_wave12.py", line 866, in main
+    spills = check_cuobjdump_zero_spills_and_wave12_abis(args.lib_dir, cuobj_bin)
+  File "/workspace/probe_sm121_wave12.py", line 107, in check_cuobjdump_zero_spills_and_wave12_abis
+    summary = wave11.check_cuobjdump_zero_spills_and_sm121a_tma(lib_dir, cuobjdump_bin)
+  File "/workspace/probe_sm121_wave11.py", line 75, in check_cuobjdump_zero_spills_and_sm121a_tma
+    summary = wave10.check_cuobjdump_zero_spills_wave10(lib_dir, cuobjdump_bin)
+  File "/workspace/probe_sm121_wave10.py", line 135, in check_cuobjdump_zero_spills_wave10
+    summary = wave2.check_cuobjdump_zero_spills_wave2(lib_dir, cuobjdump_bin)
+  File "/workspace/probe_sm121_wave2.py", line 139, in check_cuobjdump_zero_spills_wave2
+    raise RuntimeError(
+    ...<2 lines>...
+    )
+RuntimeError: SM121 Wave-2 zero-register-spill gate FAILED:
+  libsm121_moe_router.so:_ZN52_GLOBAL__N__eb4e28cc_19_sm121_moe_router_cu_9a24ee0740sm121_bf16_gate_sigmoid_bias_topk_kernelILi16EEEvPKtlS2_lPKviPKhPfPjS7_Piiiiiiif nonzero local/stack frame (STACK=64, LOCAL=0)
+  libsm121_moe_router.so:_ZN52_GLOBAL__N__eb4e28cc_19_sm121_moe_router_cu_9a24ee0740sm121_bf16_gate_sigmoid_bias_topk_kernelILi4EEEvPKtlS2_lPKviPKhPfPjS7_Piiiiiiif nonzero local/stack frame (STACK=16, LOCAL=0)

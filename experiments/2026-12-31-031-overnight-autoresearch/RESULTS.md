@@ -330,3 +330,141 @@ to measure (exit 1) and Ring 1 never routed traffic (`load=0`; last request
 finished 03:04:06Z). Ring 1 was drained at 05:24:36Z before the arm was
 measured. `run_one_arm.sh` now explicitly drains `ds41f-ring` and aborts before
 replacing the container unless both `drained` and `gateway_drained` are true.
+
+
+## Final qualification window — rebuilt image, probe, shared-MTP validation, two boots, needles
+
+After the 06:07:47Z restore, Ring 1 stayed idle until a third drained window
+was opened at 06:17:57Z (last request 03:04:06Z; production had been healthy
+since 06:07:47Z). Production was restored again at 07:22:37Z
+(`raw/restore_012_after_qualification.log`, exit 0) and verified at 07:24:07Z:
+`/health` 200, Ring 1 `drained=false`/healthy, all three ranks running
+`spark-nemochonk:0.1.2`, Ring 2 untouched and still handling traffic.
+
+### Final image and offline tests
+
+Three image builds were used during this window while fixes were discovered:
+
+| Build (UTC) | Commit | Image ID on Spark6-lan/Spark4 | Outcome |
+|---|---|---|---|
+| 06:18 | `795038e` | `sha256:1e4c9f30…` | prefill-resample fix; probe failed router spill gate |
+| 06:28 | `879898c` | `sha256:2e0e670b…` | router unroll; probe reached ClampedReLU2/router exactness |
+| 06:42 | `5427a30` | `sha256:5f03ef09…` | final image; probe passed; used for all final boots |
+
+For the final image, Spark5's containerd image ID is
+`sha256:d6b7c0db…` (same created time and `0.3.1` label); SHA-256 of the runtime
+`cert2_lmhead.py`, `libsm121_moe_router.so`, and
+`/workspace/probe_sm121_wave12.py` is identical on Spark6-lan, Spark4, and
+Spark5. `raw/image_ids_candidate_20261231T064249Z.txt` records the build and
+the previously observed Spark5 ID mapping difference.
+
+The full offline suite on the final source passed: **943 tests, exit 0**
+(`raw/full_pytest_final.log`). Earlier runs caught and fixed remaining stale
+`SM121_INDEXER`/`MTP_SHARED_CERT2` assertions and the new tests were kept.
+
+### Hardware probe and fixes
+
+`scripts/probe_sm121_wave12.py` (in-image GB10 run while Ring 1 was drained
+and stopped) exposed and validated three fixes:
+
+1. **Router spills:** `sm121_bf16_gate_sigmoid_bias_topk_kernel<4/16>` had
+   `STACK=16/64` from a runtime-indexed `lane_acc[MAX_M]`. Unrolling over
+   compile-time `MAX_M` with an `m < num_tokens` predicate gives `REG:48
+   STACK:0 LOCAL:0`.
+2. **ClampedReLU2 reference:** at M=33 the probe's NumPy `tanh` differed by 1
+   FP32 ULP from CUDA `tanhf` at a BF16 tie (`5.53125` -> exact square
+   `28.3125067`, midpoint `28.3125`). A GPU diagnostic showed the fused kernel
+   matches production Triton `_clamped_relu2` with **0 mismatches at M = 17,
+   32, 33, 64, 128**; the probe now uses production Triton on CUDA (NumPy is
+   kept for the CPU-only self-test).
+3. **Router sigmoid exactness:** at M=65 score-space routing, CUDA `expf`
+   (not correctly rounded) flipped 33/650 weights by 1 ULP against the IEEE
+   reference. Using binary64 exp rounded to binary32 on device gives 0 id and
+   0 weight mismatches at M=1/16/65 and still 0 spills.
+
+Final in-image probe (2026-12-31T06:52:16Z, Spark6-lan GB10):
+
+```
+[probe_sm121_wave12] SM121a Wave-12 (0.3.1) probe PASSED in 5.49s on NVIDIA GB10:
+8 CUDA .so libs 0 spills, ABIs {'bf12ug': 6, 'frwr': 4, 'cert2': 3, 'sgdp': 2,
+'sdsa': 4, 'zskip': 3, 'sm121_router': 1}, TMA(bf12=1,sdsa=1,zskip=1),
+12A/12B/12C/12D 0-ULP.
+```
+
+Evidence: `raw/probe_sm121_wave12_final_0652.log` and `.json`; full diagnosis in
+`analysis/probe_and_router_exactness.md`.
+
+### Shared-MTP fix hardware validation
+
+`R1-sharedon-0652` set only `MTP_SHARED_CERT2=1` on the repaired defaults
+(`L2_PERSIST_LIMIT_MB=0`, `L2_PIN_STREAMS=0`, `SM121_INDEXER=0`) and ran the
+canonical suite (`raw/manifests/2026-12-31T065452Z-R1-sharedon-0652-tp3-triangle.json`).
+Acceptance returned to **mean 2.470 / 52.4% draft acceptance** (11 rolling
+samples), versus ~0% in every pre-fix shared arm (A0, C2b, C2f, C2g). The
+prefill replay resample bug and fix are documented in
+`analysis/mtp_shared_acceptance_rootcause.md`.
+
+Shared-on was nevertheless slower than canonical shared-off on the same image
+in 7 of 8 cases (2.8–6.9% lower aggregate TPS; ctx_128k equal), so
+`MTP_SHARED_CERT2=0` remains the canonical default:
+
+| Case | Canonical boot mean | `R1-sharedon-0652` | Shared-on vs canonical |
+|---|---:|---:|---:|
+| decode_short | 31.33 | 29.17 | -6.9% |
+| prefill_8k | 19.56 | 18.31 | -6.4% |
+| ctx_32k | 9.76 | 9.49 | -2.8% |
+| ctx_128k | 3.10 | 3.10 | 0.0% |
+| sampled_c1 | 30.51 | 28.91 | -5.2% |
+| sampled_c4 | 77.66 | 73.26 | -5.7% |
+| sampled_c8 | 106.89 | 105.95 | -0.9% |
+| sampled_c16 | 144.35 | 141.64 | -1.9% |
+
+### Canonical two-boot result
+
+Two clean cold boots of the final image and canonical `config/cluster.json`
+were run on the drained ring (`R1-canonical-0701`,
+`R2-canonical-0710`; manifests `raw/manifests/2026-12-31T070258Z-…` and
+`2026-12-31T071202Z-…`). Cases are in canonical suite order.
+
+| Case | `0.1.2` ref agg tok/s | boot 1 agg tok/s | boot 2 agg tok/s | boot 2 vs ref | ref TTFT s | boot1/boot2 TTFT s |
+|---|---:|---:|---:|---:|---:|---:|
+| decode_short | 31.46 | 31.22 | 31.44 | -0.1% | 0.771 | 0.495 / 0.481 |
+| prefill_8k | 20.39 | 19.88 | 19.23 | -5.7% | 4.842 | 4.899 / 4.877 |
+| ctx_32k | 10.04 | 9.72 | 9.80 | -2.4% | 17.630 | 18.177 / 18.217 |
+| ctx_128k | 3.20 | 3.10 | 3.10 | -3.1% | 72.332 | 75.186 / 74.989 |
+| sampled_c1 | 32.85 | 30.53 | 30.48 | -7.2% | 0.915 | 0.704 / 0.706 |
+| sampled_c4 | 80.89 | 78.76 | 76.55 | -5.4% | 3.615 | 3.551 / 3.581 |
+| sampled_c8 | 112.69 | 107.06 | 106.71 | -5.3% | 5.579 | 5.480 / 5.479 |
+| sampled_c16 | 145.86 | 144.36 | 144.34 | -1.0% | 8.550 | 9.164 / 9.102 |
+
+- Boot spread: 0.01–3.4% across cases (worst `prefill_8k` 3.4% and
+  `sampled_c4` 2.9%). Sample counts were 512/256/256/256/512/2048/4096/8192
+  output tokens; temperature 0 for the first four and 1.0 for sampled cases.
+- Draft acceptance: boot 1 mean **2.527** / 57.0% (n=13); boot 2 mean
+  **2.489** / 57.0% (n=14); 3 draft tokens; prefill temperatures
+  50.2/46.1/46.3 °C and 46.1/44.0/44.8 °C, clocks 2177/2177/2190 MHz
+  (2184 on Spark6-lan boot 1), no external traffic, gateway drained throughout.
+- Verdict: this is a **repair, not a speedup**. `decode_short` (-0.4% mean) and
+  `sampled_c16` (-1.0%) are at/below the 1% threshold; the other six cases are
+  2.4–7.1% lower than the same-session reference. Short-prompt TTFT improved
+  substantially (0.48 s vs 0.77 s; 0.70 s vs 0.91 s). No promotion or freeze.
+
+### Long-context needles
+
+On canonical boot 2 (gateway drained, no external traffic):
+`tools/needle.py` at 32k and 128k both found **5/5** archives:
+
+| Target | Actual prompt tokens | First token s | Prefill tok/s | Decode tok/s | Found |
+|---|---:|---:|---:|---:|---:|
+| 32768 | 32790 | 26.4 | 1243 | 48.9 | 5/5 |
+| 131072 | 131225 | 111.4 | 1178 | 44.0 | 5/5 |
+
+Evidence: `raw/needle_R2-canonical-0710_32k.log` and `_128k.log`.
+
+### Remaining
+
+Not attempted: `tools/gate` perplexity/tool-call/coding gates, freeze, or
+promotion. The canonical default stays the repaired configuration
+(`MTP_SHARED_CERT2=0`, `L2_PERSIST_LIMIT_MB=0`, `L2_PIN_STREAMS=0`,
+`SM121_INDEXER=0`); the shared-MTP hook fix is retained for when that path is
+re-enabled, and production remains `0.1.2`.

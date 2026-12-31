@@ -1,0 +1,9 @@
+Traceback (most recent call last):
+  File "/workspace/probe_sm121_wave12.py", line 922, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/workspace/probe_sm121_wave12.py", line 883, in main
+    rep_12a_12c = _verify_wave12a_12c_tma_tc_doorbell_and_relu2_0ulp(b12x_w=b12x_live, device=dev)
+  File "/workspace/probe_sm121_wave12.py", line 353, in _verify_wave12a_12c_tma_tc_doorbell_and_relu2_0ulp
+    raise RuntimeError(f"Fused ClampedReLU2 w1 0-ULP mismatch at M={m_sub}!")
+RuntimeError: Fused ClampedReLU2 w1 0-ULP mismatch at M=33!
