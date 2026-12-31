@@ -44,6 +44,13 @@ def test_arm_and_build_scripts_carry_required_safety_flags() -> None:
     assert '--gateway-status-cmd "$WORKERS status"' in arm
     assert '--gateway-ring-id ds41f-ring' in arm
 
+    watch = (EXP / "watch_ring_idle.py").read_text(encoding="utf-8")
+    # The gate is for Ring 1 only; other rings' jobs (e.g. Ring 2 cron) must
+    # not be counted as Ring 1 activity.
+    assert 'j.get("machine") == "ds41f-ring"' in watch
+    assert 'j.get("model_pool") == "nemochonk-flash"' in watch
+    assert 'ring1_jobs' in watch
+
     build = (EXP / "build_candidate_image.sh").read_text(encoding="utf-8")
     assert "m < 64" in build
     assert "State.Running" in build
