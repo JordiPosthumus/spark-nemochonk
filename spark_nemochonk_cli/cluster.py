@@ -363,7 +363,13 @@ cleanup_rank() {{
     pkill -f "[m]emguard[.]sh" >/dev/null 2>&1 || true
     docker rm -f {cname_q} >/dev/null 2>&1 || true
   fi
-  exit "$rc"
+  # Do NOT call `exit` here.  `remote_shell` runs this script in a login bash;
+  # on Spark nodes (~/.bash_logout runs `clear_console -q`, which returns 1)
+  # calling `exit` from an EXIT trap under `set -e` makes bash 5.2 abort with
+  # `pop_var_context: head of shell_variables not a function context` and
+  # leaves the just-started container and memguard behind.  Letting the EXIT
+  # trap return preserves the pre-trap exit status without that login-shell
+  # cleanup path being able to clobber it.
 }}
 trap cleanup_rank EXIT
 started_here=true

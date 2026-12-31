@@ -515,6 +515,13 @@ def test_cluster_start_success_arms_startup_and_steady_guards(
     for name, script in state["scripts"]:
         if "docker run" in script:
             assert "cleanup_rank" in script and "trap cleanup_rank EXIT" in script
+            # Spark nodes run this in a login bash whose ~/.bash_logout invokes
+            # `clear_console -q` (exit 1).  Calling `exit "$rc"` from an EXIT
+            # trap under `set -e` makes bash 5.2 emit `pop_var_context` and
+            # leaves the started container/guard behind; let the trap return
+            # and preserve the pre-trap status instead.
+            assert 'exit "$rc"' not in script
+            assert "pop_var_context" in script
             assert "MEMGUARD_STATUS_FILE=/var/tmp/spark-guard/spark-nemochonk-startup.json" in script
             assert "startup 4 0.25 10 running" in script
         elif "steady 2 2 0 running 3" in script:
