@@ -240,30 +240,35 @@ Focused results in this round: 11 guard/readiness tests (including real
 tests (including a real shell/awk `ss` fixture), 14 pressure-observer/passive
 tests, 12 storage-manifest tests, 3 overnight-script contract tests, and the
 focused MTP regression suites all passed. The full offline suite completed with
-exit code 0 twice: the first round-5 run and a clean post-commit run logged under
-`raw/full_pytest_round5.log` (936 tests collected; 940 tests are collected on
-HEAD after adding the socket fixture and script-contract tests mentioned below).
-After the clean full run started, one socket-parsing fix (`ss -Htn` emits
-State/Recv-Q/Send-Q/Local/Peer, so only `ESTAB` rows with non-loopback peer
-count), its fixture test, and three script-contract tests were added; those
-focused tests are green and the exact awk was checked read-only on live head
-(loopback gateway connections correctly excluded). No full run after those last
-four test additions has been done yet at the time of writing.
+exit code 0 three times, including the final HEAD run logged under
+`raw/full_pytest_round5_final.log` (940 tests collected on HEAD).
 
-## 6. Hardware window status (as of 02:30Z)
+## 6. Hardware window status (as of 03:08Z)
 
 - Ring 1 (`ds41f-ring`) remained on production `spark-nemochonk:0.1.2`; idle
   watcher now runs the repository copy
   `experiments/2026-12-31-031-overnight-autoresearch/watch_ring_idle.py`
   (job `bash-b5f9f7f7985f4ffa`).
-- The idle gate was **not** satisfied at last check:
-  `vllm:num_requests_running` was 1 during observed samples (e.g. 02:30:11Z).
+- The idle gate was **not** satisfied: Ring 1 served interactive traffic
+  through 03:04Z.
+- At 03:04:08Z the production **0.1.2** head container was SIGKILLed by its
+  existing 2 GiB `memguard.sh` hard-stop after a 3 GiB warning at 03:03:22Z
+  (MemAvailable at kill: 2,085,120 KiB; `OOMKilled=false`, exit 137). This was a
+  production incident, not an experiment. Spark4/Spark5 workers stayed up, the
+  API went down, and StarGate rejected a request with `no_healthy_workers`.
+  Evidence and the full timeline are in
+  [INCIDENT_2026-12-31_0304_head_guard_kill.md](INCIDENT_2026-12-31_0304_head_guard_kill.md).
+- I did **not** treat the outage as an idle window. At 03:05:25Z I stopped the
+  remaining ranks and restored `0.1.2` from `ref-012`; `/health` returned HTTP
+  200, MemAvailable recovered to 5.1/6.2/6.5 GiB, and Ring 1 was readmitted at
+  StarGate by 03:07:53Z with `is_healthy=true`, `load=0`. Ring 2 was untouched.
 - The watcher originally counted all gateway jobs and was blocked by a
   long-running **Ring 2** (`ds41f-ring2`, `deepseek-v4.1-flash`) cron job. It
   now filters to `machine=="ds41f-ring"` / `model_pool=="nemochonk-flash"`, so
   unrelated Ring 2 traffic no longer resets the Ring 1 idle timer. The watcher
-  was restarted at 02:29:41Z; a clean 10-minute Ring 1 idle proof is required
-  from that point onward.
+  was restarted at 02:29:41Z and has been running through the incident and
+  restore; a fresh clean 10-minute Ring 1 idle proof is required after the
+  restore before any experiment starts.
 - Loaded `spark-nemochonk:0.3.1` images remain the old `e7261bf` build; they were
   not rebuilt and are not a valid candidate arm.
 - Round-5 source commit `2df78b8` was synced to all three remote checkouts with

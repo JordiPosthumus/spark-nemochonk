@@ -93,12 +93,16 @@ offline hardening details, tests, and remaining limitations.
 
 ## Status
 
-As of 02:13Z, Ring 1 was still serving production `0.1.2` and the 10-minute
-continuous idle gate had not been met (a request was running at 02:12:10Z).
-No hardware arm has run; loaded `0.3.1` remains the old disqualified `e7261bf`
-build.
+As of 03:08Z, production `0.1.2` has been restored and Ring 1 readmitted after
+its existing 2 GiB guard killed the head container at 03:04:08Z during active
+traffic. The outage was not used as an experiment window. No hardware arm has
+run; loaded `0.3.1` remains the old disqualified `e7261bf` build. A fresh
+10-minute continuous Ring 1 idle window is required before experiments.
 
-- [ ] gateway idle 10 min
+- [x] incident handled: `0.1.2` restored and Ring 1 readmitted after the
+  03:04Z head guard kill (see `INCIDENT_2026-12-31_0304_head_guard_kill.md`);
+  the outage was not used as an experiment window
+- [ ] gateway idle 10 min (fresh proof required after the 03:07Z restore)
 - [ ] drain + reference prelude
 - [ ] build repaired candidate on all ranks
 - [ ] candidate baseline screen (A0) + acceptance diagnosis
