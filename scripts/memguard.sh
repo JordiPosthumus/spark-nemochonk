@@ -29,6 +29,7 @@ if ! [[ "$MEMGUARD_WARN_GIB" =~ ^[0-9]+$ ]]; then
   echo "MEMGUARD_WARN_GIB must be a non-negative integer" >&2
   exit 2
 fi
+: "${MEMGUARD_STATUS_FILE:=}"
 if ((MEMGUARD_WARN_GIB > 0 && MEMGUARD_WARN_GIB <= THRESHOLD_GIB)); then
   echo "MEMGUARD_WARN_GIB must exceed THRESHOLD_GIB" >&2
   exit 2
@@ -44,6 +45,10 @@ previous_kib=
 previous_at=
 container_pid=
 container_starttime=
+image_id=
+if [[ -n "${MEMGUARD_STATUS_FILE:-}" ]]; then
+  image_id=$(docker inspect --format '{{.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)
+fi
 
 # Read field 22 (starttime) from /proc/<pid>/stat with pure bash builtins (no forks).
 read_pid_starttime() {
@@ -97,6 +102,36 @@ save_evidence() {
   logger -t spark-memguard "evidence for the kill of $CONTAINER_NAME: $dir" || true
 }
 
+# Write a small status record for readiness verification.  This is only called
+# on the first protected sample (after the kill-line check has already passed)
+# and on warning transitions; it is not on the hard-stop critical path.
+write_status() {
+  local avail=$1
+  [[ -n "$MEMGUARD_STATUS_FILE" ]] || return 0
+  local tmp="${MEMGUARD_STATUS_FILE}.tmp.$$" dir
+  dir=$(dirname -- "$MEMGUARD_STATUS_FILE")
+  mkdir -p "$dir" 2>/dev/null || return 0
+  {
+    printf '{\n'
+    printf '  "schema": 1,\n'
+    printf '  "container": "%s",\n' "$CONTAINER_NAME"
+    printf '  "phase": "%s",\n' "$MEMGUARD_PHASE"
+    printf '  "mode": "%s",\n' "$MEMGUARD_PHASE"
+    printf '  "threshold_kib": %s,\n' "$threshold_kib"
+    printf '  "warn_kib": %s,\n' "$warn_kib"
+    printf '  "interval": "%s",\n' "$INTERVAL"
+    printf '  "guard_pid": %s,\n' "$$"
+    printf '  "container_pid": %s,\n' "${container_pid:-0}"
+    printf '  "container_starttime": %s,\n' "${container_starttime:-0}"
+    printf '  "image_id": "%s",\n' "${image_id:-}"
+    printf '  "last_sample_avail_kib": %s,\n' "$avail"
+    printf '  "sampled_at_epoch": %s,\n' "$(date -u +%s)"
+    printf '  "verified_running": %s\n' "${running:-false}"
+    printf '}\n'
+  } >"$tmp" 2>/dev/null || { rm -f -- "$tmp" 2>/dev/null || true; return 0; }
+  mv -f -- "$tmp" "$MEMGUARD_STATUS_FILE" 2>/dev/null || rm -f -- "$tmp" 2>/dev/null || true
+}
+
 while true; do
   inspectable=true
   running=
@@ -110,7 +145,11 @@ while true; do
       running=
     else
       inspected_pid=
-      read -r running inspected_pid exit_code oom finished image_id <<<"$inspect_out"
+      stopped_image=
+      read -r running inspected_pid exit_code oom finished stopped_image <<<"$inspect_out"
+      # The inspect format only prints Image when the container has stopped;
+      # keep the image captured before the loop while it is running.
+      image_id=${stopped_image:-$image_id}
       if [[ "$running" == "true" && "$inspected_pid" =~ ^[1-9][0-9]*$ ]] && read_pid_starttime "$inspected_pid"; then
         container_pid=$inspected_pid
         container_starttime=$pid_starttime
@@ -194,6 +233,7 @@ while true; do
       logger -t spark-memguard \
         "low headroom on $CONTAINER_NAME during $MEMGUARD_PHASE: MemAvailable ${available_kib} KiB below the ${warn_kib} KiB warn line (kill line ${threshold_kib} KiB)" ||
         true
+      write_status "$available_kib"
       warned=true
     fi
   else
@@ -203,6 +243,7 @@ while true; do
   previous_at=$SECONDS
 
   if [[ "$ready" == "false" ]]; then
+    write_status "$available_kib"
     if [[ -n "$READY_FILE" ]]; then
       : >"$READY_FILE"
     fi
