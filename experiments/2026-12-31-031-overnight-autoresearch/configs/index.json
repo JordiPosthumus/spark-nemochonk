@@ -2,6 +2,16 @@
   "canonical_config": "config/cluster.json",
   "canonical_sha256": "a6d2c404c9d627d4400c72d876758e54deb76183b12a1f77e10f3e3adb620396",
   "arms": {
+    "a0diag": {
+      "config": "config/arm-a0diag.local.json",
+      "sha256": "906cfa1b7a11660265c79b4e0eaab31cc3835a31215966528973cfd6675c438e",
+      "overrides": {
+        "VLLM_NEMOCHONK_MTP_STORAGE_MANIFEST": {
+          "canonical": null,
+          "arm": "/cache/mtp-manifest-a0"
+        }
+      }
+    },
     "spoff": {
       "config": "config/arm-spoff.local.json",
       "sha256": "a08e15bcaf4109fd76e537ce8850ebb42c86566621f4ef11e41653b79112920b",

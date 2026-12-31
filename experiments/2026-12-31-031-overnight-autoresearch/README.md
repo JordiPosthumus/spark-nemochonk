@@ -66,6 +66,17 @@ environment values listed in `configs/index.json` differ from `config/cluster.js
 ## Measurement protocol
 
 - Only `bin/spark bench` is used for reportable timing; no custom timing harness.
+- Benchmark preflight now requires the two-snapshot gateway drain proof
+  (`--gateway-status-cmd "$WORKERS status" --gateway-ring-id ds41f-ring`) plus
+  per-node socket inspection and runtime identity; a gateway monitor runs during
+  the bench window.
+- `cluster start --apply` is transactional and verifies each rank's steady guard
+  status and API tiny-inference readiness before declaring READY; it unwinds
+  only nodes started by the failed attempt and never resumes the gateway.
+- The reference prelude uses the current bench harness with `ref-012`'s 0.1.2
+  config copied to git-ignored `config/arm-012ref.local.json`, so live labels
+  match the running `0.1.2` container.
+
 - Screening suite: `screen-suite.json` (`decode_short`, `prefill_8k`, `sampled_c1`,
   `sampled_c4`). It is diagnostic only and uses the existing bench prompt estimator.
 - Qualification: `bin/spark bench --suite tp3-triangle`; gates run separately where
@@ -77,7 +88,15 @@ environment values listed in `configs/index.json` differ from `config/cluster.js
   same-session reference. Keep TMA MoE off.
 - Always restore `0.1.2` and resume StarGate in a `finally` path.
 
+See [ROUND5_IMPLEMENTATION_NOTES.md](ROUND5_IMPLEMENTATION_NOTES.md) for the
+offline hardening details, tests, and remaining limitations.
+
 ## Status
+
+As of 02:13Z, Ring 1 was still serving production `0.1.2` and the 10-minute
+continuous idle gate had not been met (a request was running at 02:12:10Z).
+No hardware arm has run; loaded `0.3.1` remains the old disqualified `e7261bf`
+build.
 
 - [ ] gateway idle 10 min
 - [ ] drain + reference prelude

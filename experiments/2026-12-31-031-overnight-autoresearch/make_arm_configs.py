@@ -14,6 +14,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 ARMS: dict[str, dict[str, str]] = {
+    # Diagnostic baseline: canonical repaired candidate plus a debug-only live
+    # MTP storage/alias manifest written under the persistent /cache mount.
+    "a0diag": {
+        "VLLM_NEMOCHONK_MTP_STORAGE_MANIFEST": "/cache/mtp-manifest-a0",
+    },
     "spoff": {
         "VLLM_NEMOCHONK_SP_RESIDUAL_PREFILL": "0",
     },
@@ -64,13 +69,16 @@ def main() -> int:
         cfg = json.loads(canonical_bytes)
         env = cfg["environment"]
         for key, value in overrides.items():
-            if key not in canonical_env:
+            # Diagnostic-only env vars (e.g. the debug MTP manifest toggle) are
+            # not part of the canonical production config; allow them only for
+            # an explicitly diagnostic arm.
+            if key not in canonical_env and arm != "a0diag":
                 raise SystemExit(f"{arm}: override key not in canonical environment: {key}")
             env[key] = value
         path = ROOT / "config" / f"arm-{arm}.local.json"
         path.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         diff = {
-            key: {"canonical": canonical_env[key], "arm": value}
+            key: {"canonical": canonical_env.get(key), "arm": value}
             for key, value in overrides.items()
         }
         index["arms"][arm] = {  # type: ignore[index]
