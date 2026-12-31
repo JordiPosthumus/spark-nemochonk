@@ -1,0 +1,25 @@
+    PID   RSS    VSZ COMMAND
+   2296 168448 3921600 dockerd
+    601 66816 174208 systemd-journal
+   2285 41664 2976384 containerd
+    642 30016 292096 multipathd
+   3411 13504 643904 NetworkManager
+      1 13120  26240 systemd
+   3048 12096 423872 fwupd
+   1582 10560 476928 udisksd
+1032805  9600  23104 systemd
+1032820  9152 426688 wireplumber
+   1786  8704 404032 ModemManager
+   1581  8192  20032 systemd-logind
+   1530  7744 387392 polkitd
+   1711  7552  23552 systemd-resolve
+1473095  7360  19776 sshd
+   1653  7040  20352 wpa_supplicant
+    652  6976  33088 systemd-udevd
+   1314  6784  37504 systemd-network
+1472810  6528  19136 sshd
+   1512  6336 326848 accounts-daemon
+   1518  6208 448256 gnome-remote-de
+   1674  6080 224512 rsyslogd
+   3076  5952 330624 upowerd
+   1515  5760  12288 dbus-daemon
