@@ -8,8 +8,8 @@ REPO="/Users/jordiposthumus/SparkSetup/nemochonk-lanes/wave13-032-consolidated"
 EXP="$REPO/experiments/2026-12-31-035-e3-isolation"
 RAW="$EXP/raw"
 WORKERS="/Users/jordiposthumus/DSG/workers.sh"
-SUITE="tp3-triangle"
-MAX_WINDOW_SECONDS="${MAX_WINDOW_SECONDS:-5400}"
+SUITE="${SUITE:-sampled}"   # fast 4-case isolation screen; canonical tp3-triangle + c1to5 in qualification
+MAX_WINDOW_SECONDS="${MAX_WINDOW_SECONDS:-4200}"
 mkdir -p "$RAW" "$RAW/manifests"
 
 CANDIDATE_STARTED=0
@@ -52,7 +52,23 @@ cleanup() {
     elif [ "$WINDOW_OPENED" = 1 ]; then
       if verify_reference_running; then
         log "cleanup: 0.1.2 verified running/healthy; resuming Ring 1 without restart"
-        "$WORKERS" resume ds41f-ring || rc=1
+        "$WORKERS" resume ds41f-ring >/dev/null 2>&1 || rc=1
+        RESUMED=0
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+          if "$WORKERS" status | python3 -c 'import json,sys; d=json.load(sys.stdin); w=[x for x in d.get("workers",[]) if x.get("id")=="ds41f-ring"][0]; sys.exit(0 if (w.get("drained") is False and w.get("gateway_drained") is False and w.get("is_healthy") is True) else 1)'; then
+            RESUMED=1; break
+          fi
+          sleep 2
+        done
+        if [ "$RESUMED" = 1 ]; then
+          log "cleanup: Ring 1 readmitted (drained=false, healthy=true)"
+        else
+          log "cleanup: resume verification failed; restoring production via restart"
+          if ! "$EXP/restore_reference.sh" "$RAW/restore_012_$(date -u +%Y%m%dT%H%M%SZ).log"; then
+            log "CLEANUP RESTORE FAILED: Ring 1 may still be drained"
+            rc=1
+          fi
+        fi
       else
         log "cleanup: ring was opened but 0.1.2 is not verified; restoring production"
         if ! "$EXP/restore_reference.sh" "$RAW/restore_012_$(date -u +%Y%m%dT%H%M%SZ).log"; then

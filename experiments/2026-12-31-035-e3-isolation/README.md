@@ -1,4 +1,4 @@
-# 035 — E3 isolation window (prepared; waiting for Ring 1 handoff)
+# 035 — E3 isolation window (complete: `SM121_SPARSE_MQA=0` is the main lever)
 
 ## Why this window
 
@@ -45,11 +45,12 @@ Every config was validated with `bin/spark --cluster-config ... doctor`
 | G | `SM121_GDP=0` | AoT GDP decode vs fused Triton/CuTe |
 | E3B | all five off (`config/arm-035-e3b.local.json`) | confirmation boot of the bundle |
 
-Order: `A0 → R3 → F → X → S → R → G → E3B`. F/X/S are first because the E3
-gain is large-M-specific; R/G affect all decode batches and would be expected
-to help c4/c1 too. Four pre-staged configs for the follow-up combination window
-are also generated: `E3E1` (shared-W2 threshold 32), `E3E2` (AoT BF12 off), and
-the `R3` baseline.
+Order for this short screening window: `A0 → R3 → F → X → S → R → G → E3B` on the
+existing immutable `sampled` suite (c1/c4/c8/c16, temperature 1.0), which is
+~2.5 min per bench instead of ~4.5 min for full `tp3-triangle`. F/X/S are first
+because the E3 gain is large-M-specific; R/G affect all decode batches and would
+be expected to help c4/c1 too. The full canonical suite and `c1to5-longctx` are
+run on the winner in the qualification window.
 
 ## Protocol and hardening
 
@@ -62,7 +63,9 @@ the `R3` baseline.
   it fails closed on status errors.
 - `run_arm.sh` enforces a fail-closed ≤55 °C cooling gate, records clocks and
   image IDs, asserts all three ranks are running `spark-nemochonk:0.3.2` with
-  label `0.3.2` before the bench, and records the canonical suite hash.
+  label `0.3.2` before the bench, and records the suite hash.
+- `run_window.sh` uses `SUITE=sampled` for the short screen; qualification uses
+  full `tp3-triangle` (and `c1to5-longctx` for the candidate).
 - `run_window.sh` tracks `WINDOW_OPENED` separately from `CANDIDATE_STARTED`.
   On every exit path it either restores `0.1.2` (if a candidate was booted), or
   verifies the production image/labels/health on all ranks before resuming, or
@@ -89,8 +92,10 @@ If the owner prefers automatic idle detection:
 ./run_window.sh
 ```
 
-Expected duration: A0 bench ~5 min plus seven cold boots at ~7–8 min each,
-about 55–60 min total. The window budget is 5400 s.
+Expected duration: A0 ~3 min plus seven cold boots at ~5–6 min each, about
+40–45 min total. The window budget is 4200 s. Use `ALLOW_EXPLICIT_HANDOFF=1`
+only after the owner explicitly hands the ring back; without it the script
+requires 10 continuous idle minutes.
 
 ## Interpretation plan
 
@@ -105,10 +110,15 @@ about 55–60 min total. The window budget is 5400 s.
 
 ## Status
 
-Prepared and doctor-validated. A first attempt on 2026-12-31T14:23Z was
-**aborted at 14:25:37Z** because the owner needed Ring 1 during the A0 reference
-bench; Ring 1 was restored to `0.1.2` and resumed without a restart, and no
-candidate arm ran. See [`ABORTED_1425.md`](ABORTED_1425.md). The window now
-requires an explicit owner handoff before it is opened again.
+**Complete** (`2026-12-31T14:48:15Z`–`15:28:25Z`). Full results and analysis are
+in [`RESULTS.md`](RESULTS.md). Headline: `SM121_SPARSE_MQA=0` alone is the main
+lever (+13.84% c1, +4.05% c4, +5.20% c8, +4.82% c16 vs R3); E3B is strongest at
+c4/c8/c16 (c16 159.14, +9.40% vs R3) but loses c1 versus S alone. No promotion
+or freeze; `0.1.2` was restored and Ring 1 resumed healthy at 15:28:25Z.
+
+A first attempt on 2026-12-31T14:23Z was **aborted at 14:25:37Z** because the
+owner needed Ring 1 during the A0 reference bench; Ring 1 was restored to
+`0.1.2` and resumed without a restart, and no candidate arm ran. See
+[`ABORTED_1425.md`](ABORTED_1425.md).
 
 Public progress draft: <https://github.com/JordiPosthumus/spark-nemochonk/pull/1>.

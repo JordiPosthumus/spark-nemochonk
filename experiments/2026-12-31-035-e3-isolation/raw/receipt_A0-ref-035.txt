@@ -1,22 +1,17 @@
-started_utc=2026-12-31T14:23:03Z
+started_utc=2026-12-31T14:48:18Z
 config=config/arm-012ref.local.json sha256=29086cdbb9da86d26a87b83bff52bca49d7ff442631ff907c25e9d6928cc006b
-suite=tp3-triangle sha256=f383b92ecc56e9d3115a58d1342e07f60d6cd7984c0e25c23e6cab1cac66028a
-git_head=9605fa1fd84b6e93e74bf4a4fe464e06e0135b4c
+suite=sampled sha256=07a090439e1fa877c2ceea0196a62db1a261c1bc1d0e3937fc95ecfb404d0187
+git_head=6ab842ac61e26bbacd04dadc632774610a2f0cd2
 running_image=spark-nemochonk:0.1.2 sha256:877bee454aa277b718b7a64621cb2e71cbea4156cb3c5d28cd057b09a599aad0 label=0.1.2
 pre_bench_thermals_mC:
-Spark6-lan=37700
-Spark4=36500
-Spark5=36800
+Spark6-lan=46800
+Spark4=43800
+Spark5=43800
 pre_bench_clocks_and_temps:
-Spark6-lan=2177, [N/A], 35, 7.96
-Spark4=2177, [N/A], 34, 9.13
-Spark5=2190, [N/A], 34, 7.01
-bench_start=2026-12-31T14:23:12Z
-label=A0-ref-035 suite=tp3-triangle
-status=ABORTED
-aborted_utc=2026-12-31T14:25:37Z
-reason=owner needed Ring 1; window killed during A0 to readmit 0.1.2
-bench_exit=aborted (gateway drain violated after resume)
-no_candidate_boot=1
-restore_action=0.1.2 was still running; verified all ranks and resumed without restart
-ring_after={drained:false,gateway_drained:false,is_healthy:true,load:0}
+Spark6-lan=2184, [N/A], 44, 8.58
+Spark4=2177, [N/A], 41, 9.58
+Spark5=2190, [N/A], 41, 7.48
+bench_start=2026-12-31T14:48:26Z
+label=A0-ref-035 suite=sampled
+bench_exit=0
+finished_utc=2026-12-31T14:50:42Z

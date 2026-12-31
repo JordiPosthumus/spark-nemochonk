@@ -16,6 +16,22 @@ draining ds41f-ring at StarGate
                 "dispatch_state": "not_dispatched",
                 "node": null,
                 "reason": "no_ready_worker",
+                "request_id": "3733b38c-c7bf-4126-bfe2-5ab28245fc4e",
+                "time": "2026-12-31T14:25:06.074399+00:00"
+            },
+            {
+                "code": "no_healthy_workers",
+                "dispatch_state": "not_dispatched",
+                "node": null,
+                "reason": "no_ready_worker",
+                "request_id": "17d42571-4986-48c8-8833-81119df04c4d",
+                "time": "2026-12-31T14:25:03.942175+00:00"
+            },
+            {
+                "code": "no_healthy_workers",
+                "dispatch_state": "not_dispatched",
+                "node": null,
+                "reason": "no_ready_worker",
                 "request_id": "85f61edd-bbb1-498c-8cf5-1684bb18e0b2",
                 "time": "2026-12-31T03:04:21.325980+00:00"
             },
@@ -61,26 +77,26 @@ draining ds41f-ring at StarGate
             "ds41f-ring2": 4
         },
         "system_prefix_hits": 21,
-        "warm_short_delta_fast_paths": 7162
+        "warm_short_delta_fast_paths": 7286
     },
     "request_timeout_ms": 14400000,
     "routing_metrics": [
         {
             "id": "ds41f-ring2",
             "metrics": {
-                "at": 1798726984437,
-                "cached_tokens": 501453548.0,
-                "computed": 7990809.0,
+                "at": 1798728498424,
+                "cached_tokens": 528627968.0,
+                "computed": 8504202.0,
                 "connected": true,
-                "decode_tps": 86.33321045404465,
+                "decode_tps": 87.01638799372255,
                 "decoding_requests": 0,
                 "error": null,
-                "first_tokens": 2690.0,
-                "generated": 2014772.0,
+                "first_tokens": 2841.0,
+                "generated": 2117548.0,
                 "kv_cache_memory_bytes": 17716740096,
                 "kv_cache_size_tokens": 18568594,
                 "kv_cache_usage": 0.0,
-                "live_decode_tps": 0.0,
+                "live_decode_tps": 53.5,
                 "live_prefill_tps": null,
                 "live_rate_scope": "poll_interval_throughput",
                 "metrics_epoch": 1798680966.0250983,
@@ -90,14 +106,14 @@ draining ds41f-ring at StarGate
                 "phase": "idle",
                 "phase_basis": "sampled_request_lifecycle",
                 "prefill_rate_scope": "completed_request_average",
-                "prefill_tps": 6259.810394366635,
-                "requests": 2685.0,
+                "prefill_tps": 6298.910957065772,
+                "requests": 2836.0,
                 "running": 0.0,
                 "scope": "engine_session_average",
                 "source": "vllm",
-                "spec_accept_pct": 65.48120964499147,
-                "spec_draft_width": 3.6779887770522848,
-                "spec_tok_per_step": 3.4083915418208646,
+                "spec_accept_pct": 65.42201653961061,
+                "spec_draft_width": 3.6856076914361555,
+                "spec_tok_per_step": 3.411198873476523,
                 "waiting": 0.0
             },
             "url": "http://127.0.0.1:18092"
@@ -105,15 +121,15 @@ draining ds41f-ring at StarGate
         {
             "id": "ds41f-ring",
             "metrics": {
-                "at": 1798726984437,
-                "cached_tokens": 0.0,
-                "computed": 0.0,
+                "at": 1798728498424,
+                "cached_tokens": 6842176.0,
+                "computed": 893105.0,
                 "connected": true,
-                "decode_tps": null,
+                "decode_tps": 28.511909177325833,
                 "decoding_requests": 0,
                 "error": null,
-                "first_tokens": 0.0,
-                "generated": 0.0,
+                "first_tokens": 15.0,
+                "generated": 7346.0,
                 "kv_cache_memory_bytes": 9261023232,
                 "kv_cache_size_tokens": 1061735,
                 "kv_cache_usage": 0.0,
@@ -127,14 +143,14 @@ draining ds41f-ring at StarGate
                 "phase": "idle",
                 "phase_basis": "sampled_request_lifecycle",
                 "prefill_rate_scope": "completed_request_average",
-                "prefill_tps": null,
-                "requests": 0.0,
+                "prefill_tps": 790.867946777118,
+                "requests": 15.0,
                 "running": 0.0,
                 "scope": "engine_session_average",
                 "source": "vllm",
-                "spec_accept_pct": null,
-                "spec_draft_width": null,
-                "spec_tok_per_step": null,
+                "spec_accept_pct": 43.58490566037736,
+                "spec_draft_width": 3.0,
+                "spec_tok_per_step": 2.307547169811321,
                 "waiting": 0.0
             },
             "url": "http://127.0.0.1:18091"
@@ -145,19 +161,19 @@ draining ds41f-ring at StarGate
             "applied": 0,
             "candidates": 0,
             "errors": 0,
-            "evaluations": 4348,
+            "evaluations": 4399,
             "failed": 0,
             "observed": 0,
             "paid_back": 0,
             "proposed": 0,
             "regressed": 0,
-            "skipped": 7346,
+            "skipped": 7443,
             "unverified": 0,
             "wasted": 0
         },
         "enabled": true,
         "last_evaluation": {
-            "at": "2026-12-31T14:23:06.239883+00:00",
+            "at": "2026-12-31T14:48:20.347003+00:00",
             "destination": null,
             "reason": "fewer_than_two_healthy_rings_in_pool",
             "source": null
@@ -177,14 +193,14 @@ draining ds41f-ring at StarGate
                 "queued": 0,
                 "work_last_hour": {
                     "cache_health": "green",
-                    "cache_hit": 0.9905065562336695,
-                    "cache_known": 224,
-                    "cached_tokens": 33674814,
-                    "completed": 224,
-                    "completion_tokens": 173416,
-                    "known_work": 224,
-                    "prompt_tokens": 33997568,
-                    "tokens": 34170984
+                    "cache_hit": 0.9854627243621495,
+                    "cache_known": 279,
+                    "cached_tokens": 47677880,
+                    "completed": 279,
+                    "completion_tokens": 193103,
+                    "known_work": 279,
+                    "prompt_tokens": 48381211,
+                    "tokens": 48574314
                 }
             },
             {
@@ -249,11 +265,11 @@ draining ds41f-ring at StarGate
                 },
                 "reason": "admitted",
                 "reserve_tokens": 1386086.4000000001,
-                "telemetry_at": 1798726984437
+                "telemetry_at": 1798728498424
             },
             "archived": false,
             "assigned_sessions": 122,
-            "completed": 7854,
+            "completed": 8003,
             "context_length": 1048576,
             "direct_reserved": false,
             "drained": false,
@@ -274,12 +290,11 @@ draining ds41f-ring at StarGate
             "holds": [],
             "id": "ds41f-ring2",
             "is_healthy": true,
-            "last_probe": "2026-12-31T14:23:05.438453+00:00",
-            "last_request_finished_at": "2026-12-31T14:22:59.755575+00:00",
+            "last_probe": "2026-12-31T14:48:17.424658+00:00",
+            "last_request_finished_at": "2026-12-31T14:48:17.700537+00:00",
             "last_requested_thinking": {
                 "fields": {
-                    "chat_template_kwargs.enable_thinking": true,
-                    "chat_template_kwargs.reasoning_effort": "high"
+                    "reasoning_effort": "high"
                 },
                 "status": "specified"
             },
@@ -287,8 +302,8 @@ draining ds41f-ring at StarGate
             "maintenance_locks": [],
             "management_path": {
                 "attempts": 1,
-                "changed_at": "2026-12-31T14:23:05.438453+00:00",
-                "last_verified_at": "2026-12-31T14:23:05.438453+00:00",
+                "changed_at": "2026-12-31T14:48:17.424658+00:00",
+                "last_verified_at": "2026-12-31T14:48:17.424658+00:00",
                 "reason": null,
                 "route_count": 1,
                 "state": "verified",
@@ -413,7 +428,7 @@ draining ds41f-ring at StarGate
                 },
                 "reason": "admitted",
                 "reserve_tokens": 54067.2,
-                "telemetry_at": 1798726984437
+                "telemetry_at": 1798728498424
             },
             "archived": false,
             "assigned_sessions": 1,
@@ -438,7 +453,7 @@ draining ds41f-ring at StarGate
             "holds": [],
             "id": "ds41f-ring",
             "is_healthy": true,
-            "last_probe": "2026-12-31T14:23:05.438525+00:00",
+            "last_probe": "2026-12-31T14:48:17.424748+00:00",
             "last_request_finished_at": "2026-12-31T13:11:59.056902+00:00",
             "last_requested_thinking": {
                 "fields": {
@@ -451,8 +466,8 @@ draining ds41f-ring at StarGate
             "maintenance_locks": [],
             "management_path": {
                 "attempts": 1,
-                "changed_at": "2026-12-31T14:23:05.438525+00:00",
-                "last_verified_at": "2026-12-31T14:23:05.438525+00:00",
+                "changed_at": "2026-12-31T14:48:17.424748+00:00",
+                "last_verified_at": "2026-12-31T14:48:17.424748+00:00",
                 "reason": null,
                 "route_count": 1,
                 "state": "verified",
